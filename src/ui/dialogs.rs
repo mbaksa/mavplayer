@@ -274,6 +274,10 @@ impl PlayerView {
                     self.playlist_key_play(window, cx);
                 }
             }
+            "collection_filter" => {
+                window.focus(&self.collection_panel.focus);
+                cx.notify();
+            }
             "playlist_switch" => self.combo_submit(window, cx),
             "shortcut_search" => {}
             _ => self.close_dialog(window, cx),
@@ -283,6 +287,13 @@ impl PlayerView {
     pub fn on_input_changed(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let text = self.inputs.get(key).map(|i| i.read(cx).text()).unwrap_or_default();
         match key {
+            "collection_filter" => {
+                // Keep the selected playlist and its browse cache while it still matches.
+                // The collection renderer chooses a replacement only if it is filtered out.
+                self.collection_panel.scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
+                cx.notify();
+                return;
+            }
             "playlist_filter" => {
                 self.pl_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
                 self.playlist_previews.hover = None;

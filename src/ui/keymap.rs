@@ -186,6 +186,14 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, Vec<String>>) {
         });
         for k in &keys {
             bindings.push((c.bind)(k, if c.global { None } else { Some(CTX) }));
+            // Browsing another playlist is read-only. Keep playback and window
+            // controls, but don't route Save/Open/Export to the hidden active list.
+            if !c.global
+                && (matches!(c.group, "Playback" | "Seeking" | "Audio" | "Subtitles" | "Video" | "Window")
+                    || c.id == "ShowMediaInfo")
+            {
+                bindings.push((c.bind)(k, Some("BrowsingPlaylist")));
+            }
             if c.id == "ShowMediaInfo" {
                 bindings.push((c.bind)(k, Some("MediaInfo")));
             } else if c.id == "PlaylistFilter" {

@@ -1,3 +1,19 @@
+## About & License
+
+**[NOT YET NAMED]** is an independent fork of [MavPlayer](https://github.com), originally created by [Drogobo].
+
+This project is **not affiliated with, endorsed by, or maintained by** the original MavPlayer author, nor does it have the same goals. It has been renamed and adapted to serve a different purpose and target audience.
+
+### Key Changes in This Fork
+
+* [Navedi 1–2 glavne promjene ili nove značajke koje si dodao]
+
+### License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for details.
+
+Below is forked MavPlayer README.md which will be replaced.
+
 # MavPlayer
 
 A fast, native media player for video, music, network streams and DVDs, for
@@ -14,45 +30,45 @@ one click away.
 ## Features
 
 **Playback**
-- Plays almost every audio and video format FFmpeg understands: MKV, MP4, MOV,
+* Plays almost every audio and video format FFmpeg understands: MKV, MP4, MOV,
   AVI, WebM, MPEG-TS/M2TS, VOB, FLV, WMV, OGG, FLAC, MP3, AAC, Opus, WAV, AC-3,
   DTS and many more; H.264, HEVC, AV1, VP9, MPEG-2/4 and other codecs.
-- Network streams: HTTP(S), HLS, RTSP, RTMP, SRT, FTP.
-- **DVDs** from a drive, a `VIDEO_TS` folder or an ISO image, with their
+* Network streams: HTTP(S), HLS, RTSP, RTMP, SRT, FTP.
+* **DVDs** from a drive, a `VIDEO_TS` folder or an ISO image, with their
   **menus**: buttons work with the arrow keys and Enter or with the mouse, and
   the disc picks titles, audio and subtitles and decides what plays next, as on
   a DVD player. Or skip the menus and play the main feature or any title
   directly, with chapter and angle selection. (Menus need libdvdnav, which the
   Windows build doesn't have; it plays titles directly.)
-- **Audio CDs** from a drive or a `.cue`/`.bin` image, with track names from
+* **Audio CDs** from a drive or a `.cue`/`.bin` image, with track names from
   CD-Text or the cue sheet, and gapless playback from one track to the next.
-- Hardware decoding (VA-API, NVDEC, D3D11VA/DXVA2, VideoToolbox), on by default,
+* Hardware decoding (VA-API, NVDEC, D3D11VA/DXVA2, VideoToolbox), on by default,
   with automatic fallback to software.
-- HDR10/HLG to SDR tone mapping, automatic deinterlacing, exact frame seeking,
+* HDR10/HLG to SDR tone mapping, automatic deinterlacing, exact frame seeking,
   frame stepping, A-B loop, playback speed 0.25×–4× with pitch preserved.
-- Resumes files where you left off.
-- Media keys and the desktop's player controls (MPRIS on Linux, the media
+* Resumes files where you left off.
+* Media keys and the desktop's player controls (MPRIS on Linux, the media
   overlay on Windows, Now Playing on macOS).
-- Opening files while MavPlayer is open can start a new window, or add to the
+* Opening files while MavPlayer is open can start a new window, or add to the
   open window's playlist (and play), or replace it: your choice in settings.
-- Optionally keeps running in the system tray when you close the window
+* Optionally keeps running in the system tray when you close the window
   (Preferences ▸ Playback, off by default), so the next file you open plays
   almost instantly. Click the tray icon to open the window; quit from its menu.
-- Optionally plays in the background (Preferences ▸ Playback, off by default):
+* Optionally plays in the background (Preferences ▸ Playback, off by default):
   closing the window while a file is open hides it in the tray and playback
   goes on. The tray icon's menu has Play/Pause, Previous and Next; clicking
   the icon shows or hides the window. Media ▸ Hide to Tray (Ctrl+W) does the
   same.
 
 **Timeline and playlist**
-- The seek bar can show a filmstrip of thumbnails, the audio waveform, or a
+* The seek bar can show a filmstrip of thumbnails, the audio waveform, or a
   colour barcode of the video (average colour, luma, saturation, dominant
   colours and more), with a thumbnail preview above the cursor while hovering.
   Set them apart for the window and fullscreen: right-click the seek bar.
-- Playlist entries can show thumbnails or waveforms, previewed by scrubbing
+* Playlist entries can show thumbnails or waveforms, previewed by scrubbing
   across them; the playlist can be filtered, and several items selected and
   dragged together. Chapters can show thumbnails too.
-- Thumbnails and waveforms are kept in an on-disk cache, limited in size and
+* Thumbnails and waveforms are kept in an on-disk cache, limited in size and
   age (Preferences).
 
 **Video**: aspect ratio override, crop, zoom, rotate and flip, brightness /
@@ -62,14 +78,14 @@ contrast / saturation / gamma / hue, sharpen, denoise, grayscale, invert.
 bicubic and nearest neighbour (for pixel art), GPU upscalers run through FFmpeg's
 libplacebo filter (Vulkan) when FFmpeg is built with it, as in every Linux
 and Windows package (not yet on macOS):
-- **Anime4K** with its six presets (A, B, C, A+A, B+B, C+A) in HQ and Fast
+* **Anime4K** with its six presets (A, B, C, A+A, B+B, C+A) in HQ and Fast
   versions.
-- **FSRCNNX** (16 and 8 filters), **ArtCNN** C4F16 (plain or denoise +
+* **FSRCNNX** (16 and 8 filters), **ArtCNN** C4F16 (plain or denoise +
   sharpen), **RAVU-Lite**, **AMD FSR**, **NVIDIA Image Scaling** and EWA
   Lanczos.
-- **KrigBilateral** chroma upscaling and **AMD CAS** sharpening on top of any
+* **KrigBilateral** chroma upscaling and **AMD CAS** sharpening on top of any
   of them.
-- Your own mpv-style `.glsl`/`.hook` shader file (NNEDI3, SSimSuperRes, …).
+* Your own mpv-style `.glsl`/`.hook` shader file (NNEDI3, SSimSuperRes, …).
 
 **Audio**: native PipeWire output on Linux; output device and channel layout selection (stereo through 7.1),
 10-band equalizer with presets, volume normalization, night mode (dynamic range
@@ -84,17 +100,17 @@ track by itself, and whether they are on is remembered for later videos and
 launches: only you turn them on or off.
 
 **Interface**
-- Light and dark themes that follow the system; menus, context menu, keyboard
+* Light and dark themes that follow the system; menus, context menu, keyboard
   shortcuts for everything (searchable and rebindable), drag and drop,
   mouse-wheel volume or seek.
-- Playlists (M3U/PLS load and save), shuffle, repeat, recent files. The
+* Playlists (M3U/PLS load and save), shuffle, repeat, recent files. The
   playlist works in fullscreen too, starting hidden there unless you choose
   otherwise.
-- Gapless playback: songs follow each other and loops repeat with no gap, down
+* Gapless playback: songs follow each other and loops repeat with no gap, down
   to the sample.
-- Uses your desktop's icon theme on Linux, falling back to built-in
+* Uses your desktop's icon theme on Linux, falling back to built-in
   [Papirus](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme) icons.
-- Native window decorations everywhere they exist.
+* Native window decorations everywhere they exist.
 
 ## Install
 
@@ -227,20 +243,20 @@ later version.
 
 Release builds also contain these components, under GPL-3.0-compatible licenses:
 
-- **FFmpeg** (GPL, configured with `--enable-gpl --enable-version3`), built
+* **FFmpeg** (GPL, configured with `--enable-gpl --enable-version3`), built
   with libdvdread and libdvdnav (GPL), dav1d (BSD) and zimg (WTFPL). On Linux
   also with libplacebo (LGPL-2.1-or-later) and the glslang shader compiler
   (BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0, and GPL-3.0 with the Bison
   exception for its generated parser); the Flatpak's libplacebo
   uses the runtime's shaderc (Apache-2.0). The Windows packages ship BtbN's
   GPL FFmpeg build, which includes libplacebo too.
-- **Papirus icons** (GPL-3.0), compiled into the binary as fallback icons.
-- **Upscaling shaders** (MIT and LGPL-3.0-or-later): Anime4K, ArtCNN, FSRCNNX,
+* **Papirus icons** (GPL-3.0), compiled into the binary as fallback icons.
+* **Upscaling shaders** (MIT and LGPL-3.0-or-later): Anime4K, ArtCNN, FSRCNNX,
   RAVU, AMD FSR and CAS, NVIDIA Image Scaling and KrigBilateral, compiled into
   the binary. See [`third_party/shaders`](third_party/shaders/README.md) for
   sources and [`LICENSES.txt`](third_party/shaders/LICENSES.txt) for the
   license texts, which packages install as `SHADER-LICENSES.txt`.
-- **GPUI** (Apache-2.0) and Rust crates under MIT/Apache-2.0.
+* **GPUI** (Apache-2.0) and Rust crates under MIT/Apache-2.0.
 
 `scripts/build-ffmpeg.sh` records the exact versions; their source code is
 available from each project.

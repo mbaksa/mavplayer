@@ -11,7 +11,7 @@ use crate::engine::{
 };
 use crate::playlist::{
     PlaylistItem,
-    collections::{PlaylistId, PlaylistItemId, thumbnail_cache},
+    collections::{PlaylistId, PlaylistItemId, ThumbnailSelection, thumbnail_cache},
 };
 use crate::settings::{PlaylistThumbnails, Settings};
 use gpui::{Bounds, ImageId, Pixels, Point};
@@ -37,7 +37,7 @@ pub(super) struct RepresentativeRow {
 impl RepresentativeRow {
     pub fn new(item: &PlaylistItem, settings: &Settings) -> Option<Self> {
         let key = Key::new(item, settings)?;
-        let target = key.representative_time(settings, item.duration?);
+        let target = key.representative_time(settings, item.duration?, item.thumbnail_selection);
         Some(Self { key, target, item: item.persistent_id })
     }
 }
@@ -63,12 +63,23 @@ impl Key {
     pub fn selection_key(&self) -> String {
         format!("{}:{}", self.stream, self.path.to_string_lossy())
     }
-    pub fn representative_time(&self, settings: &Settings, duration: f64) -> f64 {
-        settings
-            .playlist_thumbnail_times
-            .get(&self.selection_key())
-            .copied()
-            .filter(|t| t.is_finite() && *t >= 0.0 && *t <= duration)
+    fn selected_time(&self, settings: &Settings, duration: f64, selection: Option<ThumbnailSelection>) -> Option<f64> {
+        match selection {
+            Some(choice) => choice.time(self.stream),
+            None => settings.playlist_thumbnail_times.get(&self.selection_key()).copied(),
+        }
+        .filter(|t| t.is_finite() && *t >= 0.0 && *t <= duration)
+    }
+    pub fn has_selection(&self, settings: &Settings, duration: f64, selection: Option<ThumbnailSelection>) -> bool {
+        self.selected_time(settings, duration, selection).is_some()
+    }
+    pub fn representative_time(
+        &self,
+        settings: &Settings,
+        duration: f64,
+        selection: Option<ThumbnailSelection>,
+    ) -> f64 {
+        self.selected_time(settings, duration, selection)
             .unwrap_or(duration * crate::engine::thumbnails::representative_fraction(&self.path))
     }
     fn spec(&self) -> ThumbnailSpec {
@@ -1311,6 +1322,25 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(previews.pending.is_empty());
         assert!(previews.inline_worker.is_some());
+    }
+
+    #[test]
+    fn thumbnail_selection_is_independent_per_occurrence() {
+        let mut settings = Settings::default();
+        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: settings.thumbnail_cache_dir() };
+        settings.playlist_thumbnail_times.insert(key.selection_key(), 12.0);
+        let first = ThumbnailSelection::frame(0, 35.0);
+        let second = ThumbnailSelection::frame(0, 55.0);
+        let duration = 100.0;
+        assert_eq!(key.representative_time(&settings, duration, first), 35.0);
+        assert_eq!(key.representative_time(&settings, duration, second), 55.0);
+        assert_eq!(key.representative_time(&settings, duration, None), 12.0);
+        assert_eq!(
+            key.representative_time(&settings, duration, Some(ThumbnailSelection::Automatic)),
+            duration * crate::engine::thumbnails::representative_fraction(&key.path)
+        );
+        assert!(!key.has_selection(&settings, duration, Some(ThumbnailSelection::Automatic)));
+        assert_eq!(key.representative_time(&settings, duration, second), 55.0);
     }
 
     #[test]

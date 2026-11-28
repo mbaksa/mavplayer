@@ -161,6 +161,50 @@ pub enum PlaylistLabels {
     Both,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollectionPlaylistSort {
+    #[default]
+    Manual,
+    Name,
+    ItemCount,
+    Duration,
+}
+
+impl CollectionPlaylistSort {
+    pub const ALL: [Self; 4] = [Self::Manual, Self::Name, Self::ItemCount, Self::Duration];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual order",
+            Self::Name => "Name",
+            Self::ItemCount => "Item count",
+            Self::Duration => "Total duration",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistItemSort {
+    #[default]
+    Manual,
+    Title,
+    FileName,
+    Duration,
+}
+
+impl PlaylistItemSort {
+    pub const ALL: [Self; 4] = [Self::Manual, Self::Title, Self::FileName, Self::Duration];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual order",
+            Self::Title => "Title",
+            Self::FileName => "File name",
+            Self::Duration => "Duration",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaylistThumbnails {
     None,
@@ -279,6 +323,12 @@ pub struct Settings {
     pub scroll_action: ScrollAction,
     pub show_playlist: bool,
     pub playlist_width: f32,
+    pub collection_panel_width: f32,
+    pub collection_panel_replace: bool,
+    pub collection_panel_thumbnails: PlaylistThumbnails,
+    pub collection_order_locked: bool,
+    pub collection_playlist_sort: CollectionPlaylistSort,
+    pub collection_sort_descending: bool,
     pub playlist_autohide: bool,
     /// Independent fullscreen preferences; None preserves legacy settings.
     pub playlist_fullscreen_autohide: Option<bool>,
@@ -329,6 +379,8 @@ pub struct Settings {
     pub timeline_fullscreen_opacity: Option<u32>,
     pub timeline_fullscreen_height: Option<u32>,
     pub playlist_order_locked: bool,
+    pub playlist_item_sort: PlaylistItemSort,
+    pub playlist_sort_descending: bool,
     pub playlist_thumbnails: PlaylistThumbnails,
     pub playlist_compact_prefer_title: bool,
     pub playlist_inline_labels: PlaylistLabels,
@@ -411,6 +463,12 @@ impl Default for Settings {
             scroll_action: ScrollAction::Volume,
             show_playlist: false,
             playlist_width: 320.,
+            collection_panel_width: 280.,
+            collection_panel_replace: false,
+            collection_panel_thumbnails: PlaylistThumbnails::StaticInline,
+            collection_order_locked: false,
+            collection_playlist_sort: CollectionPlaylistSort::Manual,
+            collection_sort_descending: false,
             playlist_autohide: false,
             playlist_fullscreen_autohide: None,
             show_playlist_fullscreen: None,
@@ -448,6 +506,8 @@ impl Default for Settings {
             timeline_fullscreen_opacity: None,
             timeline_fullscreen_height: None,
             playlist_order_locked: false,
+            playlist_item_sort: PlaylistItemSort::Manual,
+            playlist_sort_descending: false,
             playlist_thumbnails: PlaylistThumbnails::InlineSide,
             playlist_compact_prefer_title: true,
             playlist_inline_labels: PlaylistLabels::Both,
@@ -829,6 +889,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collection_panel_preferences_roundtrip() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.collection_panel_width, 280.);
+        assert!(!settings.collection_panel_replace);
+        assert_eq!(settings.collection_panel_thumbnails, PlaylistThumbnails::StaticInline);
+        settings.collection_panel_thumbnails = PlaylistThumbnails::None;
+        assert!(!settings.collection_order_locked);
+        assert_eq!(settings.collection_playlist_sort, CollectionPlaylistSort::Manual);
+        settings.collection_order_locked = true;
+        settings.collection_playlist_sort = CollectionPlaylistSort::Duration;
+        settings.collection_sort_descending = true;
+        settings.collection_panel_width = 350.;
+        settings.collection_panel_replace = true;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.collection_panel_width, 350.);
+        assert!(restored.collection_panel_replace);
+        assert_eq!(restored.collection_panel_thumbnails, PlaylistThumbnails::None);
+        assert!(restored.collection_order_locked);
+        assert_eq!(restored.collection_playlist_sort, CollectionPlaylistSort::Duration);
+        assert!(restored.collection_sort_descending);
+    }
+
+    #[test]
     fn playlist_preview_preferences_roundtrip() {
         let mut settings = Settings::default();
         assert_eq!(settings.playlist_thumbnails, PlaylistThumbnails::InlineSide);
@@ -840,13 +923,19 @@ mod tests {
         assert!(PlaylistThumbnails::StaticInline.inline() && !PlaylistThumbnails::StaticInline.scrubbing());
         assert!(PlaylistThumbnails::Hover.side() && !PlaylistThumbnails::Hover.inline());
         settings.playlist_width = 425.;
+        assert_eq!(settings.playlist_item_sort, PlaylistItemSort::Manual);
+        assert!(!settings.playlist_sort_descending);
         settings.playlist_order_locked = true;
+        settings.playlist_item_sort = PlaylistItemSort::Duration;
+        settings.playlist_sort_descending = true;
         settings.playlist_compact_prefer_title = false;
         settings.playlist_inline_labels = PlaylistLabels::FileName;
         settings.playlist_thumbnail_times.insert("0:example.mp4".into(), 25.);
         let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.playlist_width, 425.);
         assert!(restored.playlist_order_locked);
+        assert_eq!(restored.playlist_item_sort, PlaylistItemSort::Duration);
+        assert!(restored.playlist_sort_descending);
         assert!(!restored.playlist_compact_prefer_title);
         assert_eq!(restored.playlist_inline_labels, PlaylistLabels::FileName);
         assert_eq!(restored.playlist_thumbnail_times.get("0:example.mp4"), Some(&25.));

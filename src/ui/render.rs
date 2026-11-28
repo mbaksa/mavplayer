@@ -21,8 +21,8 @@ use crate::settings::{
     BarControl, PlaylistLabels, PlaylistThumbnails, RepeatMode, ScrollAction, SubStyle, TimelineVisualization,
 };
 use gpui::{
-    AnyElement, AnyView, Bounds, ClickEvent, Context, Corners, CursorStyle, Decorations, Div, DragMoveEvent, ElementId,
-    ExternalPaths, Focusable, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Corners, CursorStyle, Decorations, Div, DragMoveEvent,
+    ElementId, ExternalPaths, Focusable, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
     RenderImage, ResizeEdge, Resource, ScrollDelta, ScrollWheelEvent, SharedString, Stateful, StyleRefinement, Window,
     WindowControlArea, canvas, deferred, div, img, point, prelude::*, px, relative, rgba, size,
 };
@@ -30,6 +30,34 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+// Resolve relative paths lexically, without touching media files (including offline media).
+fn clipboard_media_path(source: &MediaSource) -> String {
+    match source {
+        MediaSource::File(path) => {
+            std::path::absolute(path).unwrap_or_else(|_| path.clone()).to_string_lossy().into_owned()
+        }
+        _ => source.key(),
+    }
+}
+
+#[cfg(test)]
+mod clipboard_media_path_tests {
+    use super::*;
+
+    #[test]
+    fn copies_urls_and_absolute_paths_without_accessing_media() {
+        let url = "https://example.invalid/a%20b.flac";
+        assert_eq!(clipboard_media_path(&MediaSource::Url(url.into())), url);
+        let path = std::env::temp_dir().join("missing media file.flac");
+        assert_eq!(clipboard_media_path(&MediaSource::File(path.clone())), path.to_string_lossy());
+        let relative = std::path::PathBuf::from("relative media.flac");
+        assert_eq!(
+            clipboard_media_path(&MediaSource::File(relative.clone())),
+            std::path::absolute(relative).unwrap().to_string_lossy()
+        );
+    }
+}
 
 pub(super) fn waveform_badge(color: Hsla) -> AnyElement {
     canvas(
@@ -65,7 +93,7 @@ fn audio_preview_column(
     Some([slice.iter().map(|p| p[0]).min()?, slice.iter().map(|p| p[1]).max()?])
 }
 
-fn audio_zoom_preview(
+pub(super) fn audio_zoom_preview(
     peaks: Arc<crate::engine::waveform::Peaks>,
     duration: f64,
     fraction: f32,
@@ -1958,7 +1986,10 @@ impl PlayerView {
         self.playlist_scrub_bounds.borrow_mut().clear();
         let t = self.theme;
         let viewport = window.viewport_size();
-        let max_width = (f32::from(viewport.width) - 120.).max(120.);
+        let max_width = (f32::from(viewport.width)
+            - 120.
+            - if self.collection_panel.open && !self.collection_panel.replace_media { 120. } else { 0. })
+        .max(120.);
         let width = self.settings.playlist_width.clamp(120., max_width);
         let total_count = self.playlist.items.len();
         let filter_input = if self.playlist_filter_open {
@@ -1970,8 +2001,6 @@ impl PlayerView {
         let count = filtered.len();
         let total: f64 = self.playlist.items.iter().filter_map(|i| i.duration).sum();
         let selected_count = self.playlist_selection.ids(&self.playlist.items).len();
-        let switch_bounds = Rc::new(Cell::new(Bounds::default()));
-        let measured_switch = switch_bounds.clone();
         let collection_bounds = Rc::new(Cell::new(Bounds::default()));
         let measured_collection = collection_bounds.clone();
         let collection_header = div()
@@ -2031,7 +2060,6 @@ impl PlayerView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover))
-                    .child(canvas(move |b, _, _| measured_switch.set(b), |_, _, _, _| {}).absolute().size_full())
                     .child(
                         div()
                             .flex_1()
@@ -2056,13 +2084,16 @@ impl PlayerView {
                                 }
                             ))),
                     )
-                    .child(icon(Icon::DropDown, px(12.), t.text_dim))
+                    .child(icon(
+                        if self.collection_panel.open { Icon::ChevronRight } else { Icon::ChevronLeft },
+                        px(12.),
+                        t.text_dim,
+                    ))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         if ev.is_right_click() {
                             return;
                         }
-                        window.focus(&this.playlist_focus);
-                        this.open_playlist_switch(super::menu::below(switch_bounds.get()), window, cx);
+                        this.toggle_collection_panel(window, cx);
                         cx.stop_propagation();
                     })),
             )
@@ -2135,8 +2166,7 @@ impl PlayerView {
         });
         let current = self.playlist.current;
         let drop_at = self.pl_drop;
-        let filter_active = self.playlist_filter_open
-            && self.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty());
+        let can_reorder = self.playlist_can_reorder(cx);
         let list = gpui::uniform_list(
             "playlist-items",
             count,
@@ -2144,7 +2174,7 @@ impl PlayerView {
                 this.playlist_row_bounds.borrow_mut().clear();
                 this.playlist_scrub_bounds.borrow_mut().clear();
                 let t = this.theme;
-                let badge_entries = range
+                let mut badge_entries: Vec<_> = range
                     .clone()
                     .filter_map(|i| {
                         filtered
@@ -2153,6 +2183,16 @@ impl PlayerView {
                             .and_then(|it| super::cache_badges::Entry::new(it, &this.settings))
                     })
                     .collect();
+                if let Some(entry) = this
+                    .menu
+                    .as_ref()
+                    .and_then(|m| m.playlist_item)
+                    .and_then(|id| this.playlist.items.iter().find(|it| it.id == id && it.video_stream.is_none()))
+                    .and_then(|it| super::cache_badges::Entry::new(it, &this.settings))
+                    && !badge_entries.contains(&entry)
+                {
+                    badge_entries.push(entry);
+                }
                 this.cache_badges.retain_visible(badge_entries);
                 let audio_playlist = if this.settings.playlist_thumbnails != crate::settings::PlaylistThumbnails::None {
                     this.playlist_library.active_playlist_id()
@@ -2243,8 +2283,9 @@ impl PlayerView {
                         let key = super::playlist_thumbnails::Key::new(it, &this.settings);
                         let entry = super::cache_badges::Entry::new(it, &this.settings);
                         let cached = entry.as_ref().map(|entry| this.cache_badges.get(entry)).unwrap_or_default();
+                        let panel_item = this.menu.as_ref().and_then(|m| m.playlist_item);
                         let audio_peaks = if it.video_stream.is_none()
-                            && mode.scrubbing()
+                            && (mode.scrubbing() || panel_item == Some(item_id))
                             && duration.is_finite()
                             && duration > 0.0
                         {
@@ -2259,7 +2300,7 @@ impl PlayerView {
                             .filter(|h| {
                                 entry.as_ref() == Some(&h.entry)
                                     && audio_peaks.is_some()
-                                    && this.menu.is_none()
+                                    && (this.menu.is_none() || panel_item == Some(item_id))
                                     && this.dialog.is_none()
                                     && !dragging
                                     && this.playlist_pan.is_none()
@@ -2267,8 +2308,9 @@ impl PlayerView {
                             })
                             .map(|h| h.fraction);
                         let audio_preview = if it.video_stream.is_none() && mode.inline() {
-                            if let Some((fraction, peaks)) =
-                                audio_fraction.zip(audio_peaks.clone()).filter(|_| mode == PlaylistThumbnails::Inline)
+                            if let Some((fraction, peaks)) = audio_fraction
+                                .zip(audio_peaks.clone())
+                                .filter(|_| mode == PlaylistThumbnails::Inline && panel_item.is_none())
                             {
                                 dur = format_time(duration * f64::from(fraction));
                                 Some(audio_zoom_preview(peaks, duration, fraction, t.accent, 72.0, 44.0))
@@ -2284,7 +2326,6 @@ impl PlayerView {
                         let audio_entry = entry.filter(|_| audio_peaks.is_some());
                         // Scrubbing reads cached filmstrip samples. Without them a row has
                         // nothing to scrub through, so it behaves like a static thumbnail.
-                        let panel_item = this.menu.as_ref().and_then(|m| m.playlist_item);
                         let can_scrub = audio_entry.is_some()
                             || (mode.scrubbing() || panel_item == Some(item_id))
                                 && key.as_ref().is_some_and(|key| {
@@ -2297,7 +2338,8 @@ impl PlayerView {
                         let scrub_bounds = this.playlist_scrub_bounds.clone();
                         let image = if mode.inline() {
                             key.as_ref().and_then(|key| {
-                                let representative = key.representative_time(&this.settings, duration);
+                                let representative =
+                                    key.representative_time(&this.settings, duration, it.thumbnail_selection);
                                 let scrub = mode == PlaylistThumbnails::Inline
                                     && (this.menu.is_none() || panel_item == Some(item_id))
                                     && this.playlist_previews.hover.as_ref().is_some_and(|h| h.id == item_id);
@@ -2724,7 +2766,7 @@ impl PlayerView {
                             }))
                             .when(dragging && drop_at == Some(i), |d| d.child(marker(true)))
                             .when(dragging && i + 1 == count && drop_at == Some(count), |d| d.child(marker(false)))
-                            .when(!filter_active && !this.settings.playlist_order_locked, |d| {
+                            .when(can_reorder, |d| {
                                 d.on_drag(drag_value, move |d, _, _, cx| {
                                     let title = d.title.clone();
                                     cx.new(|_| PlaylistDragPreview { title, theme: t })
@@ -2796,24 +2838,18 @@ impl PlayerView {
         .pl_1()
         .pr(px(super::widgets::SCROLLBAR_W))
         .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-            if this.settings.playlist_order_locked
-                || this.playlist_filter_open
-                    && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty())
-            {
+            if !this.playlist_can_reorder(cx) {
+                this.pl_drop = None;
                 return;
             }
             this.update_playlist_drop(ev.bounds, ev.event.position, cx);
         }))
         .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<PlaylistDrag>, _, cx| {
-            if this.settings.playlist_order_locked {
+            if !this.playlist_can_reorder(cx) {
+                this.pl_drop = None;
                 return;
             }
             this.playlist_dragging = true;
-            if this.playlist_filter_open
-                && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty())
-            {
-                return;
-            }
             let drag = ev.drag(cx);
             let at = if drag.ids.len() > 1 && ev.bounds.contains(&ev.event.position) {
                 let scroll = this.pl_scroll.0.borrow().base_handle.offset().y;
@@ -2835,10 +2871,8 @@ impl PlayerView {
             }
         }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-            let filtered = this.settings.playlist_order_locked
-                || this.playlist_filter_open
-                    && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty());
-            let at = if filtered {
+            let at = if !this.playlist_can_reorder(cx) {
+                this.pl_drop = None;
                 this.playlist.items.len()
             } else {
                 this.pl_drop.take().unwrap_or(this.playlist.items.len())
@@ -2851,7 +2885,7 @@ impl PlayerView {
         }))
         .on_drop(cx.listener(|this, d: &PlaylistDrag, _, cx| {
             this.playlist_dragging = false;
-            if this.settings.playlist_order_locked {
+            if !this.playlist_can_reorder(cx) {
                 this.pl_drop = None;
                 return;
             }
@@ -3259,10 +3293,11 @@ impl PlayerView {
             self.playlist_selection.single(item_id);
         }
         self.playlist_previews.pointer = Some(pos);
+        self.cache_badges.audio_hover = None;
         if self.playlist_previews.hover.as_ref().is_some_and(|h| h.id != item_id) {
             self.playlist_previews.hover = None;
         }
-        let items = self.playlist_item_menu(index);
+        let items = self.playlist_item_menu(index, cx);
         let width = px(400.).min((window.viewport_size().width - px(8.)).max(px(100.)));
         let x = (self.playlist_bounds.get().left() - width - px(4.)).max(px(4.));
         self.open_menu(items, point(x, row_top), None, cx);
@@ -3287,8 +3322,35 @@ impl PlayerView {
             return false;
         };
         let Some(item) = self.playlist.items.iter().find(|it| it.id == id) else { return false };
-        let Some(key) = super::playlist_thumbnails::Key::new(item, &self.settings) else { return false };
         let fraction = frac_in(bounds, pos, false);
+        if item.video_stream.is_none() {
+            let duration = item.duration.unwrap_or_default();
+            if let Some(entry) = super::cache_badges::Entry::new(item, &self.settings)
+                && duration.is_finite()
+                && duration > 0.0
+                && self.cache_badges.audio_peaks(&entry).is_some()
+            {
+                if self.cache_badges.audio_hover.as_ref().is_some_and(|h| {
+                    h.entry == entry
+                        && h.fraction == fraction
+                        && h.bounds.origin == bounds.origin
+                        && h.bounds.size == bounds.size
+                }) {
+                    return true;
+                }
+                self.playlist_previews.hover = None;
+                self.cache_badges.audio_hover =
+                    Some(super::cache_badges::AudioHover { entry, duration, fraction, bounds });
+                self.refresh_playlist_hover(cx);
+                cx.notify();
+                return true;
+            }
+        }
+        let Some(key) = super::playlist_thumbnails::Key::new(item, &self.settings) else {
+            self.clear_playlist_panel_scrub(cx);
+            return false;
+        };
+        self.cache_badges.audio_hover = None;
         if self.playlist_previews.hover.as_ref().is_some_and(|h| h.id == id && h.fraction == fraction && h.key == key) {
             return true;
         }
@@ -3305,9 +3367,13 @@ impl PlayerView {
     }
 
     pub(super) fn clear_playlist_panel_scrub(&mut self, cx: &mut Context<Self>) {
-        if self.menu.as_ref().and_then(|m| m.playlist_item).is_some() && self.playlist_previews.hover.take().is_some() {
-            self.refresh_playlist_hover(cx);
-            cx.notify();
+        if self.menu.as_ref().and_then(|m| m.playlist_item).is_some() {
+            let video = self.playlist_previews.hover.take().is_some();
+            let audio = self.cache_badges.audio_hover.take().is_some();
+            if video || audio {
+                self.refresh_playlist_hover(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -3326,45 +3392,53 @@ impl PlayerView {
 
     pub(super) fn save_playlist_panel_thumbnail(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some((key, preview)) = self.playlist_panel_scrub_preview(id) {
-            self.set_playlist_panel_thumbnail(key, preview, cx);
+            self.set_playlist_panel_thumbnail(id, key, preview, cx);
         }
     }
 
     fn set_playlist_panel_thumbnail(
         &mut self,
+        id: u64,
         key: super::playlist_thumbnails::Key,
         preview: super::thumbnails::Preview,
         cx: &mut Context<Self>,
     ) {
-        self.settings.playlist_thumbnail_times.insert(key.selection_key(), preview.time);
+        if !self.playlist_library.writable {
+            self.osd("Could not set thumbnail — this playlist is open for viewing only.", cx);
+            return;
+        }
+        let Some(selection) = crate::playlist::collections::ThumbnailSelection::frame(key.stream, preview.time) else {
+            return;
+        };
+        let Some(item) = self.playlist.items.iter_mut().find(|item| item.id == id) else {
+            return;
+        };
+        let Some(duration) = item.duration else {
+            return;
+        };
+        item.thumbnail_selection = Some(selection);
+        let target = key.representative_time(&self.settings, duration, item.thumbnail_selection);
         let sample = preview.sample().map(Arc::new);
-        self.playlist_previews.remember_selection(key.clone(), preview.time, preview);
-        self.queue_playlist_thumbnail_selection(&key, sample);
-        self.settings.save();
+        self.playlist_previews.remember_selection(key, target, preview);
+        self.queue_playlist_thumbnail_selection(id, sample);
+        self.save_playlist_session(true, false);
         cx.notify();
     }
 
     fn queue_playlist_thumbnail_selection(
         &mut self,
-        key: &super::playlist_thumbnails::Key,
+        id: u64,
         sample: Option<Arc<crate::engine::thumbnails::Thumbnail>>,
     ) {
         let Some(playlist) = self.playlist_library.active_playlist_id() else {
             return;
         };
-        // Selection is currently shared by media path and stream, so update all
-        // occurrences in this playlist, including those outside the viewport.
         let rows = self
             .playlist
             .items
             .iter()
-            .filter_map(|item| {
-                let item_key = super::playlist_thumbnails::Key::new(item, &self.settings)?;
-                if item_key.path != key.path || item_key.stream != key.stream {
-                    return None;
-                }
-                super::playlist_thumbnails::RepresentativeRow::new(item, &self.settings)
-            })
+            .filter(|item| item.id == id)
+            .filter_map(|item| super::playlist_thumbnails::RepresentativeRow::new(item, &self.settings))
             .collect();
         self.playlist_previews.queue_selection_write(playlist, rows, sample);
     }
@@ -3380,20 +3454,26 @@ impl PlayerView {
         {
             return None;
         }
-        let has_override = self.settings.playlist_thumbnail_times.contains_key(&key.selection_key());
+        let has_override =
+            key.has_selection(&self.settings, item.duration.unwrap_or_default(), item.thumbnail_selection);
         Some(
             M::action("Reset thumbnail", move |this, _, cx| {
-                this.settings.playlist_thumbnail_times.remove(&key.selection_key());
-                this.queue_playlist_thumbnail_selection(&key, None);
-                this.settings.save();
-                cx.notify();
+                if !this.playlist_library.writable {
+                    return;
+                }
+                if let Some(item) = this.playlist.items.iter_mut().find(|item| item.id == id) {
+                    item.thumbnail_selection = Some(crate::playlist::collections::ThumbnailSelection::Automatic);
+                    this.queue_playlist_thumbnail_selection(id, None);
+                    this.save_playlist_session(true, false);
+                    cx.notify();
+                }
             })
             .icon(Icon::Reset)
-            .enabled(has_override),
+            .enabled(self.playlist_library.writable && has_override),
         )
     }
 
-    fn playlist_item_menu(&self, i: usize) -> Vec<M> {
+    fn playlist_item_menu(&self, i: usize, cx: &App) -> Vec<M> {
         let Some(item) = self.playlist.items.get(i) else {
             return Vec::new();
         };
@@ -3407,6 +3487,7 @@ impl PlayerView {
         let up = ids.clone();
         let down = ids.clone();
         let remove = ids.clone();
+        let copy_paths: std::collections::HashSet<_> = ids.iter().copied().collect();
         let mut v = vec![
             M::action(if count > 1 { "Play this item" } else { "Play" }, move |this, w, cx| {
                 if let Some(index) = this.playlist.items.iter().position(|it| it.id == item_id) {
@@ -3421,10 +3502,10 @@ impl PlayerView {
             M::Header("ORGANIZE".into()),
             M::action("Move Up", move |this, _, cx| this.move_playlist_items(&up, true, cx))
                 .icon(Icon::Up)
-                .enabled(!self.settings.playlist_order_locked && self.playlist.can_move_selected(&ids, true)),
+                .enabled(self.playlist_can_reorder(cx) && self.playlist.can_move_selected(&ids, true)),
             M::action("Move Down", move |this, _, cx| this.move_playlist_items(&down, false, cx))
                 .icon(Icon::Down)
-                .enabled(!self.settings.playlist_order_locked && self.playlist.can_move_selected(&ids, false)),
+                .enabled(self.playlist_can_reorder(cx) && self.playlist.can_move_selected(&ids, false)),
             M::action(if count > 1 { format!("Remove {count} items") } else { "Remove".into() }, move |this, w, cx| {
                 this.remove_playlist_items(&remove, w, cx)
             })
@@ -3452,6 +3533,25 @@ impl PlayerView {
             })
             .enabled(self.playlist_library.writable && self.playlist_library.collection_id().is_some()),
         );
+        v.push(M::Header("SOURCE".into()));
+        if count == 1
+            && let MediaSource::File(p) = &item.source
+        {
+            let p = p.clone();
+            v.push(M::action("Show in File Manager", move |_, _, cx| cx.reveal_path(&p)).icon(Icon::OpenFolder));
+        }
+        v.push(M::action(if count > 1 { "Copy file paths" } else { "Copy file path" }, move |this, _, cx| {
+            let paths = this
+                .playlist
+                .items
+                .iter()
+                .filter(|item| copy_paths.contains(&item.id))
+                .map(|item| clipboard_media_path(&item.source))
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(paths.join("\n")));
+            }
+        }));
         let can_representative = self.playlist.items.iter().any(|it| {
             ids.contains(&it.id)
                 && matches!(it.source, MediaSource::File(_))
@@ -3502,10 +3602,7 @@ impl PlayerView {
             v.append(&mut waveforms);
             return v;
         }
-        if let MediaSource::File(p) = &item.source {
-            v.push(M::Header("SOURCE".into()));
-            let p = p.clone();
-            v.push(M::action("Show in File Manager", move |_, _, cx| cx.reveal_path(&p)).icon(Icon::OpenFolder));
+        if matches!(&item.source, MediaSource::File(_)) {
             v.push(M::Header("GENERATE".into()));
             let missing = ids.clone();
             let representatives = ids.clone();
@@ -3581,13 +3678,33 @@ impl PlayerView {
     /// Everything in the window but the picture (see [`Chrome`]).
     pub fn render_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.age_sub_images();
+        let replace_media = self.settings.collection_panel_replace || f32::from(window.viewport_size().width) < 400.;
+        if self.collection_panel.open && replace_media && !self.collection_panel.replace_media {
+            self.stop_playlist_pan();
+            self.playlist_previews.hover = None;
+            self.playlist_previews.pointer = None;
+            self.cache_badges.audio_hover = None;
+        }
+        self.collection_panel.replace_media = replace_media;
+        let _ = self.validate_collection_scrub(window, cx);
+        if self.browsed_playlist_id().is_none() {
+            self.collection_panel.browse.hide();
+            if self.collection_panel.browse.focus.is_focused(window) {
+                if self.collection_panel.open && self.playlist_region_shown() {
+                    window.focus(&self.collection_panel.focus);
+                } else {
+                    window.focus(&self.focus);
+                }
+            }
+        }
         if !self.playlist_shown()
-            || self.menu.is_some()
+            || self.menu.as_ref().is_some_and(|m| m.playlist_item.is_none())
             || self.dialog.is_some()
             || cx.has_active_drag()
             || self.playlist_pan.is_some()
             || !window.is_window_hovered()
-            || !super::playlist_thumbnails::PlaylistPreviews::mode(&self.settings).scrubbing()
+            || (!super::playlist_thumbnails::PlaylistPreviews::mode(&self.settings).scrubbing()
+                && self.menu.as_ref().and_then(|m| m.playlist_item).is_none())
             || self.cache_badges.audio_hover.as_ref().is_some_and(|h| !h.bounds.contains(&window.mouse_position()))
         {
             self.cache_badges.audio_hover = None;
@@ -3600,13 +3717,28 @@ impl PlayerView {
             && self.dialog.is_none()
             && self.inputs.get("playlist_switch").is_some_and(|input| input.focus_handle(cx).is_focused(window))
         {
-            window.focus(&self.playlist_focus);
+            if self.collection_panel.open && self.playlist_region_shown() {
+                window.focus(&self.collection_panel.focus);
+            } else {
+                window.focus(&self.playlist_focus);
+            }
         }
         let overlay_open = self.dialog.is_some() || self.menu.is_some() || self.editing_volume;
         let playlist_filter_focused = self.playlist_shown()
             && self.playlist_filter_open
             && self.inputs.get("playlist_filter").is_some_and(|input| input.focus_handle(cx).is_focused(window));
         let playlist_focused = self.playlist_shown() && self.playlist_focus.is_focused(window);
+        let browse_focused = self.browse_keyboard_focused(window, cx);
+        let collection_focused = self.collection_panel.open
+            && self.playlist_region_shown()
+            && self.collection_panel.focus.is_focused(window);
+        let collection_filter_focused =
+            self.collection_panel.open && self.playlist_region_shown() && self.collection_filter_focused(window, cx);
+        if (!self.collection_panel.open || !self.playlist_region_shown())
+            && (self.collection_panel.focus.is_focused(window) || self.collection_filter_focused(window, cx))
+        {
+            window.focus(&self.focus);
+        }
         if !self.playlist_shown()
             && (self.playlist_focus.is_focused(window)
                 || self.inputs.get("playlist_filter").is_some_and(|input| input.focus_handle(cx).is_focused(window)))
@@ -3616,7 +3748,7 @@ impl PlayerView {
 
         let autohide = self.playlist_autohide();
         let main = div().relative().flex_1().min_h_0().flex().child(self.video_area(window, cx)).when(
-            self.playlist_shown(),
+            self.playlist_region_shown(),
             |d| {
                 let reserve = if fullscreen && self.controls_visible() {
                     FULLSCREEN_CONTROL_BAR_H
@@ -3628,15 +3760,39 @@ impl PlayerView {
                 } else {
                     0.
                 };
-                d.child(
-                    div()
-                        .flex_none()
+                let mut group = div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .pb(px(reserve))
+                    .when(autohide, |d| d.absolute().right_0().top_0().bottom_0().occlude());
+                if self.collection_panel.open {
+                    group = group.w(px(self.collection_region_width(f32::from(window.viewport_size().width))));
+                    let bounds = self.collection_panel.region_bounds.clone();
+                    let mut panels = div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
                         .flex()
-                        .flex_col()
-                        .pb(px(reserve))
-                        .when(autohide, |d| d.absolute().right_0().top_0().bottom_0().occlude())
-                        .child(self.playlist_panel(window, cx)),
-                )
+                        .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                        .child(self.render_collection_panel(window, cx));
+                    if let Some(id) = self.browsed_playlist_id() {
+                        panels = panels.child(self.render_browsed_playlist(id, window, cx));
+                    } else if self.playlist_shown() {
+                        self.collection_panel.browse.hide();
+                        panels = panels.child(
+                            div().flex_none().flex().flex_col().min_h_0().child(self.playlist_panel(window, cx)),
+                        );
+                    } else {
+                        self.playlist_bounds.set(Bounds::default());
+                        self.playlist_row_bounds.borrow_mut().clear();
+                        self.playlist_scrub_bounds.borrow_mut().clear();
+                    }
+                    group = group.child(panels);
+                } else {
+                    group = group.child(self.playlist_panel(window, cx));
+                }
+                d.child(group)
             },
         );
 
@@ -3651,6 +3807,16 @@ impl PlayerView {
                     } else {
                         "Overlay"
                     }
+                } else if collection_filter_focused {
+                    "EditingCollectionText"
+                } else if browse_focused {
+                    "BrowsingPlaylist"
+                } else if collection_focused {
+                    if self.browsed_playlist_id().is_some() {
+                        "CollectionBrowser BrowsingPlaylist"
+                    } else {
+                        "Player CollectionBrowser"
+                    }
                 } else if playlist_filter_focused {
                     // Text input must not inherit playback or DVD shortcuts.
                     "EditingText"
@@ -3658,8 +3824,8 @@ impl PlayerView {
                     "Player Playlist PlaylistVisible"
                 } else if self.dvd_buttons() {
                     // Both: the player's shortcuts, with the disc's buttons on top.
-                    if self.playlist_shown() { "Player DvdMenu PlaylistVisible" } else { "Player DvdMenu" }
-                } else if self.playlist_shown() {
+                    if self.playlist_region_shown() { "Player DvdMenu PlaylistVisible" } else { "Player DvdMenu" }
+                } else if self.playlist_region_shown() {
                     "Player PlaylistVisible"
                 } else {
                     CTX
@@ -3673,6 +3839,9 @@ impl PlayerView {
                 .text_size(px(13.))
                 .font_family(".SystemUIFont")
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                    if this.validate_collection_scrub(window, cx) {
+                        cx.notify();
+                    }
                     this.playlist_previews.pointer = Some(ev.position);
                     if this.cache_badges.audio_hover.as_ref().is_some_and(|h| !h.bounds.contains(&ev.position)) {
                         this.cache_badges.audio_hover = None;
@@ -3734,8 +3903,13 @@ impl PlayerView {
                         // An occluding playlist overlay can also cause root hover exit.
                         if this.playlist_autohide()
                             && window.is_window_hovered()
-                            && this.playlist_shown()
-                            && this.playlist_bounds.get().contains(&window.mouse_position())
+                            && this.playlist_region_shown()
+                            && (if this.collection_panel.open {
+                                this.collection_panel.region_bounds.get()
+                            } else {
+                                this.playlist_bounds.get()
+                            })
+                            .contains(&window.mouse_position())
                         {
                             return;
                         }
@@ -3856,10 +4030,14 @@ impl PlayerView {
                 let control_bounds = self.control_bounds.clone();
                 let fullscreen_controls = fullscreen && self.controls_visible();
                 let playlist_overlay_width = if autohide {
-                    px(self
-                        .settings
-                        .playlist_width
-                        .clamp(120., (f32::from(window.viewport_size().width) - 120.).max(120.)))
+                    if self.collection_panel.open {
+                        px(self.collection_region_width(f32::from(window.viewport_size().width)))
+                    } else {
+                        px(self
+                            .settings
+                            .playlist_width
+                            .clamp(120., (f32::from(window.viewport_size().width) - 120.).max(120.)))
+                    }
                 } else {
                     px(0.)
                 };
@@ -3935,6 +4113,19 @@ impl PlayerView {
                     .with_priority(5),
                 );
             }
+        }
+        if let Some(preview) = self.collection_scrub_popup(window, cx) {
+            root = root.child(preview);
+        }
+        // The panel may be the first consumer of the audio texture (e.g. None mode).
+        if let Some(item) = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.playlist_item)
+            .and_then(|id| self.playlist.items.iter().find(|it| it.id == id && it.video_stream.is_none()))
+            && let Some(entry) = super::cache_badges::Entry::new(item, &self.settings)
+        {
+            let _ = self.cache_badges.waveform(&entry, t.accent);
         }
         if let Some(m) = self.render_menu(window, cx) {
             root = root.child(m);

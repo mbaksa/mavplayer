@@ -6,6 +6,8 @@ mod background_priority;
 pub mod bar;
 mod barcode;
 mod cache_badges;
+mod collection_browse;
+mod collection_panel;
 pub mod dialogs;
 pub mod keymap;
 pub mod media_keys;

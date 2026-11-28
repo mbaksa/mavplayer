@@ -36,13 +36,16 @@ fn raster_bits(peaks: &waveform::Peaks) -> anyhow::Result<Vec<u8>> {
 }
 
 fn encode_mask(peaks: &waveform::Peaks) -> anyhow::Result<Vec<u8>> {
-    let bits = raster_bits(peaks)?;
+    encode_mask_bits(&raster_bits(peaks)?)
+}
+
+fn encode_mask_bits(bits: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut output = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut output, W as u32, H as u32);
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::One);
-        encoder.write_header()?.write_image_data(&bits)?;
+        encoder.write_header()?.write_image_data(bits)?;
     }
     Ok(output)
 }
@@ -67,6 +70,37 @@ fn decode_mask(bytes: &[u8]) -> anyhow::Result<image::GrayImage> {
         "unexpected waveform mask layout"
     );
     Ok(expand_bits(&bits))
+}
+
+fn mask_thumbnail(mask: &image::GrayImage, color: Hsla) -> crate::engine::thumbnails::Thumbnail {
+    let rgb = gpui::Rgba::from(color);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let raster = image::RgbaImage::from_fn(W as u32, H as u32, |x, y| {
+        image::Rgba([byte(rgb.b), byte(rgb.g), byte(rgb.r), byte(rgb.a * mask.get_pixel(x, y)[0] as f32 / 255.0)])
+    });
+    crate::engine::thumbnails::Thumbnail { time: 0.0, image: raster }
+}
+
+/// The browsing worker uses the same validated, theme-independent PNG mask.
+pub(super) fn browse_waveform_thumbnail(png: &[u8], color: Hsla) -> Option<crate::engine::thumbnails::Thumbnail> {
+    Some(mask_thumbnail(&decode_mask(png).ok()?, color))
+}
+
+/// Cache-only fallback for browsing a playlist with no packed waveform yet.
+pub(super) fn browse_cached_audio_thumbnail(
+    path: &std::path::Path,
+    stream: usize,
+    directory: &std::path::Path,
+    color: Hsla,
+    persist: bool,
+) -> Option<(crate::engine::thumbnails::Thumbnail, Option<(Vec<u8>, waveform::Peaks)>)> {
+    let peaks = waveform::load_cached(path, stream, directory).ok()?;
+    let bits = raster_bits(&peaks).ok()?;
+    let thumbnail = mask_thumbnail(&expand_bits(&bits), color);
+    // Encode the theme-independent PNG from the same raster; an encoding
+    // failure must not prevent the existing waveform from being displayed.
+    let payload = if persist { encode_mask_bits(&bits).ok().map(|png| (png, peaks)) } else { None };
+    Some((thumbnail, payload))
 }
 
 fn expand_bits(bits: &[u8]) -> image::GrayImage {
@@ -333,6 +367,12 @@ impl CacheBadges {
         (key == entry && !peaks.is_empty()).then(|| peaks.clone())
     }
 
+    pub(super) fn cached_waveform(&self, entry: &Entry, color: Hsla) -> Option<&Preview> {
+        let (key, _, _, _, preview) = self.waveforms.get(&entry.id)?;
+        let (old_color, preview) = preview.as_ref()?;
+        (key == entry && *old_color == color).then_some(preview)
+    }
+
     pub(super) fn waveform(&mut self, entry: &Entry, color: Hsla) -> Option<Preview> {
         let (key, _, mask, _, preview) = self.waveforms.get_mut(&entry.id)?;
         if key != entry {
@@ -342,18 +382,7 @@ impl CacheBadges {
             if let Some((_, old)) = preview.take() {
                 self.retired.push(old.image.id);
             }
-            let rgb = gpui::Rgba::from(color);
-            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let raster = image::RgbaImage::from_fn(W as u32, H as u32, |x, y| {
-                image::Rgba([
-                    byte(rgb.b),
-                    byte(rgb.g),
-                    byte(rgb.r),
-                    byte(rgb.a * mask.get_pixel(x, y)[0] as f32 / 255.0),
-                ])
-            });
-            *preview =
-                Some((color, Preview::from_bgra(crate::engine::thumbnails::Thumbnail { time: 0.0, image: raster })));
+            *preview = Some((color, Preview::from_bgra(mask_thumbnail(mask, color))));
         }
         preview.as_ref().map(|(_, p)| p.clone())
     }

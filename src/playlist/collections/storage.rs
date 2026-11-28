@@ -2,6 +2,7 @@
 //! ownership of the collection; acquiring that lock belongs to the caller.
 //! A durable pending manifest is the commit intent for the two-file write.
 
+use super::summary::SummaryOrigin;
 use super::{CollectionId, CollectionPaths, PlaylistEntry, PlaylistId, PlaylistManifest};
 use crate::engine::MediaSource;
 use std::collections::HashMap;
@@ -192,6 +193,7 @@ fn reconcile(manifest: &mut PlaylistManifest, bytes: &[u8], base: &Path) -> io::
 pub(crate) struct LoadedPlaylist {
     pub manifest: PlaylistManifest,
     pub externally_edited: bool,
+    pub(crate) summary_origin: Option<SummaryOrigin>,
     // Exact bytes are an optimistic revision check, including edits made by
     // programs that don't understand our JSON revision counter.
     original_json: Vec<u8>,
@@ -219,6 +221,15 @@ impl PlaylistStore {
         Self { id: playlist, json, m3u, pending }
     }
 
+    #[allow(dead_code)] // Used by the Collection panel summary cache.
+    pub(super) fn summary_id(&self) -> PlaylistId {
+        self.id
+    }
+
+    pub(super) fn summary_origin(&self) -> Option<SummaryOrigin> {
+        SummaryOrigin::capture(&self.json)
+    }
+
     fn checked_manifest(&self, bytes: &[u8]) -> io::Result<PlaylistManifest> {
         let manifest: PlaylistManifest = serde_json::from_slice(bytes)?;
         self.validate(&manifest)?;
@@ -244,6 +255,7 @@ impl PlaylistStore {
     /// Read-only loading never modifies the pair or recovers a transaction.
     pub fn load(&self) -> io::Result<LoadedPlaylist> {
         self.ensure_no_pending()?;
+        let summary_origin = self.summary_origin();
         let original_json = fs::read(&self.json)?;
         let original_m3u = fs::read(&self.m3u)?;
         self.ensure_no_pending()?;
@@ -252,7 +264,8 @@ impl PlaylistStore {
         }
         let mut manifest = self.checked_manifest(&original_json)?;
         let externally_edited = reconcile(&mut manifest, &original_m3u, self.m3u.parent().unwrap_or(Path::new(".")))?;
-        Ok(LoadedPlaylist { manifest, externally_edited, original_json, original_m3u })
+        let summary_origin = summary_origin.filter(SummaryOrigin::is_current);
+        Ok(LoadedPlaylist { manifest, externally_edited, summary_origin, original_json, original_m3u })
     }
 
     /// Create a new pair without overwriting an existing playlist.
@@ -290,7 +303,8 @@ impl PlaylistStore {
         let original_json = serde_json::to_vec_pretty(&manifest)?;
         write_atomic(&self.pending, &original_json)?;
         self.finish(&original_json, &original_m3u)?;
-        Ok(LoadedPlaylist { manifest, externally_edited: false, original_json, original_m3u })
+        let summary_origin = self.summary_origin();
+        Ok(LoadedPlaylist { manifest, externally_edited: false, summary_origin, original_json, original_m3u })
     }
 
     fn finish(&self, json: &[u8], m3u: &[u8]) -> io::Result<()> {

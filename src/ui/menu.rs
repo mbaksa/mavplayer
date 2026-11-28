@@ -193,6 +193,9 @@ impl PlayerView {
 
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = self.menu.take() {
+            if menu.playlist_item.is_some() {
+                self.cache_badges.audio_hover = None;
+            }
             if menu.timeline_settings {
                 self.settings.save();
                 self.drag = None;
@@ -235,7 +238,11 @@ impl PlayerView {
                         {
                             if this.menu.as_ref().and_then(|m| m.playlist_item) == Some(id) {
                                 if this.scrub_playlist_panel_item(ev.position, cx) {
-                                    this.save_playlist_panel_thumbnail(id, cx);
+                                    if ev.modifiers.shift && this.playlist_previews.hover.is_some() {
+                                        this.set_playlist_artwork_from_scrub(id, window, cx);
+                                    } else {
+                                        this.save_playlist_panel_thumbnail(id, cx);
+                                    }
                                 }
                             } else {
                                 this.playlist_selection.single(id);
@@ -449,24 +456,6 @@ impl PlayerView {
         Some(deferred(layer).with_priority(10).into_any_element())
     }
 
-    pub(super) fn open_playlist_switch(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let combo = super::search_combo::SearchCombo::new(
-            self.playlist_library.slots.iter().enumerate().map(|(i, slot)| (i, slot.name.clone())),
-            Some(self.playlist_library.active),
-        );
-        self.open_menu(Vec::new(), pos, None, cx);
-        if let Some(menu) = self.menu.as_mut() {
-            menu.playlist_switch = Some(combo);
-        }
-        let t = self.theme;
-        let input = self.input("playlist_switch", "Filter…", window, cx);
-        input.update(cx, |input, cx| {
-            input.set_text("", cx);
-            input.colors = (t.text, t.text_disabled, t.accent_soft, t.accent);
-        });
-        window.focus(&input.focus_handle(cx));
-    }
-
     pub(super) fn open_collection_switch(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let choices = match crate::playlist::session::Library::collection_choices(&crate::settings::config_dir()) {
             Ok(choices) => choices,
@@ -613,7 +602,11 @@ impl PlayerView {
             .map(|choices| choices.get(index).copied());
         let copy = self.menu.as_mut().and_then(|menu| menu.copy_choice.take());
         self.close_menu(cx);
-        window.focus(&self.playlist_focus);
+        if self.collection_panel.open && self.playlist_region_shown() && copy.is_none() && collection.is_some() {
+            window.focus(&self.collection_panel.focus);
+        } else {
+            window.focus(&self.playlist_focus);
+        }
         if let Some(copy) = copy {
             match copy {
                 CopyChoice::Items(ids) => self.copy_playlist_items_to(index, &ids, cx),

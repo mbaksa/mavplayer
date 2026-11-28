@@ -136,6 +136,16 @@ pub fn cached_playlist(source: &MediaSource, cfg: &EngineConfig) -> Option<Probe
     Some(cache::snapshot(path, &cache::directory())?.result(cfg, false))
 }
 
+/// Only the cached duration, without stream selection, source stat or FFmpeg.
+/// Metadata uses zero as the unknown-duration sentinel; a runtime caller can
+/// separately supply an explicitly known zero to a playlist summary.
+pub(crate) fn cached_duration(source: &MediaSource) -> Option<f64> {
+    let MediaSource::File(path) = source else { return None };
+    let metadata = cache::snapshot(path, &cache::directory())?;
+    let duration = metadata.info.duration;
+    (!metadata.info.is_live && duration.is_finite() && duration > 0.0).then_some(duration)
+}
+
 /// Playlist browsing may use the last known metadata of an offline source.
 pub fn probe_playlist(source: &MediaSource, cfg: &EngineConfig) -> Option<ProbeResult> {
     probe_cached(source, cfg, true)

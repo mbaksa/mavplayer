@@ -7,7 +7,7 @@ pub(crate) mod session;
 use crate::engine::MediaSource;
 use crate::engine::disc;
 use crate::fuzzy::{SearchField, SearchQuery};
-use crate::settings::{PlaylistLabels, RepeatMode};
+use crate::settings::{PlaylistItemSort, PlaylistLabels, RepeatMode};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,7 @@ pub struct PlaylistItem {
     pub source: MediaSource,
     pub title: Option<String>,
     pub custom_title: Option<String>,
+    pub(crate) thumbnail_selection: Option<collections::ThumbnailSelection>,
     pub artist: Option<String>,
     pub duration: Option<f64>,
     pub video_stream: Option<usize>,
@@ -81,6 +82,8 @@ pub(crate) struct FilterCache {
     entries: Vec<FilterEntry>,
     query: String,
     visible: Vec<usize>,
+    sort: PlaylistItemSort,
+    descending: bool,
 }
 
 struct FilterEntry {
@@ -90,6 +93,7 @@ struct FilterEntry {
     custom_title: Option<String>,
     artist: Option<String>,
     fields: Vec<SearchField>,
+    duration: Option<f64>,
 }
 
 impl FilterEntry {
@@ -112,6 +116,7 @@ impl FilterEntry {
             custom_title: item.custom_title.clone(),
             artist: item.artist.clone(),
             fields,
+            duration: valid_duration(item.duration),
         }
     }
 
@@ -126,31 +131,76 @@ impl FilterEntry {
 
 impl FilterCache {
     pub(crate) fn visible_indices(&mut self, items: &[PlaylistItem], text: &str) -> Vec<usize> {
+        self.sorted_visible_indices(items, text, PlaylistItemSort::Manual, false)
+    }
+
+    pub(crate) fn sorted_visible_indices(
+        &mut self,
+        items: &[PlaylistItem],
+        text: &str,
+        sort: PlaylistItemSort,
+        descending: bool,
+    ) -> Vec<usize> {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && sort == PlaylistItemSort::Manual {
             *self = Self::default();
             return (0..items.len()).collect();
         }
 
         // Items can be reordered, replaced or updated by asynchronous metadata probes.
-        // Compare only searchable data, not playback status or duration.
+        // Compare searchable data and, for duration sorting, cached durations.
         let changed = self.entries.len() != items.len()
-            || !self.entries.iter().zip(items).all(|(entry, item)| entry.matches_item(item));
+            || !self.entries.iter().zip(items).all(|(entry, item)| {
+                entry.matches_item(item)
+                    && (sort != PlaylistItemSort::Duration || entry.duration == valid_duration(item.duration))
+            });
         if changed {
             self.entries = items.iter().map(FilterEntry::new).collect();
         }
-        if changed || self.query != text {
+        if changed || self.query != text || self.sort != sort || self.descending != descending {
             let query = SearchQuery::new(text);
             self.query = text.to_owned();
+            self.sort = sort;
+            self.descending = descending;
             self.visible = self
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, entry)| (query.is_empty() || query.score(&entry.fields).is_some()).then_some(i))
                 .collect();
+            let direction = |order: Ordering| if descending { order.reverse() } else { order };
+            match sort {
+                PlaylistItemSort::Manual => {}
+                PlaylistItemSort::Title | PlaylistItemSort::FileName => {
+                    let key = |i: usize| {
+                        if sort == PlaylistItemSort::Title {
+                            items[i].display_title().to_lowercase()
+                        } else {
+                            items[i].source.display_name().to_lowercase()
+                        }
+                    };
+                    if descending {
+                        self.visible.sort_by_cached_key(|&i| std::cmp::Reverse(key(i)));
+                    } else {
+                        self.visible.sort_by_cached_key(|&i| key(i));
+                    }
+                }
+                PlaylistItemSort::Duration => self.visible.sort_by(|&a, &b| {
+                    match (valid_duration(items[a].duration), valid_duration(items[b].duration)) {
+                        (Some(a), Some(b)) => direction(a.total_cmp(&b)),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    }
+                }),
+            }
         }
         self.visible.clone()
     }
+}
+
+fn valid_duration(duration: Option<f64>) -> Option<f64> {
+    duration.filter(|d| d.is_finite() && *d >= 0.)
 }
 
 #[derive(Default)]
@@ -209,7 +259,7 @@ impl Selection {
         }
         self.lead = Some(item.id);
     }
-    /// A range in a filtered playlist includes only the displayed rows.
+    /// A range follows the displayed order, including filtered or sorted rows.
     pub fn click_visible(
         &mut self,
         items: &[PlaylistItem],
@@ -218,7 +268,7 @@ impl Selection {
         control: bool,
         shift: bool,
     ) {
-        if !shift || visible.len() == items.len() {
+        if !shift {
             self.click(items, index, control, shift);
             return;
         }
@@ -317,6 +367,7 @@ impl Playlist {
                     source: s,
                     title: None,
                     custom_title: None,
+                    thumbnail_selection: Some(collections::ThumbnailSelection::Automatic),
                     artist: None,
                     duration: None,
                     video_stream: None,
@@ -853,6 +904,49 @@ mod tests {
         assert_eq!(cache.visible_indices(&p.items, "alpha"), [2]);
         p.remove(2);
         assert!(cache.visible_indices(&p.items, "alpha").is_empty());
+    }
+
+    #[test]
+    fn playlist_sort_preserves_manual_order_and_filters() {
+        let mut p = pl(&["z.mp4", "b.mp4", "a.mp4", "other.flac"]);
+        p.items[0].custom_title = Some("Alpha".into());
+        p.items[2].custom_title = Some("Zulu".into());
+        let ids: Vec<_> = p.items.iter().map(|item| item.persistent_id).collect();
+        let mut cache = FilterCache::default();
+        assert_eq!(cache.sorted_visible_indices(&p.items, "mp4", PlaylistItemSort::FileName, false), [2, 1, 0]);
+        assert_eq!(cache.sorted_visible_indices(&p.items, "mp4", PlaylistItemSort::Title, false), [0, 1, 2]);
+        assert_eq!(cache.sorted_visible_indices(&p.items, "mp4", PlaylistItemSort::Title, true), [2, 1, 0]);
+        p.items[2].custom_title = Some("Aardvark".into());
+        assert_eq!(cache.sorted_visible_indices(&p.items, "mp4", PlaylistItemSort::Title, false), [2, 0, 1]);
+        assert_eq!(cache.visible_indices(&p.items, ""), [0, 1, 2, 3]);
+        assert_eq!(p.items.iter().map(|item| item.persistent_id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn playlist_sort_duration_keeps_unknown_last_and_refreshes() {
+        let mut p = pl(&["a", "b", "c", "d", "e"]);
+        p.items[0].duration = Some(10.);
+        p.items[1].duration = Some(20.);
+        p.items[2].duration = Some(10.);
+        p.items[4].duration = Some(f64::NAN);
+        let mut cache = FilterCache::default();
+        assert_eq!(cache.sorted_visible_indices(&p.items, "", PlaylistItemSort::Duration, false), [0, 2, 1, 3, 4]);
+        assert_eq!(cache.sorted_visible_indices(&p.items, "", PlaylistItemSort::Duration, true), [1, 0, 2, 3, 4]);
+        p.items[3].duration = Some(30.);
+        assert_eq!(cache.sorted_visible_indices(&p.items, "", PlaylistItemSort::Duration, true), [3, 1, 0, 2, 4]);
+    }
+
+    #[test]
+    fn playlist_sort_shift_selection_uses_display_order() {
+        let p = pl(&["a", "b", "c", "d"]);
+        let visible = [3, 0, 2, 1];
+        let mut selection = Selection::default();
+        selection.click_visible(&p.items, &visible, 3, false, false);
+        selection.click_visible(&p.items, &visible, 0, false, true);
+        assert!(selection.contains(p.items[0].id));
+        assert!(selection.contains(p.items[3].id));
+        assert!(!selection.contains(p.items[1].id));
+        assert!(!selection.contains(p.items[2].id));
     }
 
     #[test]

@@ -1,8 +1,12 @@
 //! Persistent identities and versioned manifests for local media collections.
 //! Storage, migration and cache management are deliberately separate from this model.
 
+pub(crate) mod artwork;
 pub(crate) mod inbox;
 pub(crate) mod storage;
+// The background Collection panel will consume the summary API in 11A.8c.3b.3.
+#[allow(dead_code)]
+pub(crate) mod summary;
 pub(crate) mod thumbnail_cache;
 pub(crate) mod transfer;
 pub(crate) mod watch;
@@ -122,6 +126,32 @@ impl CollectionManifest {
     }
 }
 
+/// An explicit item-level choice. None in an older manifest retains the
+/// legacy media-level selection; Automatic explicitly opts out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ThumbnailSelection {
+    Automatic,
+    Frame { stream: usize, time_us: u64 },
+}
+
+impl ThumbnailSelection {
+    pub fn frame(stream: usize, time: f64) -> Option<Self> {
+        let micros = time * 1_000_000.0;
+        if !micros.is_finite() || micros < 0.0 || micros >= u64::MAX as f64 {
+            return None;
+        }
+        Some(Self::Frame { stream, time_us: micros.round() as u64 })
+    }
+
+    pub fn time(self, stream: usize) -> Option<f64> {
+        match self {
+            Self::Frame { stream: selected, time_us } if stream == selected => Some(time_us as f64 / 1_000_000.0),
+            _ => None,
+        }
+    }
+}
+
 /// Durable user data for one appearance of a source in a playlist. Probed
 /// metadata and thumbnail data do not belong here: they are rebuildable caches.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,11 +160,18 @@ pub(crate) struct PlaylistEntry {
     pub source: MediaSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_selection: Option<ThumbnailSelection>,
 }
 
 impl PlaylistEntry {
     pub fn new(source: MediaSource) -> Self {
-        Self { id: PlaylistItemId::new(), source, custom_title: None }
+        Self {
+            id: PlaylistItemId::new(),
+            source,
+            custom_title: None,
+            thumbnail_selection: Some(ThumbnailSelection::Automatic),
+        }
     }
 }
 
@@ -149,6 +186,8 @@ pub(crate) struct PlaylistManifest {
     pub autosave: bool,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<artwork::PlaylistArtwork>,
     pub entries: Vec<PlaylistEntry>,
     pub current: Option<PlaylistItemId>,
     pub position: Option<f64>,
@@ -162,6 +201,7 @@ impl PlaylistManifest {
             name,
             autosave: false,
             revision: 0,
+            artwork: None,
             entries: Vec::new(),
             current: None,
             position: None,
@@ -172,6 +212,9 @@ impl PlaylistManifest {
         check_version(self.version)?;
         if self.id.0.is_nil() || self.name.trim().is_empty() {
             return Err("Invalid playlist ID or name");
+        }
+        if let Some(artwork) = &self.artwork {
+            artwork.validate()?;
         }
         if self.entries.iter().any(|entry| entry.id.0.is_nil()) || !unique(self.entries.iter().map(|entry| entry.id)) {
             return Err("Invalid or duplicate playlist item ID");
@@ -237,8 +280,10 @@ mod tests {
         let source = MediaSource::File("/videos/film.mkv".into());
         let mut first = PlaylistEntry::new(source.clone());
         first.custom_title = Some("Version A".into());
+        first.thumbnail_selection = ThumbnailSelection::frame(0, 12.5);
         let mut second = PlaylistEntry::new(source);
         second.custom_title = Some("Version B".into());
+        second.thumbnail_selection = ThumbnailSelection::frame(0, 35.25);
         assert_ne!(first.id, second.id);
         playlist.current = Some(first.id);
         playlist.position = Some(25.0);
@@ -262,17 +307,45 @@ mod tests {
     }
 
     #[test]
+    fn playlist_artwork_legacy_manifest_defaults_to_none() {
+        let playlist = PlaylistManifest::new("Playlist".into());
+        let json = serde_json::to_value(&playlist).unwrap();
+        assert!(json.get("artwork").is_none());
+        let restored: PlaylistManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.artwork, None);
+        assert_eq!(restored.validate(), Ok(()));
+    }
+
+    #[test]
+    fn thumbnail_selection_legacy_manifest_and_stream_validation() {
+        let entry = PlaylistEntry::new(MediaSource::File("a.mp4".into()));
+        let mut json = serde_json::to_value(&entry).unwrap();
+        json.as_object_mut().unwrap().remove("thumbnail_selection");
+        let legacy: PlaylistEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.thumbnail_selection, None);
+        assert_eq!(entry.thumbnail_selection, Some(ThumbnailSelection::Automatic));
+        let frame = ThumbnailSelection::frame(2, 1.234567).unwrap();
+        assert_eq!(frame.time(2), Some(1.234567));
+        assert_eq!(frame.time(1), None);
+        assert!(ThumbnailSelection::frame(0, f64::NAN).is_none());
+        assert!(ThumbnailSelection::frame(0, -1.0).is_none());
+    }
+
+    #[test]
     fn item_identity_and_playback_position_survive_reordering() {
         let mut playlist = PlaylistManifest::new("Playlist".into());
         playlist.entries.push(PlaylistEntry::new(MediaSource::File("a.mp4".into())));
         playlist.entries.push(PlaylistEntry::new(MediaSource::File("b.mp4".into())));
         let id = playlist.entries[0].id;
         playlist.entries[0].custom_title = Some("My title".into());
+        let choice = ThumbnailSelection::frame(0, 7.5);
+        playlist.entries[0].thumbnail_selection = choice;
         playlist.current = Some(id);
         playlist.position = Some(7.5);
         playlist.entries.swap(0, 1);
         assert_eq!(playlist.entries[1].id, id);
         assert_eq!(playlist.entries[1].custom_title.as_deref(), Some("My title"));
+        assert_eq!(playlist.entries[1].thumbnail_selection, choice);
         assert_eq!(playlist.current, Some(id));
         assert_eq!(playlist.position, Some(7.5));
         assert_eq!(playlist.validate(), Ok(()));

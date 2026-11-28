@@ -517,7 +517,7 @@ impl PlayerView {
 
     fn menu_view(&self) -> Vec<M> {
         vec![
-            act("Playlist", TogglePlaylist).checked(self.playlist_shown()).icon(Icon::Playlist),
+            act("Playlist", TogglePlaylist).checked(self.playlist_region_shown()).icon(Icon::Playlist),
             act("Menu Bar", ToggleMenubar).checked(self.settings.show_menubar),
             M::Separator,
             act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),

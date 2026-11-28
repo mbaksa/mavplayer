@@ -3,15 +3,61 @@
 use super::menu::{MenuItem, OpenMenu};
 use super::player::PlayerView;
 use super::theme::Theme;
+use super::thumbnails::Preview;
 use super::widgets::{icon, scrollbar, tooltip};
 use crate::icons::Icon;
-use crate::settings::PlaylistThumbnails as P;
+use crate::playlist::collections::{PlaylistId, artwork::PlaylistArtwork};
+use crate::settings::{CollectionPlaylistSort, PlaylistItemSort, PlaylistThumbnails as P};
 use gpui::{
-    AnyElement, Bounds, Context, Div, MouseButton, SharedString, Window, anchored, canvas, div, fill, point,
-    prelude::*, px, rgb, size,
+    AnyElement, Bounds, Context, Div, ExternalPaths, ImageId, MouseButton, PathPromptOptions, SharedString, Window,
+    anchored, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
+
+/// Only the visible playlist settings artwork needs a decoded texture for now.
+/// A failed decode is also cached so a damaged image does not repeat work on
+/// every render. The stored compressed artwork itself remains untouched.
+#[derive(Default)]
+pub(super) struct ArtworkPreviewCache {
+    image: RefCell<Option<(PlaylistArtwork, Option<Preview>)>>,
+    retired: RefCell<Vec<ImageId>>,
+}
+
+impl ArtworkPreviewCache {
+    pub(super) fn clear(&self) {
+        if let Some((_, Some(preview))) = self.image.borrow_mut().take() {
+            self.retired.borrow_mut().push(preview.image.id);
+        }
+    }
+
+    pub(super) fn take_retired_images(&self) -> Vec<ImageId> {
+        std::mem::take(&mut *self.retired.borrow_mut())
+    }
+
+    fn get(&self, artwork: Option<&PlaylistArtwork>) -> Option<Preview> {
+        let Some(artwork) = artwork else {
+            self.clear();
+            return None;
+        };
+        if let Some((cached, preview)) = self.image.borrow().as_ref()
+            && cached == artwork
+        {
+            return preview.clone();
+        }
+        self.clear();
+        let preview = match artwork.decode_bgra() {
+            Ok(image) => Some(Preview::from_bgra(crate::engine::thumbnails::Thumbnail { time: 0.0, image })),
+            Err(err) => {
+                log::warn!("Could not decode playlist artwork: {err}");
+                None
+            }
+        };
+        *self.image.borrow_mut() = Some((artwork.clone(), preview.clone()));
+        preview
+    }
+}
 
 // Draw schematic previews, not media images. No thumbnail cache access is needed.
 fn swatch(mode: P, t: Theme) -> AnyElement {
@@ -113,7 +159,13 @@ fn action_tooltip(label: &str) -> SharedString {
     let description = match label {
         "Save current playlist state" => "Save the current contents and state of the playlist for later use.",
         "Import playlist from file…" => "Import entries from an M3U, M3U8 or PLS file into the current playlist.",
+        "Copy file path" | "Copy file paths" => "Copy the selected media paths or URLs to the clipboard.",
         "Reset thumbnail" => "Restore the default representative thumbnail.",
+        "Set as playlist thumbnail" => {
+            "Use this item's picture as the permanent playlist artwork. Shift-click while scrubbing a video to use that frame without changing the item thumbnail."
+        }
+        "Thumbnail from file…" => "Choose a JPEG or PNG image for the playlist.",
+        "Clear thumbnail" => "Remove the custom playlist artwork without deleting any media.",
         "Add files" => "Add individual media files to the current playlist.",
         "Add folder" => "Add media files from a folder to the current playlist.",
         "Export playlist (M3U)" => "Export the playlist as a standard M3U file, without saving its internal state.",
@@ -145,15 +197,26 @@ fn heading(text: impl Into<SharedString>, t: Theme) -> Div {
 
 impl PlayerView {
     pub(super) fn playlist_mode_cards(&self, columns: usize, cx: &mut Context<Self>) -> Div {
+        self.thumbnail_mode_cards(columns, false, cx)
+    }
+
+    pub(super) fn collection_mode_cards(&self, columns: usize, cx: &mut Context<Self>) -> Div {
+        self.thumbnail_mode_cards(columns, true, cx)
+    }
+
+    fn thumbnail_mode_cards(&self, columns: usize, collection: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        let current =
+            if collection { self.settings.collection_panel_thumbnails } else { self.settings.playlist_thumbnails };
+        let prefix = if collection { "collection" } else { "playlist" };
         let mut cards = div().flex().flex_col().gap_1();
         for pair in P::ALL.chunks(columns) {
             let mut row = div().flex().gap_1();
             for &mode in pair {
-                let selected = self.settings.playlist_thumbnails == mode;
+                let selected = current == mode;
                 row = row.child(
                     div()
-                        .id(SharedString::from(format!("playlist-mode-{mode:?}")))
+                        .id(SharedString::from(format!("{prefix}-mode-{mode:?}")))
                         .flex_1()
                         .min_w_0()
                         .flex()
@@ -169,8 +232,12 @@ impl PlayerView {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.playlist_thumbnails = mode;
-                            this.apply_settings(cx);
+                            if collection {
+                                this.set_collection_thumbnail_mode(mode, cx);
+                            } else {
+                                this.settings.playlist_thumbnails = mode;
+                                this.apply_settings(cx);
+                            }
                         })),
                 );
             }
@@ -183,6 +250,96 @@ impl PlayerView {
         cards
     }
 
+    fn collection_order_controls(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let mut controls = div().flex().flex_col().gap_1();
+        for pair in CollectionPlaylistSort::ALL.chunks(2) {
+            let mut row = div().flex().gap_1();
+            for &sort in pair {
+                let selected = self.settings.collection_playlist_sort == sort;
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("collection-sort-{sort:?}")))
+                        .flex_1()
+                        .min_w_0()
+                        .p_1()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.border })
+                        .bg(if selected { t.accent_soft } else { t.surface_alt })
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.hover))
+                        .child(sort.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.collection_playlist_sort = sort;
+                            this.collection_view_order_changed(cx);
+                        })),
+                );
+            }
+            controls = controls.child(row);
+        }
+        controls.when(self.settings.collection_playlist_sort != CollectionPlaylistSort::Manual, |d| {
+            d.child(self.timeline_panel_toggle(
+                "collection-sort-descending",
+                "Descending order",
+                self.settings.collection_sort_descending,
+                true,
+                "Reverse the current sort order without changing the saved manual order.",
+                |this, _, _, cx| {
+                    this.settings.collection_sort_descending = !this.settings.collection_sort_descending;
+                    this.collection_view_order_changed(cx);
+                },
+                cx,
+            ))
+        })
+    }
+
+    fn playlist_order_controls(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let mut controls = div().flex().flex_col().gap_1();
+        for pair in PlaylistItemSort::ALL.chunks(2) {
+            let mut row = div().flex().gap_1();
+            for &sort in pair {
+                let selected = self.settings.playlist_item_sort == sort;
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("playlist-sort-{sort:?}")))
+                        .flex_1()
+                        .min_w_0()
+                        .p_1()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.border })
+                        .bg(if selected { t.accent_soft } else { t.surface_alt })
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.hover))
+                        .child(sort.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.playlist_item_sort = sort;
+                            this.playlist_view_order_changed(cx);
+                        })),
+                );
+            }
+            controls = controls.child(row);
+        }
+        controls.when(self.settings.playlist_item_sort != PlaylistItemSort::Manual, |d| {
+            d.child(self.timeline_panel_toggle(
+                "playlist-sort-descending",
+                "Descending order",
+                self.settings.playlist_sort_descending,
+                true,
+                "Reverse the displayed order without changing playback or the saved manual order.",
+                |this, _, _, cx| {
+                    this.settings.playlist_sort_descending = !this.settings.playlist_sort_descending;
+                    this.playlist_view_order_changed(cx);
+                },
+                cx,
+            ))
+        })
+    }
+
     fn playlist_action_button(&self, index: usize, item: &MenuItem, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let (label, ic, enabled, submenu) = match item {
@@ -190,7 +347,10 @@ impl PlayerView {
             MenuItem::Submenu { label, icon, enabled, .. } => (label, *icon, *enabled, true),
             _ => return div().into_any_element(),
         };
-        let keep_open = label.as_ref() == "Reset thumbnail";
+        let keep_open = matches!(
+            label.as_ref(),
+            "Reset thumbnail" | "Set as playlist thumbnail" | "Thumbnail from file…" | "Clear thumbnail"
+        );
         let run = match item {
             MenuItem::Action { run, .. } => Some(run.clone()),
             _ => None,
@@ -252,6 +412,171 @@ impl PlayerView {
             .into_any_element()
     }
 
+    fn begin_playlist_artwork(&mut self, cx: &mut Context<Self>) -> Option<(PlaylistId, u64)> {
+        if !self.playlist_library.writable {
+            self.osd(
+                format!(
+                    "Could not change the thumbnail for \"{}\" — this playlist is open for viewing only.",
+                    self.playlist_library.name()
+                ),
+                cx,
+            );
+            return None;
+        }
+        let id = self.playlist_library.active_playlist_id()?;
+        self.playlist_artwork_request = self.playlist_artwork_request.wrapping_add(1);
+        Some((id, self.playlist_artwork_request))
+    }
+
+    fn finish_playlist_artwork(
+        &mut self,
+        id: PlaylistId,
+        request: u64,
+        result: anyhow::Result<Option<PlaylistArtwork>>,
+        cx: &mut Context<Self>,
+    ) {
+        // A slow file dialog or decode must never edit a different playlist,
+        // or overwrite a more recent selection/clear action.
+        if self.playlist_library.active_playlist_id() != Some(id) || self.playlist_artwork_request != request {
+            return;
+        }
+        let name = self.playlist_library.name().to_owned();
+        match result.and_then(|artwork| self.playlist_library.set_artwork(artwork).map_err(anyhow::Error::from)) {
+            Ok(()) => {
+                self.playlist_artwork_preview.clear();
+                let action = if self.playlist_library.snapshot().artwork.is_some() { "updated" } else { "cleared" };
+                self.osd(format!("Playlist thumbnail {action}: \"{name}\""), cx);
+            }
+            Err(err) => self.osd(format!("Could not change the thumbnail for \"{name}\" — {err}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn load_playlist_artwork_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+        let task = cx.background_executor().spawn(async move { PlaylistArtwork::from_file(&path).map(Some) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, result, cx));
+        })
+        .detach();
+    }
+
+    fn prompt_playlist_artwork_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose playlist thumbnail (JPEG or PNG)".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match rx.await {
+                Ok(Ok(Some(mut paths))) => {
+                    let Some(path) = paths.pop() else { return };
+                    cx.background_executor().spawn(async move { PlaylistArtwork::from_file(&path).map(Some) }).await
+                }
+                Ok(Err(err)) => Err(anyhow::anyhow!("File dialog failed: {err}")),
+                _ => return,
+            };
+            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, result, cx));
+        })
+        .detach();
+    }
+
+    fn set_playlist_artwork_from_preview(&mut self, preview: &Preview, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+        let Some(sample) = preview.sample() else {
+            self.osd("Could not set the playlist thumbnail — the picture is no longer available.", cx);
+            return;
+        };
+        let task = cx.background_executor().spawn(async move { PlaylistArtwork::from_bgra(sample.image).map(Some) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, result, cx));
+        })
+        .detach();
+    }
+
+    pub(super) fn set_playlist_artwork_from_scrub(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, preview)) = self.playlist_panel_scrub_preview(id) {
+            self.set_playlist_artwork_from_preview(&preview, window, cx);
+        } else {
+            self.osd("Could not set the playlist thumbnail — wait until the video preview is available.", cx);
+        }
+    }
+
+    fn clear_playlist_artwork(&mut self, cx: &mut Context<Self>) {
+        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+        self.finish_playlist_artwork(id, request, Ok(None), cx);
+    }
+
+    fn playlist_artwork_panel(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let artwork = self.playlist_library.snapshot().artwork.as_ref();
+        let preview = self.playlist_artwork_preview.get(artwork);
+        let has_preview = preview.is_some();
+        let writable = self.playlist_library.writable;
+        let target = div()
+            .id("playlist-artwork-drop")
+            .w(px(144.))
+            .h(px(81.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_alt)
+            .when_some(preview, |d, p| d.child(p.element(140., 77.)))
+            .when(!has_preview, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(icon(Icon::Playlist, px(24.), t.text_disabled))
+                        .child(div().text_size(px(11.)).text_color(t.text_dim).child(if artwork.is_some() {
+                            "Thumbnail unavailable"
+                        } else {
+                            "Drop an image here"
+                        })),
+                )
+            })
+            .tooltip(tooltip("Drop a JPEG or PNG image here to set the playlist thumbnail.", t))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.dropping = false;
+                this.pl_drop = None;
+                if paths.paths().len() == 1 {
+                    this.load_playlist_artwork_file(paths.paths()[0].clone(), window, cx);
+                } else {
+                    this.osd("Choose one image for the playlist thumbnail.", cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(t.hover));
+        let choose = MenuItem::action("Thumbnail from file…", |this, w, cx| this.prompt_playlist_artwork_file(w, cx))
+            .icon(Icon::OpenFile)
+            .enabled(writable);
+        let clear = MenuItem::action("Clear thumbnail", |this, _, cx| this.clear_playlist_artwork(cx))
+            .icon(Icon::Clear)
+            .enabled(writable && artwork.is_some());
+        div().flex().items_center().gap_2().child(target).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_size(px(13.)).child(self.playlist_library.name().to_owned()))
+                .child(self.playlist_action_button(10000, &choose, cx))
+                .child(self.playlist_action_button(10001, &clear, cx)),
+        )
+    }
+
     pub(super) fn open_playlist_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
         let bounds = self.playlist_bounds.get();
         let width = px(420.).min((window.viewport_size().width - px(8.)).max(px(100.)));
@@ -266,7 +591,11 @@ impl PlayerView {
     }
 
     pub(super) fn open_collection_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let bounds = self.playlist_bounds.get();
+        let bounds = if self.collection_panel.open {
+            self.collection_panel.region_bounds.get()
+        } else {
+            self.playlist_bounds.get()
+        };
         let width = px(400.).min((window.viewport_size().width - px(8.)).max(px(100.)));
         let pos = point((bounds.left() - width - px(4.)).max(px(4.)), bounds.top().max(px(4.)));
         let items = self.collection_panel_menu();
@@ -343,14 +672,18 @@ impl PlayerView {
                 }
             }
             rows += buttons.div_ceil(columns);
-            max_h = px(130. + rows as f32 * 46. + headings as f32 * 28.).min(available).min(px(680.));
+            max_h = px(170. + rows as f32 * 46. + headings as f32 * 28.).min(available).min(px(680.));
             pos.y = pos.y.clamp(top, (bottom - max_h).max(top));
         }
         let scroll = menu.scroll(0);
         let mut body = div().flex().flex_col().gap_1().p_2();
         if menu.playlist_settings {
-            body = body.child(heading("THUMBNAIL DISPLAY", t)).child(self.playlist_mode_cards(P::ALL.len(), cx)).child(
-                self.timeline_panel_toggle(
+            body = body
+                .child(heading("PLAYLIST THUMBNAIL", t))
+                .child(self.playlist_artwork_panel(cx))
+                .child(heading("THUMBNAIL DISPLAY", t))
+                .child(self.playlist_mode_cards(P::ALL.len(), cx))
+                .child(self.timeline_panel_toggle(
                     "playlist-panel-autohide",
                     if self.in_fullscreen { "Autohide playlist in fullscreen" } else { "Autohide playlist in window" },
                     self.playlist_autohide(),
@@ -361,14 +694,23 @@ impl PlayerView {
                         this.apply_settings(cx);
                     },
                     cx,
-                ),
-            );
+                ));
+        }
+        if menu.playlist_settings {
+            body = body.child(heading("ITEM ORDER", t)).child(self.playlist_order_controls(cx));
+        }
+        if menu.collection_settings {
+            body = body
+                .child(heading("THUMBNAIL DISPLAY", t))
+                .child(self.collection_mode_cards(P::ALL.len(), cx))
+                .child(heading("PLAYLIST ORDER", t))
+                .child(self.collection_order_controls(cx));
         }
         if let Some(item) = menu.playlist_item.and_then(|id| self.playlist.items.iter().find(|it| it.id == id)) {
             let scrub = self.playlist_panel_scrub_preview(item.id).map(|(_, preview)| preview);
             let preview = super::playlist_thumbnails::Key::new(item, &self.settings).and_then(|key| {
                 let duration = item.duration.unwrap_or_default();
-                let target = key.representative_time(&self.settings, duration);
+                let target = key.representative_time(&self.settings, duration, item.thumbnail_selection);
                 self.thumbnails.for_playlist(&key.path, key.stream, key.count, target).or_else(|| {
                     self.playlist_previews.cached_representative(
                         &key,
@@ -377,27 +719,66 @@ impl PlayerView {
                     )
                 })
             });
+            let audio_preview = if item.video_stream.is_none() {
+                super::cache_badges::Entry::new(item, &self.settings).and_then(|entry| {
+                    if let Some(hover) = self.cache_badges.audio_hover.as_ref().filter(|h| {
+                        h.entry == entry && h.bounds.contains(&window.mouse_position()) && window.is_window_hovered()
+                    }) && let Some(peaks) = self.cache_badges.audio_peaks(&entry)
+                    {
+                        Some(super::render::audio_zoom_preview(
+                            peaks,
+                            hover.duration,
+                            hover.fraction,
+                            t.accent,
+                            104.,
+                            58.,
+                        ))
+                    } else {
+                        self.cache_badges.cached_waveform(&entry, t.accent).map(|p| p.element(104., 58.))
+                    }
+                })
+            } else {
+                None
+            };
+            let artwork_source = scrub.as_ref().or(preview).cloned().or_else(|| {
+                if item.video_stream.is_some() {
+                    return None;
+                }
+                let entry = super::cache_badges::Entry::new(item, &self.settings)?;
+                self.cache_badges.cached_waveform(&entry, t.accent).cloned()
+            });
+            let artwork_enabled = self.playlist_library.writable && artwork_source.is_some();
+            let set_artwork = MenuItem::action("Set as playlist thumbnail", move |this, window, cx| {
+                if let Some(preview) = &artwork_source {
+                    this.set_playlist_artwork_from_preview(preview, window, cx);
+                }
+            })
+            .icon(Icon::Screenshot)
+            .enabled(artwork_enabled);
             let (title, filename) = item.labels(crate::settings::PlaylistLabels::Both);
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_1()
-                    .when_some(scrub.as_ref().or(preview), |d, p| d.child(p.element(104., 58.)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(title)
-                            .when_some(filename, |d, name| {
-                                d.child(div().text_size(px(11.)).text_color(t.text_dim).child(name))
-                            }),
-                    ),
-            );
+            body = body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p_1()
+                        .when_some(scrub.as_ref().or(preview), |d, p| d.child(p.element(104., 58.)))
+                        .when_some(audio_preview, |d, p| d.child(p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(title)
+                                .when_some(filename, |d, name| {
+                                    d.child(div().text_size(px(11.)).text_color(t.text_dim).child(name))
+                                }),
+                        ),
+                )
+                .child(self.playlist_action_button(10002, &set_artwork, cx));
         }
         let mut i = 0;
         let mut section = "";

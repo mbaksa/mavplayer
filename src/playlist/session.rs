@@ -1,13 +1,14 @@
 //! Named playlist workspaces. The active draft is independent of the last
 //! explicitly saved (or autosaved) snapshot of each workspace.
 
+use super::collections::artwork::PlaylistArtwork;
 use super::collections::storage::{
     LoadedPlaylist, PlaylistStore, move_items_transaction, move_playlist_transaction, recover_move,
     recover_playlist_move, sync_directory, write_atomic,
 };
 use super::collections::{
     CollectionId, CollectionIndex, CollectionManifest, CollectionPaths, PlaylistEntry, PlaylistId, PlaylistItemId,
-    PlaylistManifest,
+    PlaylistManifest, ThumbnailSelection,
 };
 use crate::engine::MediaSource;
 use crate::settings::config_dir;
@@ -21,6 +22,8 @@ pub(crate) struct Snapshot {
     pub sources: Vec<MediaSource>,
     pub ids: Vec<PlaylistItemId>,
     pub custom_titles: BTreeMap<usize, String>,
+    pub thumbnail_selections: BTreeMap<usize, ThumbnailSelection>,
+    pub artwork: Option<PlaylistArtwork>,
     pub current: Option<usize>,
     pub position: Option<f64>,
 }
@@ -39,6 +42,7 @@ impl Snapshot {
             }
             true
         });
+        self.thumbnail_selections.retain(|i, _| *i < len);
         self.current = self.current.filter(|&i| i < self.sources.len());
         self.position = self.position.filter(|p| self.current.is_some() && p.is_finite() && *p >= 0.0);
     }
@@ -53,13 +57,24 @@ impl Snapshot {
                 .enumerate()
                 .filter_map(|(i, entry)| entry.custom_title.clone().map(|title| (i, title)))
                 .collect(),
+            thumbnail_selections: manifest
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| entry.thumbnail_selection.map(|selection| (i, selection)))
+                .collect(),
             current: manifest.current.and_then(|id| manifest.entries.iter().position(|entry| entry.id == id)),
+            artwork: manifest.artwork.clone(),
             position: manifest.position,
         }
     }
 
     fn same_contents(&self, other: &Self) -> bool {
-        self.ids == other.ids && self.sources == other.sources && self.custom_titles == other.custom_titles
+        self.ids == other.ids
+            && self.sources == other.sources
+            && self.custom_titles == other.custom_titles
+            && self.thumbnail_selections == other.thumbnail_selections
+            && self.artwork == other.artwork
     }
 
     fn append_entries(&mut self, entries: &[PlaylistEntry]) {
@@ -70,13 +85,16 @@ impl Snapshot {
             if let Some(title) = &entry.custom_title {
                 self.custom_titles.insert(index, title.clone());
             }
+            if let Some(selection) = entry.thumbnail_selection {
+                self.thumbnail_selections.insert(index, selection);
+            }
         }
     }
 
     fn remove_entries(&mut self, ids: &[PlaylistItemId]) {
         let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
         let current = self.current.and_then(|i| self.ids.get(i)).copied();
-        let mut next = Self::default();
+        let mut next = Self { artwork: self.artwork.clone(), ..Self::default() };
         for (i, (source, id)) in self.sources.iter().zip(&self.ids).enumerate() {
             if removed.contains(id) {
                 continue;
@@ -86,6 +104,9 @@ impl Snapshot {
             next.ids.push(*id);
             if let Some(title) = self.custom_titles.get(&i) {
                 next.custom_titles.insert(index, title.clone());
+            }
+            if let Some(selection) = self.thumbnail_selections.get(&i) {
+                next.thumbnail_selections.insert(index, *selection);
             }
             if current == Some(*id) {
                 next.current = Some(index);
@@ -99,6 +120,8 @@ impl Snapshot {
         self.ids != saved.ids
             || self.sources != saved.sources
             || self.custom_titles != saved.custom_titles
+            || self.thumbnail_selections != saved.thumbnail_selections
+            || self.artwork != saved.artwork
             || self.current != saved.current
             || match (self.position, saved.position) {
                 (Some(a), Some(b)) => (a - b).abs() >= 5.0,
@@ -352,7 +375,14 @@ impl Library {
                     .enumerate()
                     .filter_map(|(i, entry)| entry.custom_title.clone().map(|title| (i, title)))
                     .collect(),
+                thumbnail_selections: manifest
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, entry)| entry.thumbnail_selection.map(|selection| (i, selection)))
+                    .collect(),
                 current: manifest.current.and_then(|id| manifest.entries.iter().position(|entry| entry.id == id)),
+                artwork: manifest.artwork.clone(),
                 position: manifest.position,
             };
             slots.push(Slot {
@@ -570,6 +600,112 @@ impl Library {
         self.slots.get(self.active).map(|slot| slot.id)
     }
 
+    /// Change the order of already stored playlists without saving their drafts
+    /// or switching the currently playing workspace. `to` is the final index.
+    pub(crate) fn reorder_playlist(&mut self, id: PlaylistId, to: usize) -> io::Result<bool> {
+        if !self.writable {
+            return Err(io::Error::other("This collection is open for viewing only"));
+        }
+        let from = self.playlist_index(id).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
+        if to >= self.slots.len() {
+            return Err(io::Error::other("The destination position is no longer available"));
+        }
+        if from == to {
+            return Ok(false);
+        }
+        let active = self.active_playlist_id().ok_or_else(|| io::Error::other("The active playlist is missing"))?;
+        let storage = self.storage.as_mut().ok_or_else(|| io::Error::other("Collection storage is unavailable"))?;
+        let mut order: Vec<_> = self.slots.iter().map(|slot| slot.id).collect();
+        if order != storage.collection.playlist_order {
+            return Err(io::Error::other("Save newly added or removed playlists before changing the order"));
+        }
+        // A previous failed transfer may have left a pending transaction. Do
+        // not alter its manifest until the collection has been reopened.
+        if !self.temporary && storage.paths.index().with_file_name("playlist-move.pending.json").try_exists()? {
+            return Err(io::Error::other("A playlist transfer needs to finish before changing the order"));
+        }
+        if Self::read_collection(&storage.paths, storage.collection.id)? != storage.collection {
+            return Err(io::Error::other("The collection changed on disk; reopen it before changing the order"));
+        }
+        order.remove(from);
+        order.insert(to, id);
+        let mut updated = storage.collection.clone();
+        updated.playlist_order = order;
+        // Preserve the saved active playlist, even if a different one is
+        // currently playing. The regular save path still owns that choice.
+        let path = storage.paths.collection_manifest(updated.id);
+        let bytes = serde_json::to_vec_pretty(&updated)?;
+        if let Err(err) = write_atomic(&path, &bytes) {
+            // A rename may have succeeded before an fsync error. Reopen to
+            // reconcile the durable state rather than overwriting it later.
+            self.writable = false;
+            return Err(err);
+        }
+        storage.collection = updated;
+        let slot = self.slots.remove(from);
+        self.slots.insert(to, slot);
+        self.active = self.playlist_index(active).expect("Reordering preserves all playlist IDs");
+        Ok(true)
+    }
+
+    /// Browse a working snapshot without switching or committing the active workspace.
+    pub(crate) fn playlist_index(&self, id: PlaylistId) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.id == id)
+    }
+
+    pub(crate) fn playlist_browse_snapshot(&self, id: PlaylistId) -> Option<&Snapshot> {
+        self.slots.get(self.playlist_index(id)?).map(Slot::snapshot)
+    }
+
+    pub(crate) fn playlist_browse_name(&self, id: PlaylistId) -> Option<&str> {
+        self.slots.get(self.playlist_index(id)?).map(|slot| slot.name.as_str())
+    }
+
+    pub(crate) fn playlist_item_index(&self, playlist: PlaylistId, item: PlaylistItemId) -> Option<usize> {
+        self.playlist_browse_snapshot(playlist)?.ids.iter().position(|&id| id == item)
+    }
+
+    /// Lightweight headers for the Collection panel. No disk work or source
+    /// vector copies are required to show the current names and item counts.
+    pub(crate) fn playlist_summary_headers(&self, saved: bool) -> Vec<super::collections::summary::PlaylistSummary> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                let snapshot = if saved { &slot.saved } else { slot.snapshot() };
+                super::collections::summary::PlaylistSummary::unknown(
+                    slot.id,
+                    slot.name.clone(),
+                    snapshot.sources.len(),
+                    snapshot.artwork.is_some(),
+                )
+            })
+            .collect()
+    }
+
+    /// Build a request only for a playlist the worker needs. A dirty or
+    /// temporary snapshot must not overwrite the committed summary. For the
+    /// active live playlist the UI must capture its current draft first.
+    pub(crate) fn playlist_summary_request(
+        &self,
+        index: usize,
+        saved: bool,
+    ) -> Option<super::collections::summary::SummaryRequest> {
+        let slot = self.slots.get(index)?;
+        let snapshot = if saved { &slot.saved } else { slot.snapshot() };
+        let request = super::collections::summary::SummaryRequest::new(
+            slot.id,
+            slot.name.clone(),
+            snapshot.artwork.is_some(),
+            snapshot.sources.clone(),
+        );
+        let origin = if !self.temporary && !slot.dirty && snapshot.same_contents(&slot.saved) {
+            slot.stored.as_ref().and_then(|loaded| loaded.summary_origin.clone())
+        } else {
+            None
+        };
+        Some(request.with_origin(origin, self.writable))
+    }
+
     pub fn collection_id(&self) -> Option<CollectionId> {
         self.storage.as_ref().filter(|_| !self.temporary).map(|s| s.collection.id)
     }
@@ -589,13 +725,16 @@ impl Library {
             return self.keep_session
                 || (self.slots.len() == 1
                     && self.slots[0].name == "Default playlist"
-                    && self.slots[0].snapshot().sources.is_empty());
+                    && self.slots[0].snapshot().sources.is_empty()
+                    && self.slots[0].snapshot().artwork.is_none());
         }
         self.slots.iter().all(|slot| {
             let draft = slot.snapshot();
             draft.sources == slot.saved.sources
                 && draft.ids == slot.saved.ids
                 && draft.custom_titles == slot.saved.custom_titles
+                && draft.thumbnail_selections == slot.saved.thumbnail_selections
+                && draft.artwork == slot.saved.artwork
         })
     }
 
@@ -769,6 +908,46 @@ impl Library {
         slot.draft = Some(snapshot);
     }
 
+    /// Artwork is an explicit user action, independent of the content's autosave
+    /// setting. Preserve an unsaved draft while committing only the saved state
+    /// plus this artwork. Whole-playlist transfers include it in their snapshot.
+    pub(crate) fn set_artwork(&mut self, artwork: Option<PlaylistArtwork>) -> io::Result<()> {
+        if !self.writable || self.storage.is_none() {
+            return Err(io::Error::other("This playlist is open for viewing only"));
+        }
+        if let Some(artwork) = &artwork {
+            artwork.validate().map_err(io::Error::other)?;
+        }
+        let id = self.slots[self.active].id;
+        if !self.temporary {
+            self.check_move_source(id, None)?;
+        }
+        if self.slots[self.active].saved.artwork == artwork {
+            return Ok(());
+        }
+        self.flush()?;
+        let slot = &mut self.slots[self.active];
+        let previous = slot.saved.artwork.clone();
+        slot.saved.artwork = artwork.clone();
+        if let Some(draft) = &mut slot.draft {
+            draft.artwork = artwork;
+        }
+        slot.dirty = true;
+        self.dirty = true;
+        if let Err(err) = self.flush() {
+            // A pending manifest write may already have reached disk. Reopen
+            // before allowing another edit to avoid overwriting recovered data.
+            self.writable = false;
+            let slot = &mut self.slots[self.active];
+            slot.saved.artwork = previous.clone();
+            if let Some(draft) = &mut slot.draft {
+                draft.artwork = previous;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn set_autosave(&mut self, enabled: bool) {
         if self.slots[self.active].autosave != enabled {
             self.slots[self.active].autosave = enabled;
@@ -849,6 +1028,8 @@ impl Library {
         if slot.snapshot().sources != slot.saved.sources
             || slot.snapshot().ids != slot.saved.ids
             || slot.snapshot().custom_titles != slot.saved.custom_titles
+            || slot.snapshot().thumbnail_selections != slot.saved.thumbnail_selections
+            || slot.snapshot().artwork != slot.saved.artwork
         {
             return Err(io::Error::other("Save destination playlist edits before copying"));
         }
@@ -861,6 +1042,7 @@ impl Library {
                 id: PlaylistItemId::new(),
                 source: source.sources[i].clone(),
                 custom_title: source.custom_titles.get(&i).cloned(),
+                thumbnail_selection: source.thumbnail_selections.get(&i).copied(),
             })
             .collect();
         fn append(snapshot: &mut Snapshot, entries: &[PlaylistEntry]) {
@@ -870,6 +1052,9 @@ impl Library {
                 snapshot.ids.push(entry.id);
                 if let Some(title) = &entry.custom_title {
                     snapshot.custom_titles.insert(index, title.clone());
+                }
+                if let Some(selection) = entry.thumbnail_selection {
+                    snapshot.thumbnail_selections.insert(index, selection);
                 }
             }
         }
@@ -902,8 +1087,7 @@ impl Library {
         if !self.writable || target == self.active || target >= self.slots.len() || indices.is_empty() {
             return Err(io::Error::other("Invalid move destination or selection"));
         }
-        let same_contents =
-            |a: &Snapshot, b: &Snapshot| a.sources == b.sources && a.ids == b.ids && a.custom_titles == b.custom_titles;
+        let same_contents = |a: &Snapshot, b: &Snapshot| a.same_contents(b);
         if !same_contents(source, &self.slots[self.active].saved)
             || !same_contents(self.slots[target].snapshot(), &self.slots[target].saved)
         {
@@ -955,7 +1139,14 @@ impl Library {
                     .enumerate()
                     .filter_map(|(i, e)| e.custom_title.clone().map(|t| (i, t)))
                     .collect(),
+                thumbnail_selections: m
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, entry)| entry.thumbnail_selection.map(|selection| (i, selection)))
+                    .collect(),
                 current: m.current.and_then(|id| m.entries.iter().position(|e| e.id == id)),
+                artwork: m.artwork.clone(),
                 position: m.position,
             };
             slot.draft = None;
@@ -974,6 +1165,8 @@ impl Library {
         if snapshot.sources != saved.sources
             || snapshot.ids != saved.ids
             || snapshot.custom_titles != saved.custom_titles
+            || snapshot.thumbnail_selections != saved.thumbnail_selections
+            || snapshot.artwork != saved.artwork
         {
             return Err(io::Error::other("Save source playlist edits before moving"));
         }
@@ -1640,7 +1833,14 @@ impl Library {
                         .enumerate()
                         .filter_map(|(i, entry)| entry.custom_title.clone().map(|title| (i, title)))
                         .collect(),
+                    thumbnail_selections: manifest
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, entry)| entry.thumbnail_selection.map(|selection| (i, selection)))
+                        .collect(),
                     current: manifest.current.and_then(|id| manifest.entries.iter().position(|entry| entry.id == id)),
+                    artwork: manifest.artwork.clone(),
                     position: manifest.position,
                 };
                 if loaded.externally_edited {
@@ -1686,6 +1886,9 @@ impl Library {
                                 if let Some(title) = &entry.custom_title {
                                     draft.custom_titles.insert(index, title.clone());
                                 }
+                                if let Some(selection) = entry.thumbnail_selection {
+                                    draft.thumbnail_selections.insert(index, selection);
+                                }
                             }
                         }
                         if index == active {
@@ -1700,7 +1903,14 @@ impl Library {
                                 .enumerate()
                                 .filter_map(|(i, e)| e.custom_title.clone().map(|t| (i, t)))
                                 .collect(),
+                            thumbnail_selections: manifest
+                                .entries
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, entry)| entry.thumbnail_selection.map(|selection| (i, selection)))
+                                .collect(),
                             current: manifest.current.and_then(|id| manifest.entries.iter().position(|e| e.id == id)),
+                            artwork: manifest.artwork.clone(),
                             position: manifest.position,
                         };
                         slot.stored = Some(loaded);
@@ -1758,6 +1968,8 @@ impl Library {
         if snapshot.sources != saved.sources
             || snapshot.ids != saved.ids
             || snapshot.custom_titles != saved.custom_titles
+            || snapshot.thumbnail_selections != saved.thumbnail_selections
+            || snapshot.artwork != saved.artwork
         {
             return Err(io::Error::other("Save the source playlist before moving"));
         }
@@ -1825,6 +2037,7 @@ impl Library {
                 id: PlaylistItemId::new(),
                 source: source.sources[i].clone(),
                 custom_title: source.custom_titles.get(&i).cloned(),
+                thumbnail_selection: source.thumbnail_selections.get(&i).copied(),
             })
             .collect();
         super::collections::inbox::enqueue_items(&paths, collection, target, entries)
@@ -1847,6 +2060,7 @@ impl Library {
         }
         let mut manifest = PlaylistManifest::new(name.to_owned());
         manifest.autosave = autosave;
+        manifest.artwork = snapshot.artwork.clone();
         manifest.entries = snapshot
             .sources
             .into_iter()
@@ -1855,6 +2069,7 @@ impl Library {
                 id: PlaylistItemId::new(),
                 source,
                 custom_title: snapshot.custom_titles.get(&i).cloned(),
+                thumbnail_selection: snapshot.thumbnail_selections.get(&i).copied(),
             })
             .collect();
         manifest.current = snapshot.current.and_then(|i| manifest.entries.get(i).map(|entry| entry.id));
@@ -1917,6 +2132,7 @@ impl Library {
                     id: *id,
                     source: source.clone(),
                     custom_title: slot.saved.custom_titles.get(&i).cloned(),
+                    thumbnail_selection: slot.saved.thumbnail_selections.get(&i).copied(),
                 })
                 .collect();
             let manifest = PlaylistManifest {
@@ -1925,6 +2141,7 @@ impl Library {
                 name: slot.name.clone(),
                 autosave: slot.autosave,
                 revision: slot.stored.as_ref().map_or(0, |loaded| loaded.manifest.revision),
+                artwork: slot.saved.artwork.clone(),
                 entries,
                 current: slot.saved.current.and_then(|i| slot.saved.ids.get(i).copied()),
                 position: slot.saved.position,
@@ -1962,6 +2179,147 @@ mod tests {
             position: Some(position),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn collection_playlist_reorder_preserves_active_and_unsaved_drafts() {
+        let root = std::env::temp_dir().join(format!("mavplayer-reorder-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
+        library.copy_playlist("Third", false, snapshot("third.mp4", 0.)).unwrap();
+        let second = library.slots[1].id;
+        let third = library.slots[2].id;
+        let draft = snapshot("unsaved.mp4", 12.);
+        library.capture(draft.clone(), false, false);
+        assert!(library.reorder_playlist(first, 2).unwrap());
+        assert_eq!(library.active_playlist_id(), Some(first));
+        assert_eq!(library.snapshot(), &draft);
+        assert_eq!(library.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), vec![second, third, first]);
+        assert!(!library.reorder_playlist(first, 2).unwrap());
+        assert!(library.reorder_playlist(first, 3).is_err());
+        drop(library);
+        let mut restored = Library::open(&root).unwrap();
+        assert_eq!(restored.active_playlist_id(), Some(first));
+        assert_ne!(restored.snapshot(), &draft);
+        assert_eq!(restored.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), vec![second, third, first]);
+        restored.writable = false;
+        assert!(restored.reorder_playlist(first, 0).is_err());
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn playlist_browse_uses_working_snapshot_without_activating_or_saving() {
+        let mut library = Library::empty(true);
+        let active = library.active_playlist_id();
+        let mut other = Slot::new("Other playlist".into(), false);
+        other.saved = snapshot("saved.mp4", 0.0);
+        let mut draft = other.saved.clone();
+        let id = PlaylistItemId::new();
+        draft.sources.push(MediaSource::File("draft.mp4".into()));
+        draft.ids.push(id);
+        draft.custom_titles.insert(1, "Draft title".into());
+        other.draft = Some(draft.clone());
+        let playlist = other.id;
+        library.slots.push(other);
+        let dirty = library.dirty;
+        assert_eq!(library.playlist_browse_name(playlist), Some("Other playlist"));
+        assert_eq!(library.playlist_browse_snapshot(playlist), Some(&draft));
+        assert_eq!(library.playlist_item_index(playlist, id), Some(1));
+        assert_eq!(library.playlist_item_index(playlist, PlaylistItemId::new()), None);
+        assert_eq!(library.active_playlist_id(), active);
+        assert_eq!(library.slots[1].saved.sources.len(), 1);
+        assert_eq!(library.dirty, dirty);
+        library.slots.remove(1);
+        assert!(library.playlist_browse_snapshot(playlist).is_none());
+    }
+
+    #[test]
+    fn playlist_summary_distinguishes_saved_and_working_snapshots() {
+        use super::super::collections::summary::SummaryCache;
+        let root = std::env::temp_dir().join(format!("mavplayer-summary-session-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        library.set_autosave(false);
+        let saved = snapshot("saved.mp4", 0.0);
+        library.capture(saved.clone(), true, true);
+        library.flush().unwrap();
+        let cache = SummaryCache::new(&root.join("cache"));
+        let request = library.playlist_summary_request(library.active, true).unwrap();
+        let committed = cache.resolve(&request, false, |_| Some(10.0));
+        assert_eq!(committed.item_count, 1);
+        let mut draft = saved;
+        draft.sources.push(MediaSource::File(root.join("draft.mp4")));
+        draft.ids.push(PlaylistItemId::new());
+        library.capture(draft, false, false);
+        assert_eq!(library.playlist_summary_headers(false)[library.active].item_count, 2);
+        assert_eq!(library.playlist_summary_headers(true)[library.active].item_count, 1);
+        let request = library.playlist_summary_request(library.active, false).unwrap();
+        assert_eq!(cache.resolve(&request, false, |_| Some(20.0)).known_duration_us, 40_000_000);
+        let request = library.playlist_summary_request(library.active, true).unwrap();
+        assert_eq!(cache.resolve(&request, false, |_| panic!("saved summary was overwritten")), committed);
+        drop(library);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn sample_artwork() -> PlaylistArtwork {
+        PlaylistArtwork::from_bgra(image::RgbaImage::from_pixel(8, 8, image::Rgba([45, 70, 120, 128]))).unwrap()
+    }
+
+    #[test]
+    fn playlist_artwork_persists_without_saving_unrelated_draft() {
+        let root = std::env::temp_dir().join(format!("mavplayer-artwork-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let original = snapshot("saved.mp4", 5.0);
+        library.set_autosave(false);
+        library.capture(original.clone(), true, true);
+        library.flush().unwrap();
+        let mut draft = original.clone();
+        draft.sources.push(MediaSource::File(root.join("unsaved.mp4")));
+        draft.ids.push(PlaylistItemId::new());
+        library.capture(draft.clone(), true, false);
+        let artwork = sample_artwork();
+        library.set_artwork(Some(artwork.clone())).unwrap();
+        draft.artwork = Some(artwork.clone());
+        assert_eq!(library.snapshot(), &draft);
+        let id = library.collection_id().unwrap();
+        let mut reader = Library::open_selected(&root, Some(id), true).unwrap();
+        let mut saved = original.clone();
+        saved.artwork = Some(artwork.clone());
+        assert_eq!(reader.snapshot(), &saved);
+        assert!(reader.set_artwork(None).is_err());
+        drop(reader);
+        library.set_artwork(None).unwrap();
+        draft.artwork = None;
+        assert_eq!(library.snapshot(), &draft);
+        drop(library);
+        let restored = Library::open(&root).unwrap();
+        assert_eq!(restored.snapshot(), &original);
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn playlist_artwork_survives_removal_and_duplication() {
+        let root = std::env::temp_dir().join(format!("mavplayer-artwork-duplicate-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let mut original = snapshot("source.mp4", 2.0);
+        original.artwork = Some(sample_artwork());
+        library.capture(original.clone(), true, true);
+        library.flush().unwrap();
+        let mut removed = original.clone();
+        removed.remove_entries(&original.ids);
+        assert!(removed.sources.is_empty());
+        assert_eq!(removed.artwork, original.artwork);
+        assert!(library.duplicate("Duplicate".into(), original.clone()));
+        assert_ne!(library.snapshot().ids, original.ids);
+        assert_eq!(library.snapshot().artwork, original.artwork);
+        library.flush().unwrap();
+        drop(library);
+        let restored = Library::open(&root).unwrap();
+        assert_eq!(restored.snapshot().artwork, original.artwork);
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2134,6 +2492,24 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_selection_changes_are_detected_and_follow_removal() {
+        let mut saved = snapshot("duplicate.mp4", 12.5);
+        saved.sources.push(saved.sources[0].clone());
+        saved.ids.push(PlaylistItemId::new());
+        let mut draft = saved.clone();
+        let first = ThumbnailSelection::frame(0, 5.0).unwrap();
+        let second = ThumbnailSelection::frame(0, 35.0).unwrap();
+        draft.thumbnail_selections.insert(0, first);
+        draft.thumbnail_selections.insert(1, second);
+        assert!(draft.needs_autosave(&saved));
+        assert!(!draft.same_contents(&saved));
+        draft.remove_entries(&[saved.ids[0]]);
+        assert_eq!(draft.ids, vec![saved.ids[1]]);
+        assert_eq!(draft.thumbnail_selections.len(), 1);
+        assert_eq!(draft.thumbnail_selections.get(&0), Some(&second));
+    }
+
+    #[test]
     fn copy_items_preserves_order_titles_and_destination_position() {
         let root = std::env::temp_dir().join(format!("mavplayer-copy-items-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
@@ -2142,6 +2518,8 @@ mod tests {
         source.ids.push(PlaylistItemId::new());
         source.custom_titles.insert(0, "First occurrence".into());
         source.custom_titles.insert(1, "Second occurrence".into());
+        source.thumbnail_selections.insert(0, ThumbnailSelection::frame(0, 5.0).unwrap());
+        source.thumbnail_selections.insert(1, ThumbnailSelection::frame(0, 35.0).unwrap());
         library.capture(source.clone(), true, true);
         library.create("Destination".into());
         let destination = snapshot("existing.mp4", 42.0);
@@ -2159,6 +2537,8 @@ mod tests {
         assert!(copied.ids[1..].iter().all(|id| !source.ids.contains(id)));
         assert_eq!(copied.custom_titles.get(&1).map(String::as_str), Some("First occurrence"));
         assert_eq!(copied.custom_titles.get(&2).map(String::as_str), Some("Second occurrence"));
+        assert_eq!(copied.thumbnail_selections.get(&1), source.thumbnail_selections.get(&0));
+        assert_eq!(copied.thumbnail_selections.get(&2), source.thumbnail_selections.get(&1));
         assert_eq!(copied.current, destination.current);
         assert_eq!(copied.position, destination.position);
         library.flush().unwrap();
@@ -2366,6 +2746,7 @@ mod tests {
         original.sources.push(moving.sources[0].clone());
         original.ids.push(moving.ids[0]);
         original.custom_titles.insert(1, "Moved title".into());
+        original.thumbnail_selections.insert(1, ThumbnailSelection::frame(0, 15.0).unwrap());
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
         let saved = snapshot("destination.mp4", 20.0);
@@ -2385,6 +2766,7 @@ mod tests {
         assert_eq!(received.active_added.len(), 1);
         assert_eq!(received.active_added[0].id, moving.ids[0]);
         assert_eq!(received.active_added[0].custom_title.as_deref(), Some("Moved title"));
+        assert_eq!(received.active_added[0].thumbnail_selection, original.thumbnail_selections.get(&1).copied());
         draft.append_entries(&received.active_added);
         assert_eq!(target.snapshot(), &draft);
         assert_eq!(target.slots[0].saved.ids, vec![saved.ids[0], moving.ids[0]]);
@@ -2405,6 +2787,7 @@ mod tests {
         assert_eq!(done.finished, 1);
         assert_eq!(done.active_removed, moving.ids);
         assert_eq!(source.snapshot().ids, vec![original.ids[0]]);
+        assert!(source.snapshot().thumbnail_selections.is_empty());
         assert_eq!(source.snapshot().current, Some(0));
         assert_eq!(source.snapshot().position, Some(10.0));
         assert!(request_path.with_extension("source-done").is_file());
@@ -2430,7 +2813,8 @@ mod tests {
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
         source.create("Movies".into());
-        let original = snapshot("movie.mp4", 5.0);
+        let mut original = snapshot("movie.mp4", 5.0);
+        original.artwork = Some(sample_artwork());
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
         let id = source.slots[source.active].id;
@@ -2519,6 +2903,8 @@ mod tests {
         let target = Library::open_selected(&root, Some(target_id), false).unwrap();
         let mut original = snapshot("source.mp4", 10.0);
         original.custom_titles.insert(0, "Custom title".into());
+        original.thumbnail_selections.insert(0, ThumbnailSelection::frame(0, 15.0).unwrap());
+        original.artwork = Some(sample_artwork());
         Library::queue_playlist_copy(&root, target_id, "Default playlist", true, original.clone()).unwrap();
         assert_eq!(target.slots.len(), 1);
         let reader = Library::open_selected(&root, Some(target_id), true).unwrap();
@@ -2533,6 +2919,8 @@ mod tests {
         assert!(target.switch(1));
         assert_eq!(target.snapshot().sources, original.sources);
         assert_eq!(target.snapshot().custom_titles, original.custom_titles);
+        assert_eq!(target.snapshot().thumbnail_selections, original.thumbnail_selections);
+        assert_eq!(target.snapshot().artwork, original.artwork);
         assert_ne!(target.snapshot().ids, original.ids);
         drop(target);
         let inbox = CollectionPaths::new(&root).collection_dir(target_id).join("inbox");
@@ -2559,6 +2947,8 @@ mod tests {
         let mut source = Library::open(&root).unwrap();
         let mut original = snapshot("source.mp4", 10.0);
         original.custom_titles.insert(0, "Custom title".into());
+        original.thumbnail_selections.insert(0, ThumbnailSelection::frame(0, 15.0).unwrap());
+        original.artwork = Some(sample_artwork());
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
         let original_id = source.slots[0].id;
@@ -2580,6 +2970,8 @@ mod tests {
         assert_ne!(copied.ids, original.ids);
         assert_eq!(copied.sources, original.sources);
         assert_eq!(copied.custom_titles, original.custom_titles);
+        assert_eq!(copied.thumbnail_selections, original.thumbnail_selections);
+        assert_eq!(copied.artwork, original.artwork);
         assert_eq!(copied.current, original.current);
         assert_eq!(copied.position, original.position);
         drop(restored);
@@ -2593,7 +2985,8 @@ mod tests {
         let mut source = Library::open(&root).unwrap();
         let source_id = source.collection_id().unwrap();
         source.create("Transfer".into());
-        let original = snapshot("transfer.mp4", 12.5);
+        let mut original = snapshot("transfer.mp4", 12.5);
+        original.artwork = Some(sample_artwork());
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
         let playlist_id = source.slots[source.active].id;

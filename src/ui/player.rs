@@ -120,12 +120,15 @@ pub struct PlayerView {
     pub resume: ResumeStore,
     pub playlist: Playlist,
     pub(super) playlist_library: PlaylistLibrary,
+    pub(super) playlist_artwork_preview: super::playlist_settings::ArtworkPreviewCache,
+    pub(super) playlist_artwork_request: u64,
     playlist_save_at: Instant,
     inbox_poll_at: Instant,
     last_transfer_notice: Option<String>,
     pub theme: Theme,
     pub focus: FocusHandle,
     pub(super) playlist_focus: FocusHandle,
+    pub(super) collection_panel: super::collection_panel::CollectionPanel,
     wake_pending: Arc<AtomicBool>,
 
     // Picture
@@ -236,6 +239,9 @@ pub struct PlayerView {
     pub pl_drop: Option<usize>,
     pub(super) playlist_pan: Option<(MouseButton, Point<Pixels>, Instant, f32, bool)>,
     pub(super) playlist_pan_suppress_click: bool,
+    // The existing kinetic scroll controller can target either list.
+    playlist_pan_collection: bool,
+    pub(super) collection_pan_inertial: bool,
     pub(super) playlist_inertia: u64,
     pub(super) playlist_dragging: bool,
     pub pl_scroll: gpui::UniformListScrollHandle,
@@ -491,15 +497,53 @@ impl PlayerView {
                 return;
             }
             let Some(me) = me.upgrade() else { return };
-            if ev.keystroke.key == "escape" && me.read(cx).playlist_dragging && cx.has_active_drag() {
+            if ev.keystroke.key == "escape"
+                && cx.has_active_drag()
+                && (me.read(cx).playlist_dragging
+                    || me.read(cx).collection_panel.dragging
+                    || me.read(cx).collection_keyboard_focused(window, cx))
+            {
                 cx.stop_active_drag(window);
                 cx.stop_propagation();
                 me.update(cx, |v, cx| {
                     v.playlist_dragging = false;
                     v.pl_drop = None;
+                    v.collection_panel.clear_order_drag();
                     cx.notify();
                 });
                 return;
+            }
+            if me.read(cx).capturing_key.is_none()
+                && me.read(cx).browse_keyboard_focused(window, cx)
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.platform
+            {
+                let key = ev.keystroke.key.clone();
+                if matches!(
+                    key.as_str(),
+                    "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "enter" | "escape" | "tab"
+                ) {
+                    cx.stop_propagation();
+                    me.update(cx, |v, cx| v.browse_key(&key, window, cx));
+                    return;
+                }
+            }
+            if me.read(cx).capturing_key.is_none()
+                && me.read(cx).collection_keyboard_focused(window, cx)
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.platform
+            {
+                let key = ev.keystroke.key.clone();
+                if matches!(
+                    key.as_str(),
+                    "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "enter" | "escape" | "tab"
+                ) {
+                    cx.stop_propagation();
+                    me.update(cx, |v, cx| v.collection_key(&key, window, cx));
+                    return;
+                }
             }
             if me.read(cx).capturing_key.is_none() {
                 return;
@@ -550,6 +594,12 @@ impl PlayerView {
         let theme = Theme::resolve(settings.theme, window);
         let focus = cx.focus_handle();
         let playlist_focus = cx.focus_handle();
+        let collection_focus = cx.focus_handle();
+        let browse_focus = cx.focus_handle();
+        subs.push(cx.on_focus(&browse_focus, window, |_, _, cx| cx.notify()));
+        subs.push(cx.on_blur(&browse_focus, window, |_, _, cx| cx.notify()));
+        subs.push(cx.on_focus(&collection_focus, window, |_, _, cx| cx.notify()));
+        subs.push(cx.on_blur(&collection_focus, window, |_, _, cx| cx.notify()));
         subs.push(cx.on_focus(&playlist_focus, window, |_, _, cx| cx.notify()));
         subs.push(cx.on_blur(&playlist_focus, window, |_, _, cx| cx.notify()));
         window.focus(&focus);
@@ -577,6 +627,7 @@ impl PlayerView {
             theme,
             focus,
             playlist_focus,
+            collection_panel: super::collection_panel::CollectionPanel::new(collection_focus, browse_focus),
             wake_pending,
             frame: None,
             frame_size: (0, 0),
@@ -615,6 +666,8 @@ impl PlayerView {
             thumbnails: Default::default(),
             playlist_previews: super::playlist_thumbnails::PlaylistPreviews::with_wake(preview_tx.clone()),
             cache_badges: super::cache_badges::CacheBadges::with_wake(preview_tx),
+            playlist_artwork_preview: Default::default(),
+            playlist_artwork_request: 0,
             scrub: None,
             playlist_selection: Default::default(),
             playlist_hovered: None,
@@ -645,6 +698,8 @@ impl PlayerView {
             pl_drop: None,
             playlist_pan: None,
             playlist_pan_suppress_click: false,
+            playlist_pan_collection: false,
+            collection_pan_inertial: false,
             playlist_inertia: 0,
             playlist_dragging: false,
             pl_scroll: gpui::UniformListScrollHandle::new(),
@@ -668,6 +723,9 @@ impl PlayerView {
             if restored_position.is_some() {
                 for (item, id) in v.playlist.items.iter_mut().zip(&v.playlist_library.snapshot().ids) {
                     item.persistent_id = *id;
+                }
+                for (i, item) in v.playlist.items.iter_mut().enumerate() {
+                    item.thumbnail_selection = v.playlist_library.snapshot().thumbnail_selections.get(&i).copied();
                 }
                 for (&i, title) in &v.playlist_library.snapshot().custom_titles {
                     if let Some(item) = v.playlist.items.get_mut(i) {
@@ -974,7 +1032,7 @@ impl PlayerView {
             && let Some(key) = super::playlist_thumbnails::Key::new(item, &self.settings)
         {
             let duration = item.duration.unwrap_or_default();
-            let target = key.representative_time(&self.settings, duration);
+            let target = key.representative_time(&self.settings, duration, item.thumbnail_selection);
             let default = duration * crate::engine::thumbnails::representative_fraction(&key.path);
             if self.thumbnails.for_playlist(&key.path, key.stream, key.count, target).is_none()
                 && self.playlist_previews.cached_representative(&key, target, default).is_none()
@@ -1392,10 +1450,54 @@ impl PlayerView {
         } else {
             String::new()
         };
-        self.playlist_filter_cache.borrow_mut().visible_indices(&self.playlist.items, &query)
+        let mut cache = self.playlist_filter_cache.borrow_mut();
+        if self.settings.playlist_item_sort == crate::settings::PlaylistItemSort::Manual {
+            cache.visible_indices(&self.playlist.items, &query)
+        } else {
+            cache.sorted_visible_indices(
+                &self.playlist.items,
+                &query,
+                self.settings.playlist_item_sort,
+                self.settings.playlist_sort_descending,
+            )
+        }
+    }
+
+    pub(super) fn playlist_can_reorder(&self, cx: &App) -> bool {
+        !self.settings.playlist_order_locked
+            && self.settings.playlist_item_sort == crate::settings::PlaylistItemSort::Manual
+            && !(self.playlist_filter_open
+                && self.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty()))
+    }
+
+    pub(super) fn playlist_view_order_changed(&mut self, cx: &mut Context<Self>) {
+        self.stop_playlist_pan();
+        self.pl_drop = None;
+        self.playlist_previews.hover = None;
+        self.playlist_previews.pointer = None;
+        self.cache_badges.audio_hover = None;
+        self.playlist_row_bounds.borrow_mut().clear();
+        self.playlist_scrub_bounds.borrow_mut().clear();
+        let visible = self.visible_playlist_indices(cx);
+        let lead = self.playlist_selection.lead();
+        if let Some(row) = visible.iter().position(|&i| Some(self.playlist.items[i].id) == lead) {
+            self.pl_scroll.scroll_to_item(row, gpui::ScrollStrategy::Top);
+        } else {
+            self.pl_scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.settings.save();
+        cx.notify();
     }
 
     pub(super) fn playlist_focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_browsed_playlist(window, cx) {
+            return;
+        }
+        if self.collection_panel.open && self.collection_panel.replace_media && self.playlist_region_shown() {
+            window.focus(&self.collection_panel.focus);
+            cx.notify();
+            return;
+        }
         if !self.playlist_shown() {
             return;
         }
@@ -1410,6 +1512,15 @@ impl PlayerView {
     }
 
     fn playlist_focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.collection_panel.open
+            && self.playlist_region_shown()
+            && (self.collection_panel.replace_media
+                || self.collection_panel.focus.is_focused(window)
+                || self.browsed_playlist_id().is_some())
+        {
+            self.toggle_collection_filter(window, cx);
+            return;
+        }
         if self.playlist_filter_open && self.playlist_shown() {
             self.playlist_filter_open = false;
             window.focus(&self.playlist_focus);
@@ -1432,7 +1543,11 @@ impl PlayerView {
     }
 
     pub(super) fn playlist_pan_by(&self, delta: f32) -> bool {
-        let handle = self.pl_scroll.0.borrow().base_handle.clone();
+        let handle = if self.playlist_pan_collection {
+            self.collection_panel.scroll.0.borrow().base_handle.clone()
+        } else {
+            self.pl_scroll.0.borrow().base_handle.clone()
+        };
         let old = handle.offset();
         let y = (old.y + px(delta)).clamp(-handle.max_offset().height, px(0.));
         handle.set_offset(gpui::point(old.x, y));
@@ -1441,6 +1556,8 @@ impl PlayerView {
 
     pub(super) fn stop_playlist_pan(&mut self) {
         self.playlist_pan = None;
+        self.playlist_pan_collection = false;
+        self.collection_pan_inertial = false;
         self.playlist_inertia = self.playlist_inertia.wrapping_add(1);
     }
 
@@ -1448,6 +1565,12 @@ impl PlayerView {
         self.stop_playlist_pan();
         self.playlist_pan_suppress_click = false;
         self.playlist_pan = Some((button, position, Instant::now(), 0.0, button == MouseButton::Middle));
+    }
+
+    pub(super) fn begin_collection_pan(&mut self, button: MouseButton, position: Point<Pixels>) {
+        self.begin_playlist_pan(button, position);
+        self.playlist_pan_collection = true;
+        self.collection_panel.clear_scrub();
     }
 
     pub(super) fn update_playlist_pan(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
@@ -1467,6 +1590,9 @@ impl PlayerView {
         self.playlist_pan = Some((button, ev.position, now, velocity, true));
         self.playlist_pan_suppress_click |= button == MouseButton::Left;
         self.playlist_pan_by(delta);
+        if self.playlist_pan_collection {
+            self.collection_panel.clear_scrub();
+        }
         self.playlist_previews.hover = None;
         self.playlist_previews.pointer = None;
         cx.notify();
@@ -1485,6 +1611,8 @@ impl PlayerView {
             return;
         }
         let generation = self.playlist_inertia;
+        let collection = self.playlist_pan_collection;
+        self.collection_pan_inertial = collection;
         cx.spawn_in(window, async move |this, cx| {
             let mut last = Instant::now();
             loop {
@@ -1496,8 +1624,13 @@ impl PlayerView {
                     break;
                 }
                 match this.update_in(cx, |v, window, cx| {
+                    let shown = if collection {
+                        v.collection_panel.open && v.playlist_region_shown()
+                    } else {
+                        v.playlist_shown()
+                    };
                     if v.playlist_inertia != generation
-                        || !v.playlist_shown()
+                        || !shown
                         || !window.is_window_active()
                         || v.menu.is_some()
                         || v.dialog.is_some()
@@ -1513,6 +1646,15 @@ impl PlayerView {
                     Ok(true) => {}
                     _ => break,
                 }
+            }
+            if collection {
+                let _ = this.update_in(cx, |v, _, cx| {
+                    if v.playlist_inertia == generation {
+                        v.collection_pan_inertial = false;
+                        v.playlist_pan_collection = false;
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -1610,7 +1752,7 @@ impl PlayerView {
     }
 
     pub(super) fn move_playlist_items(&mut self, ids: &[u64], up: bool, cx: &mut Context<Self>) {
-        if self.settings.playlist_order_locked {
+        if !self.playlist_can_reorder(cx) {
             return;
         }
         self.playlist.move_selected(ids, up);
@@ -1620,7 +1762,7 @@ impl PlayerView {
     }
 
     pub(super) fn drop_playlist_items(&mut self, ids: &[u64], at: usize, cx: &mut Context<Self>) {
-        if self.settings.playlist_order_locked {
+        if !self.playlist_can_reorder(cx) {
             return;
         }
         self.playlist.drop_selected(ids, at);
@@ -1676,6 +1818,21 @@ impl PlayerView {
     pub fn retire_textures(&mut self, window: &mut Window) {
         self.last_render = Instant::now();
         self.retired.extend(self.cache_badges.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
+        self.retired
+            .extend(self.collection_panel.browse.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
+        if !self.collection_panel.open
+            || !self.playlist_region_shown()
+            || self.settings.collection_panel_thumbnails == crate::settings::PlaylistThumbnails::None
+        {
+            self.collection_panel.clear_artwork_cache();
+        }
+        self.retired
+            .extend(self.collection_panel.take_retired_artwork_images().into_iter().map(|id| (id, RETIRE_AFTER)));
+        if !self.menu.as_ref().is_some_and(|menu| menu.playlist_settings) {
+            self.playlist_artwork_preview.clear();
+        }
+        self.retired
+            .extend(self.playlist_artwork_preview.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
         self.retired.extend(self.thumbnails.waveform.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
         self.retired.extend(self.thumbnails.take_retired_barcode_images().into_iter().map(|id| (id, RETIRE_AFTER)));
         if self.video_hidden && !self.hidden_to_tray {
@@ -1814,7 +1971,22 @@ impl PlayerView {
             .filter_map(|(i, item)| item.custom_title.clone().map(|title| (i, title)))
             .collect();
         let ids = self.playlist.items.iter().map(|item| item.persistent_id).collect();
-        PlaylistSnapshot { sources, ids, custom_titles, current, position }
+        let thumbnail_selections = self
+            .playlist
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.thumbnail_selection.map(|selection| (i, selection)))
+            .collect();
+        PlaylistSnapshot {
+            sources,
+            ids,
+            custom_titles,
+            thumbnail_selections,
+            artwork: previous.artwork.clone(),
+            current,
+            position,
+        }
     }
 
     fn append_inbox_items(&mut self, entries: Vec<playlist::collections::PlaylistEntry>, cx: &mut Context<Self>) {
@@ -1822,13 +1994,14 @@ impl PlayerView {
         for (index, entry) in range.zip(entries) {
             self.playlist.items[index].persistent_id = entry.id;
             self.playlist.items[index].custom_title = entry.custom_title;
+            self.playlist.items[index].thumbnail_selection = entry.thumbnail_selection;
         }
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, false, false);
         self.probe_playlist(cx);
     }
 
-    fn save_playlist_session(&mut self, exact: bool, manual: bool) {
+    pub(super) fn save_playlist_session(&mut self, exact: bool, manual: bool) {
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, exact, manual);
         if let Err(err) = self.playlist_library.flush() {
@@ -2267,6 +2440,37 @@ impl PlayerView {
     }
 
     fn restore_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_playlist_workspace_with_target(None, window, cx);
+    }
+
+    /// An explicit item selection must not first open the playlist's saved
+    /// playback position. Switch once, then start the chosen persistent item.
+    pub(super) fn play_playlist_workspace_item(
+        &mut self,
+        playlist: crate::playlist::collections::PlaylistId,
+        item: crate::playlist::collections::PlaylistItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.playlist_library.playlist_index(playlist) else {
+            return;
+        };
+        if index == self.playlist_library.active || self.playlist_library.playlist_item_index(playlist, item).is_none()
+        {
+            return;
+        }
+        self.stop(window, cx);
+        if self.playlist_library.switch(index) {
+            self.restore_playlist_workspace_with_target(Some(item), window, cx);
+        }
+    }
+
+    fn restore_playlist_workspace_with_target(
+        &mut self,
+        target: Option<crate::playlist::collections::PlaylistItemId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let snapshot = self.playlist_library.snapshot().clone();
         self.playlist.clear(); // Keep the monotonic item IDs used by asynchronous probes.
         self.playlist_selection.clear();
@@ -2277,13 +2481,21 @@ impl PlayerView {
         for (item, id) in self.playlist.items.iter_mut().zip(snapshot.ids) {
             item.persistent_id = id;
         }
+        for (i, item) in self.playlist.items.iter_mut().enumerate() {
+            item.thumbnail_selection = snapshot.thumbnail_selections.get(&i).copied();
+        }
         for (i, title) in snapshot.custom_titles {
             if let Some(item) = self.playlist.items.get_mut(i) {
                 item.custom_title = Some(title);
             }
         }
         self.probe_playlist(cx);
-        if let Some(index) = snapshot.current {
+        if let Some(target) = target {
+            if let Some(index) = self.playlist.items.iter().position(|item| item.persistent_id == target) {
+                self.playlist_selection.single(self.playlist.items[index].id);
+                self.play_index(index, window, cx);
+            }
+        } else if let Some(index) = snapshot.current {
             self.start_item_at(index, true, true, Some(snapshot.position), window, cx);
         }
         if let Err(err) = self.playlist_library.flush() {
@@ -2629,9 +2841,14 @@ impl PlayerView {
                     cx.notify();
                 });
                 if applied.is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update(cx, |v, cx| {
+                if v.collection_panel.refresh_incomplete() {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -3017,8 +3234,14 @@ impl PlayerView {
         if self.in_fullscreen { self.fs_playlist } else { self.show_playlist }
     }
 
-    pub fn playlist_shown(&self) -> bool {
+    pub(super) fn playlist_region_shown(&self) -> bool {
         self.playlist_enabled() && (!self.playlist_autohide() || self.playlist_autohide_open)
+    }
+
+    pub fn playlist_shown(&self) -> bool {
+        self.playlist_region_shown()
+            && !(self.collection_panel.open && self.collection_panel.replace_media)
+            && self.browsed_playlist_id().is_none()
     }
 
     pub(super) fn update_playlist_autohide(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -3035,6 +3258,9 @@ impl PlayerView {
             return;
         }
         let hovered = window.is_window_hovered();
+        if window.is_window_active() && self.collection_panel.open && self.collection_filter_focused(window, cx) {
+            return;
+        }
         if window.is_window_active()
             && self.playlist_filter_open
             && self.inputs.get("playlist_filter").is_some_and(|input| input.focus_handle(cx).is_focused(window))
@@ -3042,7 +3268,11 @@ impl PlayerView {
             return;
         }
         let viewport = window.viewport_size();
-        let bounds = self.playlist_bounds.get();
+        let bounds = if self.collection_panel.open {
+            self.collection_panel.region_bounds.get()
+        } else {
+            self.playlist_bounds.get()
+        };
         let pos = window.mouse_position();
         let open = hovered
             && if self.playlist_autohide_open && bounds.size.width > px(0.) {
@@ -3105,7 +3335,16 @@ impl PlayerView {
             InputEvent::Cancel if key == "volume" => this.finish_volume_edit(false, window, cx),
             InputEvent::Cancel if key == "playlist_switch" => {
                 this.close_menu(cx);
-                window.focus(&this.playlist_focus);
+                if this.collection_panel.open && this.collection_panel.replace_media && this.playlist_region_shown() {
+                    window.focus(&this.collection_panel.focus);
+                } else {
+                    window.focus(&this.playlist_focus);
+                }
+            }
+            InputEvent::Cancel if key == "collection_filter" => {
+                this.collection_panel.filter_open = false;
+                window.focus(&this.collection_panel.focus);
+                cx.notify();
             }
             InputEvent::Cancel if key == "playlist_filter" => {
                 this.playlist_filter_open = false;
@@ -3116,7 +3355,7 @@ impl PlayerView {
             InputEvent::Changed => this.on_input_changed(key, cx),
         });
         self._subs.push(sub);
-        if key == "playlist_filter" {
+        if key == "playlist_filter" || key == "collection_filter" {
             let focus = e.focus_handle(cx);
             self._subs.push(cx.on_focus(&focus, window, |_, _, cx| cx.notify()));
             self._subs.push(cx.on_blur(&focus, window, |_, _, cx| cx.notify()));
