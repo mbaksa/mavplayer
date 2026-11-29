@@ -270,7 +270,7 @@ pub struct PlayerView {
     pub(super) trash_requests: Vec<playlist::session::RestoreRequestRow>,
     pub(super) trash_request_error: Option<String>,
     pub(super) trash_message: Option<String>,
-    pub(super) trash_purge_confirmation: Option<uuid::Uuid>,
+    pub(super) trash_purge_confirmation: Option<TrashBatch>,
     /// Offset from the centered position of the current modal (logical pixels).
     pub modal_offset: (f32, f32),
     /// Pointer position and modal offset when title-bar dragging began.
@@ -2469,16 +2469,43 @@ impl PlayerView {
         self.refresh_trash_records(cx);
     }
 
-    pub(super) fn purge_trash_record(&mut self, deletion: uuid::Uuid, cx: &mut Context<Self>) {
-        if self.trash_purge_confirmation != Some(deletion) {
-            self.trash_purge_confirmation = Some(deletion);
-            cx.notify();
+    pub(super) fn confirm_trash_purge(&mut self, batch: TrashBatch, cx: &mut Context<Self>) {
+        if batch.is_empty() {
             return;
         }
-        self.trash_purge_confirmation = None;
-        self.trash_message = Some(match self.playlist_library.trash_purge(deletion) {
-            Ok(()) => "Deletion permanently removed from Recycle Bin.".into(),
-            Err(err) => format!("Could not permanently remove deletion: {err}"),
+        self.trash_destination = None;
+        self.trash_purge_confirmation = Some(batch);
+        cx.notify();
+    }
+
+    pub(super) fn purge_trash_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.trash_purge_confirmation.take() else { return };
+        let mut removed = 0;
+        let mut failures = Vec::new();
+        for (deletion, selection) in batch {
+            let selected = match &selection {
+                TrashSelection::Playlist => None,
+                TrashSelection::Items(ids) => Some(ids.as_slice()),
+            };
+            let label = self
+                .trash_records
+                .iter()
+                .find(|r| r.id == deletion)
+                .map(|r| r.playlist().name.clone())
+                .unwrap_or_else(|| deletion.to_string());
+            match self.playlist_library.trash_purge_selected(deletion, selected) {
+                Ok(count) => removed += count,
+                Err(err) => failures.push(format!("{label}: {err}")),
+            }
+        }
+        self.trash_message = Some(if failures.is_empty() {
+            format!("Permanently removed {removed} selected object(s) from Recycle Bin.")
+        } else {
+            format!(
+                "Removed {removed} object(s). Could not remove {} deletion record(s): {}",
+                failures.len(),
+                failures.join("; ")
+            )
         });
         self.refresh_trash_records(cx);
     }

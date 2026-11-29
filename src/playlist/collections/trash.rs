@@ -2115,16 +2115,39 @@ impl TrashStore {
     /// Purge only a committed record with no outstanding transaction.
     /// Media, manifests and cache packs are deliberately untouched.
     pub fn purge(&self, id: Uuid) -> io::Result<()> {
+        self.purge_selected(id, None).map(|_| ())
+    }
+
+    /// None means an entire deletion; a subset is valid only for media items.
+    pub fn purge_selected(&self, id: Uuid, selected: Option<&[PlaylistItemId]>) -> io::Result<usize> {
         self.ensure_no_cross_restore(id)?;
-        self.read(id, TrashState::Committed)?;
+        let record = self.read(id, TrashState::Committed)?;
         if self.path(id, TrashState::Prepared).try_exists()?
             || self.restore_path(id).try_exists()?
             || self.playlist_restore_path(id).try_exists()?
         {
             return Err(io::Error::other("This deletion needs recovery before it can be permanently removed"));
         }
-        fs::remove_file(self.path(id, TrashState::Committed))?;
-        sync_directory(&self.root)
+        let path = self.path(id, TrashState::Committed);
+        let count = match (&record.content, selected) {
+            (TrashContent::Playlist { .. }, None) => 1,
+            (TrashContent::Items { removed, .. }, None) => removed.len(),
+            (TrashContent::Items { removed, .. }, Some(ids)) => {
+                let distinct: HashSet<_> = ids.iter().copied().collect();
+                if ids.is_empty() || distinct.len() != ids.len() || !ids.iter().all(|id| removed.contains(id)) {
+                    return Err(io::Error::other("The selected deleted items are no longer available"));
+                }
+                if let Some(remaining) = record.remaining_after_restore(ids)? {
+                    write_atomic(&path, &serde_json::to_vec(&remaining)?)?;
+                    return Ok(ids.len());
+                }
+                ids.len()
+            }
+            _ => return Err(io::Error::other("A deleted playlist must be removed as a whole")),
+        };
+        fs::remove_file(path)?;
+        sync_directory(&self.root)?;
+        Ok(count)
     }
 
     pub fn expired_ids(&self, now: u64, days: u32) -> io::Result<Vec<Uuid>> {
@@ -2188,6 +2211,40 @@ mod tests {
     use crate::playlist::collections::{PlaylistEntry, ThumbnailSelection};
 
     #[test]
+    fn trash_purge_selected_preserves_other_items_and_media() {
+        let root = std::env::temp_dir().join(format!("mav-trash-purge-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = CollectionPaths::new(&root);
+        let collection = CollectionId::new();
+        let mut original = PlaylistManifest::new("Videos".into());
+        for name in ["a.mp4", "b.mp4"] {
+            let path = root.join(name);
+            fs::write(&path, b"media").unwrap();
+            original.entries.push(PlaylistEntry::new(MediaSource::File(path)));
+        }
+        let a = original.entries[0].id;
+        let b = original.entries[1].id;
+        let record =
+            TrashRecord::new(collection, TrashContent::Items { before: original.clone(), removed: vec![a, b] })
+                .unwrap();
+        let store = TrashStore::new(&paths, collection);
+        store.prepare(&record).unwrap();
+        assert!(store.purge_selected(record.id, Some(&[a])).is_err());
+        store.commit(record.id).unwrap();
+        assert!(store.purge_selected(record.id, Some(&[])).is_err());
+        assert!(store.purge_selected(record.id, Some(&[a, a])).is_err());
+        assert_eq!(store.read(record.id, TrashState::Committed).unwrap(), record);
+        assert_eq!(store.purge_selected(record.id, Some(&[a])).unwrap(), 1);
+        assert_eq!(store.read(record.id, TrashState::Committed).unwrap().protected_items(), vec![(original.id, b)]);
+        assert!(store.purge_selected(record.id, Some(&[a])).is_err());
+        assert_eq!(store.purge_selected(record.id, Some(&[b])).unwrap(), 1);
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(fs::read(root.join("a.mp4")).unwrap(), b"media");
+        assert_eq!(fs::read(root.join("b.mp4")).unwrap(), b"media");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_queued_item_rejection_recovers_without_changing_trash() {
         let root = std::env::temp_dir().join(format!("mav-queued-item-rejection-{}", Uuid::new_v4()));
         let paths = CollectionPaths::new(&root);
@@ -2222,6 +2279,7 @@ mod tests {
         let rejection = read_queued_rejection(&paths, &request).unwrap().unwrap();
         assert!(rejection.cancelled);
         assert!(trash.purge(record.id).is_err());
+        assert!(trash.purge_selected(record.id, Some(&[record.playlist().entries[0].id])).is_err());
         assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
         assert_eq!(store.load().unwrap().manifest, before);
         // Simulate a crash after the source published its terminal marker but

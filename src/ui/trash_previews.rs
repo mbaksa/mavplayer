@@ -9,7 +9,10 @@ use crate::engine::{probe, thumbnails::Thumbnail};
 use crate::icons::Icon;
 use crate::playlist::collections::{PlaylistId, PlaylistItemId, artwork::PlaylistArtwork, thumbnail_cache::Pack};
 use crate::settings::Settings;
-use gpui::{AnyElement, Context, Hsla, ImageId, Window, canvas, div, prelude::*, px};
+use gpui::{
+    AnyElement, AvailableSpace, Bounds, Context, Hsla, ImageId, Pixels, SharedString, Window, canvas, deferred, div,
+    point, prelude::*, px, size,
+};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -34,6 +37,8 @@ enum Source {
 pub(super) struct TrashPreviews {
     visible: Rc<RefCell<Vec<Key>>>,
     entries: HashMap<Key, Option<Preview>>,
+    hovered: Option<Key>,
+    hover_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     order: VecDeque<Key>,
     pending: Option<Arc<AtomicBool>>,
     packs: HashMap<PlaylistId, Option<Pack>>,
@@ -45,6 +50,7 @@ pub(super) struct TrashPreviews {
 impl TrashPreviews {
     pub(super) fn begin_render(&self) {
         self.visible.borrow_mut().clear();
+        *self.hover_bounds.borrow_mut() = None;
     }
 
     pub(super) fn clear(&mut self) {
@@ -53,6 +59,8 @@ impl TrashPreviews {
             cancel.store(true, Ordering::Relaxed);
         }
         self.retired.extend(self.entries.drain().filter_map(|(_, p)| p.map(|p| p.image.id)));
+        self.hovered = None;
+        *self.hover_bounds.borrow_mut() = None;
         self.order.clear();
         self.packs.clear();
         self.visible.borrow_mut().clear();
@@ -81,13 +89,17 @@ impl PlayerView {
         deletion: Uuid,
         item: Option<PlaylistItemId>,
         fallback: Icon,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (deletion, item);
         let visible = self.trash_previews.visible.clone();
         let scroll = self.modal_scroll.clone();
         let t = self.theme;
+        let hovered = self.trash_previews.hovered == Some(key);
+        let hover_bounds = self.trash_previews.hover_bounds.clone();
         let preview = self.trash_previews.entries.get(&key).and_then(|p| p.as_ref());
         div()
+            .id(SharedString::from(format!("trash-preview-{deletion}-{item:?}")))
             .relative()
             .w(px(64.))
             .h(px(36.))
@@ -97,12 +109,27 @@ impl PlayerView {
             .flex()
             .items_center()
             .justify_center()
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                let previews = &mut this.trash_previews;
+                if *over {
+                    previews.hovered = Some(key);
+                } else if previews.hovered == Some(key) {
+                    previews.hovered = None;
+                } else {
+                    return;
+                }
+                cx.notify();
+            }))
             .child(
                 preview.map_or_else(|| icon(fallback, px(20.), t.text_dim).into_any_element(), |p| p.element(64., 36.)),
             )
             .child(
                 canvas(
-                    |_, _, _| (),
+                    move |bounds, _, _| {
+                        if hovered {
+                            *hover_bounds.borrow_mut() = Some(bounds);
+                        }
+                    },
                     move |bounds, _, _, _| {
                         let viewport = scroll.bounds();
                         if viewport.size.height > px(0.)
@@ -122,6 +149,71 @@ impl PlayerView {
                 .size_full(),
             )
             .into_any_element()
+    }
+
+    /// Draw outside the scrolling region, above the modal but below its menus.
+    /// Reuse the existing texture; no additional cache read or decode on hover.
+    pub(super) fn trash_hover_popup(&self) -> Option<AnyElement> {
+        if self.dialog != Some(Dialog::RecycleBin) || self.menu.is_some() {
+            return None;
+        }
+        let key = self.trash_previews.hovered?;
+        let preview = self.trash_previews.entries.get(&key)?.as_ref()?.clone();
+        let bounds = self.trash_previews.hover_bounds.clone();
+        let scroll = self.modal_scroll.clone();
+        let t = self.theme;
+        Some(
+            deferred(
+                canvas(
+                    move |area, window, cx| {
+                        let row = (*bounds.borrow())?;
+                        let mouse = window.mouse_position();
+                        if !row.contains(&mouse) || !scroll.bounds().contains(&mouse) {
+                            return None;
+                        }
+                        let right = row.right() + px(6.);
+                        let left = row.left() - px(6.);
+                        let right_space = area.right() - px(4.) - right;
+                        let left_space = left - area.left() - px(4.);
+                        let use_right = right_space >= px(246.) || right_space >= left_space;
+                        let width = px(246.).min(if use_right { right_space } else { left_space });
+                        let height = px(141.).min(area.size.height - px(8.));
+                        if width < px(80.) || height < px(48.) {
+                            return None;
+                        }
+                        let x = if use_right { right } else { left - width };
+                        let y = row.top().clamp(area.top() + px(4.), area.bottom() - height - px(4.));
+                        let mut element = div()
+                            .w(width)
+                            .h(height)
+                            .p(px(3.))
+                            .rounded(px(5.))
+                            .bg(Hsla { a: 1., ..t.popup })
+                            .shadow_md()
+                            .child(preview.element(f32::from(width - px(6.)), f32::from(height - px(6.))))
+                            .into_any_element();
+                        element.prepaint_as_root(
+                            point(x, y),
+                            size(AvailableSpace::Definite(width), AvailableSpace::Definite(height)),
+                            window,
+                            cx,
+                        );
+                        Some(element)
+                    },
+                    |_, element, window, cx| {
+                        if let Some(mut element) = element {
+                            element.paint(window, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .with_priority(6)
+            .into_any_element(),
+        )
     }
 
     pub(super) fn update_trash_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,8 +334,8 @@ fn load(
         }
     }?;
     let Thumbnail { time, image } = thumbnail;
-    let image = if image.width() > 192 || image.height() > 108 {
-        image::DynamicImage::ImageRgba8(image).thumbnail(192, 108).into_rgba8()
+    let image = if image.width() > 240 || image.height() > 135 {
+        image::DynamicImage::ImageRgba8(image).thumbnail(240, 135).into_rgba8()
     } else {
         image
     };
@@ -300,7 +392,7 @@ mod tests {
         let image =
             load(Source::Playlist(Some(art.clone()), vec![]), PlaylistId::new(), &settings, color, &cancel, &mut packs)
                 .expect("artwork");
-        assert_eq!(image.image.dimensions(), (192, 108));
+        assert_eq!(image.image.dimensions(), (240, 135));
         assert!(image.image.get_pixel(0, 0)[2] > 240);
         cancel.store(true, Ordering::Relaxed);
         assert!(

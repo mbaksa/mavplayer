@@ -1564,7 +1564,7 @@ impl PlayerView {
             );
         }
         actions.extend(self.trash_alternate_actions(
-            &vec![(deletion, selection)],
+            &vec![(deletion, selection.clone())],
             if item.is_some() { "Restore to another playlist…" } else { "Restore all to another playlist…" },
             if whole {
                 "Restore playlist to another collection…"
@@ -1575,20 +1575,15 @@ impl PlayerView {
             },
             std::rc::Rc::new(std::cell::Cell::new(pos)),
         ));
-        // Group deletion remains the only permanent removal operation until
-        // the next phase. Never expose a group-wide action on an item row.
-        if item.is_none() {
-            if !actions.is_empty() {
-                actions.push(M::Separator);
-            }
-            actions.push(
-                M::action("Delete permanently…", move |this, _, cx| {
-                    this.trash_purge_confirmation = Some(deletion);
-                    cx.notify();
-                })
-                .icon(Icon::Delete),
-            );
+        if !actions.is_empty() {
+            actions.push(M::Separator);
         }
+        actions.push(
+            M::action("Delete permanently…", move |this, _, cx| {
+                this.confirm_trash_purge(vec![(deletion, selection.clone())], cx);
+            })
+            .icon(Icon::Delete),
+        );
         if !actions.is_empty() {
             self.open_menu(actions, pos, None, cx);
         }
@@ -1674,13 +1669,36 @@ impl PlayerView {
         let mixed = selected.iter().any(|(_, selection)| matches!(selection, TrashSelection::Playlist))
             && selected.iter().any(|(_, selection)| matches!(selection, TrashSelection::Items(_)));
         let restore_batch = selected.clone();
-        let mut selection_bar = div()
+        let purge_selected = selected.clone();
+        let delete_button = div()
+            .id("trash-delete-selected")
+            .flex_none()
+            .h(px(30.))
+            .px_3()
             .flex()
-            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(13.))
+            .child(icon(Icon::Delete, px(14.), if selected_count > 0 { t.text } else { t.text_disabled }))
+            .child("Delete selected…")
+            .when(selected_count == 0, |d| d.text_color(t.text_disabled))
+            .when(selected_count > 0, |d| {
+                d.bg(t.surface_alt).cursor_pointer().hover(|s| s.bg(t.hover)).on_click(cx.listener(
+                    move |this, _, w, cx| {
+                        w.focus(&this.focus);
+                        this.confirm_trash_purge(purge_selected.clone(), cx);
+                    },
+                ))
+            });
+        let selection_actions = div()
+            .flex()
+            .flex_none()
             .items_center()
             .gap_2()
-            .child(div().text_size(px(13.)).text_color(t.text_dim).child(summary))
-            .child(div().flex_1())
             .child(self.trash_toolbar_button(
                 "trash-restore-selected",
                 "Restore selected",
@@ -1719,7 +1737,16 @@ impl PlayerView {
                         .left_0()
                         .size_full(),
                     ),
-            );
+            )
+            .child(delete_button);
+        let mut selection_bar = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(t.text_dim).child(summary))
+                .child(selection_actions),
+        );
         if mixed {
             selection_bar = selection_bar.child(
                 div()
@@ -1785,7 +1812,7 @@ impl PlayerView {
                 header = header.child(div().w(px(26.)).flex_none());
             }
             if whole {
-                header = header.child(self.trash_preview_element(deletion, None, Icon::Playlist));
+                header = header.child(self.trash_preview_element(deletion, None, Icon::Playlist, cx));
             }
             let count_label = if whole {
                 format!("Deleted playlist · {count} item(s)")
@@ -1882,42 +1909,6 @@ impl PlayerView {
                         .text_size(px(12.))
                         .text_color(t.text_dim)
                         .child(format!("Matching items: {}{suffix}", names.join(", "))),
-                );
-            }
-            if writable && self.trash_purge_confirmation == Some(deletion) {
-                group = group.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .text_color(t.danger)
-                                .child("Permanently remove this entire deletion? Media files will not be deleted."),
-                        )
-                        .child(self.text_button(
-                            SharedString::from(format!("trash-confirm-purge-{deletion}")),
-                            "Delete permanently",
-                            false,
-                            move |this, _, _, cx| this.purge_trash_record(deletion, cx),
-                            cx,
-                        ))
-                        .child(self.text_button(
-                            SharedString::from(format!("trash-cancel-purge-{deletion}")),
-                            "Cancel",
-                            false,
-                            |this, _, _, cx| {
-                                this.trash_purge_confirmation = None;
-                                cx.notify();
-                            },
-                            cx,
-                        )),
                 );
             }
             list = list.child(group);
@@ -2054,8 +2045,15 @@ impl PlayerView {
             } else {
                 actions.extend(alternate);
             }
-            // Permanent removal of a selection spanning deletion records is
-            // handled by the upcoming selective purge phase.
+            actions.push(M::Separator);
+            let purge_batch = group_selection.clone();
+            actions.push(
+                M::action("Delete permanently…", move |this, _, cx| {
+                    this.confirm_trash_purge(purge_batch.clone(), cx);
+                })
+                .icon(Icon::Delete)
+                .enabled(!group_selection.is_empty()),
+            );
             header = header.child(
                 div()
                     .relative()
@@ -2134,7 +2132,7 @@ impl PlayerView {
                         } else {
                             Icon::Video
                         };
-                        row = row.child(self.trash_preview_element(deletion, Some(id), media_icon)).child(
+                        row = row.child(self.trash_preview_element(deletion, Some(id), media_icon, cx)).child(
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -2203,42 +2201,6 @@ impl PlayerView {
                         group = group.child(row);
                     }
                 }
-                if writable && self.trash_purge_confirmation == Some(deletion) {
-                    group = group.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.))
-                                    .text_color(t.danger)
-                                    .child("Permanently remove this deletion? Media files will not be deleted."),
-                            )
-                            .child(self.text_button(
-                                SharedString::from(format!("trash-confirm-purge-{deletion}")),
-                                "Delete permanently",
-                                false,
-                                move |this, _, _, cx| this.purge_trash_record(deletion, cx),
-                                cx,
-                            ))
-                            .child(self.text_button(
-                                SharedString::from(format!("trash-cancel-purge-{deletion}")),
-                                "Cancel",
-                                false,
-                                |this, _, _, cx| {
-                                    this.trash_purge_confirmation = None;
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    );
-                }
             }
             list = list.child(group);
         }
@@ -2294,6 +2256,22 @@ impl PlayerView {
             0 => "Keep: Forever".to_owned(),
             days => format!("Keep: {days} days"),
         };
+        // Empty ignores the search filter but never includes pending requests.
+        let empty_batch: TrashBatch = self
+            .trash_records
+            .iter()
+            .filter(|record| self.trash_record_selectable(record.id))
+            .map(|record| {
+                (
+                    record.id,
+                    match &record.content {
+                        TrashContent::Playlist { .. } => TrashSelection::Playlist,
+                        TrashContent::Items { removed, .. } => TrashSelection::Items(removed.clone()),
+                    },
+                )
+            })
+            .collect();
+        let can_empty = !empty_batch.is_empty();
         let buttons = div().flex().flex_wrap().items_center().gap_2()
             .child(self.text_button("trash-retention", retention_label, false, |this, ev, _, cx| {
                 let actions = [(0u32, "Forever"), (30, "30 days"), (90, "90 days")].into_iter().map(|(days, label)| {
@@ -2307,6 +2285,11 @@ impl PlayerView {
                 }).collect();
                 this.open_menu(actions, ev.position(), None, cx);
             }, cx))
+            .child(self.trash_toolbar_button("trash-empty", "Empty Recycle Bin…", can_empty, false,
+                move |this, _, w, cx| {
+                    w.focus(&this.focus);
+                    this.confirm_trash_purge(empty_batch.clone(), cx);
+                }, cx))
             .child(div().flex_1())
             .child(self.text_button("trash-refresh", "Refresh", false, |this, _, _, cx| {
                 this.trash_previews.clear();
@@ -2321,6 +2304,16 @@ impl PlayerView {
         }
         if let Some(destination) = self.recycle_bin_destination(cx) {
             footer = footer.child(destination);
+        }
+        if let Some(batch) = &self.trash_purge_confirmation {
+            let count: usize = batch.iter().map(|(_, selection)| selection.count()).sum();
+            footer = footer.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.danger)
+                    .child(format!("Permanently remove {count} deleted object(s), including objects not shown by the current filter? Pending restorations and media files are not removed.")))
+                .child(self.text_button("trash-confirm-purge", "Delete permanently", false,
+                    |this, _, _, cx| this.purge_trash_batch(cx), cx))
+                .child(self.text_button("trash-cancel-purge", "Cancel", false,
+                    |this, _, _, cx| { this.trash_purge_confirmation = None; cx.notify(); }, cx)));
         }
         let footer = footer.child(buttons).into_any_element();
         self.modal_impl("Recycle Bin", 760., pane.into_any_element(), Some(footer), true, cx)

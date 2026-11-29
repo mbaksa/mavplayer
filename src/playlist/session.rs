@@ -1130,12 +1130,22 @@ impl Library {
         Ok(records)
     }
 
+    #[cfg(test)]
     pub(crate) fn trash_purge(&self, deletion: uuid::Uuid) -> io::Result<()> {
+        self.trash_purge_selected(deletion, None).map(|_| ())
+    }
+
+    pub(crate) fn trash_purge_selected(
+        &self,
+        deletion: uuid::Uuid,
+        selected: Option<&[PlaylistItemId]>,
+    ) -> io::Result<usize> {
         if !self.writable || self.temporary {
             return Err(io::Error::other("This collection cannot permanently remove deleted items"));
         }
         let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
-        super::collections::trash::TrashStore::new(&storage.paths, storage.collection.id).purge(deletion)
+        super::collections::trash::TrashStore::new(&storage.paths, storage.collection.id)
+            .purge_selected(deletion, selected)
     }
 
     pub(crate) fn trash_expire(&self, days: u32) -> io::Result<usize> {
@@ -4255,6 +4265,47 @@ mod tests {
     }
 
     #[test]
+    fn trash_cross_collection_restore_selected_subset_preserves_order() {
+        use crate::playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
+        let root = std::env::temp_dir().join(format!("mavplayer-cross-selected-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.set_autosave(true);
+        let mut before = snapshot("first.mp4", 10.0);
+        for name in ["second.mp4", "third.mp4"] {
+            before.sources.push(MediaSource::File(root.join(name)));
+            before.ids.push(PlaylistItemId::new());
+        }
+        let ids = before.ids.clone();
+        source.capture(before.clone(), true, true);
+        source.flush().unwrap();
+        assert!(source.trash_delete_items(before, &ids).unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        drop(target);
+        let outcome = source
+            .trash_restore_to_collection_auto(
+                &root,
+                record.id,
+                destination,
+                QueuedRestoreTarget::Items { playlist, selected: vec![ids[2], ids[0]] },
+            )
+            .unwrap();
+        assert_eq!(outcome, RestoreOutcome::Items(2));
+        let remaining = source.trash_records().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, record.id);
+        let TrashContent::Items { removed, .. } = &remaining[0].content else { panic!("Expected item deletion") };
+        assert_eq!(removed, &vec![ids[1]]);
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.snapshot().ids, vec![ids[0], ids[2]]);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_restore_items_preserves_identity_and_consumes_record() {
         use crate::playlist::collections::trash::TrashStore;
         let root = std::env::temp_dir().join(format!("mavplayer-restore-{}", uuid::Uuid::new_v4()));
@@ -4565,10 +4616,15 @@ mod tests {
         source.set_autosave(true);
         let mut original = snapshot("deleted.mp4", 10.0);
         original.custom_titles.insert(0, "My title".into());
-        let selected = original.ids.clone();
+        for name in ["keep-in-trash.mp4", "third.mp4"] {
+            original.sources.push(MediaSource::File(root.join(name)));
+            original.ids.push(PlaylistItemId::new());
+        }
+        let deleted = original.ids.clone();
+        let selected = vec![deleted[2], deleted[0]];
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
-        assert!(source.trash_delete_items(original, &selected).unwrap());
+        assert!(source.trash_delete_items(original, &deleted).unwrap());
         let record = source.trash_records().unwrap().remove(0);
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
@@ -4595,8 +4651,9 @@ mod tests {
         let mut progress = RestoreProgress::default();
         target.poll_queued_restores(&draft, &mut progress).unwrap();
         assert_eq!(progress.received, 1);
-        assert_eq!(progress.active_added.len(), 1);
-        assert_eq!(progress.active_added[0].id, selected[0]);
+        assert_eq!(progress.active_added.len(), 2);
+        assert_eq!(progress.active_added[0].id, deleted[0]);
+        assert_eq!(progress.active_added[1].id, deleted[2]);
         assert_eq!(progress.active_added[0].custom_title.as_deref(), Some("My title"));
         let mut expected = draft.clone();
         expected.append_entries(&progress.active_added);
@@ -4614,7 +4671,12 @@ mod tests {
         // Reopening the source must recover from the durable receipt itself.
         drop(source);
         let source = Library::open_selected(&root, Some(source_id), false).unwrap();
-        assert!(source.trash_records().unwrap().is_empty());
+        let remaining = source.trash_records().unwrap();
+        assert_eq!(remaining.len(), 1);
+        let crate::playlist::collections::trash::TrashContent::Items { removed, .. } = &remaining[0].content else {
+            panic!("Expected item deletion")
+        };
+        assert_eq!(removed, &vec![deleted[1]]);
         target.poll_restore_confirmations(&mut repeated).unwrap();
         assert_eq!(target.snapshot(), &expected);
         drop(target);

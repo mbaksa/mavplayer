@@ -4145,6 +4145,9 @@ impl PlayerView {
         if let Some(d) = self.render_dialog(window, cx) {
             root = root.child(d);
         }
+        if let Some(preview) = self.trash_hover_popup() {
+            root = root.child(preview);
+        }
         root.into_any_element()
     }
 }
