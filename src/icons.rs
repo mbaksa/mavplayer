@@ -73,6 +73,8 @@ pub enum Icon {
     Eject,
     Lock,
     Unlock,
+    Undo,
+    Redo,
 }
 
 impl Icon {
@@ -137,6 +139,8 @@ impl Icon {
             Eject => "media-eject",
             Lock => "object-locked",
             Unlock => "object-unlocked",
+            Undo => "edit-undo",
+            Redo => "edit-redo",
         }
     }
 
@@ -259,6 +263,8 @@ const ALL: &[Icon] = &[
     Icon::Eject,
     Icon::Lock,
     Icon::Unlock,
+    Icon::Undo,
+    Icon::Redo,
 ];
 
 #[cfg(target_os = "linux")]
@@ -442,6 +448,12 @@ impl AssetSource for Assets {
             if name == "object-unlocked" {
                 return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8-1M12 14v3"/></svg>"#)));
             }
+            if name == "edit-undo" {
+                return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l-6 6 6 6M3 11h11a6 6 0 0 1 6 6v2"/></svg>"#)));
+            }
+            if name == "edit-redo" {
+                return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l6 6-6 6m6-6H10a6 6 0 0 0-6 6v2"/></svg>"#)));
+            }
             // Older bundled icon sets do not necessarily include document-export.
             if name == "document-export" {
                 return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3H5v18h14v-7M13 3v6h6M13 3l6 6M11 13h11m-4-4 4 4-4 4"/></svg>"#)));
@@ -460,7 +472,7 @@ impl AssetSource for Assets {
             .map(|(n, _)| SharedString::from(format!("icons/{n}.svg")))
             .filter(|p| p.starts_with(path))
             .collect();
-        for name in ["document-export", "object-locked", "object-unlocked"] {
+        for name in ["document-export", "object-locked", "object-unlocked", "edit-undo", "edit-redo"] {
             let asset = format!("icons/{name}.svg");
             if asset.starts_with(path) && !BUNDLED_ICONS.iter().any(|(n, _)| *n == name) {
                 paths.push(asset.into());

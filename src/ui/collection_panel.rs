@@ -456,7 +456,7 @@ impl PlayerView {
         self.collection_view_order_changed(cx);
     }
 
-    fn collection_can_reorder(&self, cx: &App) -> bool {
+    pub(super) fn collection_can_reorder(&self, cx: &App) -> bool {
         self.playlist_library.writable
             && !self.settings.collection_order_locked
             && self.settings.collection_playlist_sort == CollectionPlaylistSort::Manual
@@ -492,8 +492,9 @@ impl PlayerView {
             self.osd("Unlock playlist order and use unfiltered manual sorting to change the order", cx);
             return;
         }
+        let action_label = self.playlist_library.collection_history_action_label(redo);
         match self.playlist_library.replay_collection_order(redo) {
-            Ok(Some(id)) => {
+            Ok(Some(_)) => {
                 self.enforce_history_budget();
                 self.stop_playlist_pan();
                 self.collection_panel.clear_scrub();
@@ -504,8 +505,9 @@ impl PlayerView {
                 {
                     self.collection_panel.scroll.scroll_to_item(index, gpui::ScrollStrategy::Bottom);
                 }
-                let name = self.playlist_library.playlist_browse_name(id).unwrap_or("playlist");
-                self.osd(format!("{} order change for \"{name}\"", if redo { "Redo" } else { "Undo" }), cx);
+                let label = action_label
+                    .unwrap_or_else(|| if redo { "Redo Move Playlist".into() } else { "Undo Move Playlist".into() });
+                self.osd(super::player::history_confirmation(&label, redo), cx);
             }
             Ok(None) => self.osd(
                 if redo { "Nothing to redo in collection order" } else { "Nothing to undo in collection order" },
@@ -529,7 +531,7 @@ impl PlayerView {
         self.collection_panel.clear_scrub();
         self.collection_panel.selected = Some(id);
         window.focus(&self.collection_panel.focus);
-        let items = vec![
+        let mut items = vec![
             MenuItem::action("Move up", move |this, _, cx| {
                 if let Some(i) = this.playlist_library.playlist_index(id) {
                     this.reorder_collection_playlist(id, i.saturating_sub(1), cx);
@@ -552,7 +554,21 @@ impl PlayerView {
             })
             .enabled(enabled && index < last),
         ];
+        items.push(MenuItem::Separator);
+        items.extend(self.history_menu_items(super::player::HistoryScope::Collection, cx));
         self.open_menu(items, window.mouse_position(), None, cx);
+    }
+
+    pub(super) fn set_collection_panel_replace(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.collection_panel_replace == replace {
+            return;
+        }
+        self.settings.collection_panel_replace = replace;
+        self.settings.save();
+        if self.collection_panel.open && self.playlist_region_shown() {
+            window.focus(&self.collection_panel.focus);
+        }
+        cx.notify();
     }
 
     pub(super) fn toggle_collection_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1481,10 +1497,7 @@ impl PlayerView {
             },
             t,
             |this, _, w, cx| {
-                this.settings.collection_panel_replace = !this.settings.collection_panel_replace;
-                this.settings.save();
-                w.focus(&this.collection_panel.focus);
-                cx.notify();
+                this.set_collection_panel_replace(!this.settings.collection_panel_replace, w, cx);
             },
             cx,
         );
@@ -1511,13 +1524,8 @@ impl PlayerView {
                 },
                 t,
                 |this, _, w, cx| {
-                    this.stop_playlist_pan();
-                    this.settings.collection_order_locked = !this.settings.collection_order_locked;
-                    this.collection_panel.clear_order_drag();
-                    this.collection_panel.clear_scrub();
-                    this.settings.save();
+                    this.toggle_collection_order_lock(cx);
                     w.focus(&this.collection_panel.focus);
-                    cx.notify();
                 },
                 cx,
             )

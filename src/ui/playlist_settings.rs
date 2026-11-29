@@ -204,6 +204,13 @@ impl PlayerView {
         self.thumbnail_mode_cards(columns, true, cx)
     }
 
+    pub(super) fn set_playlist_thumbnail_mode(&mut self, mode: P, cx: &mut Context<Self>) {
+        if self.settings.playlist_thumbnails != mode {
+            self.settings.playlist_thumbnails = mode;
+            self.apply_settings(cx);
+        }
+    }
+
     fn thumbnail_mode_cards(&self, columns: usize, collection: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let current =
@@ -235,8 +242,7 @@ impl PlayerView {
                             if collection {
                                 this.set_collection_thumbnail_mode(mode, cx);
                             } else {
-                                this.settings.playlist_thumbnails = mode;
-                                this.apply_settings(cx);
+                                this.set_playlist_thumbnail_mode(mode, cx);
                             }
                         })),
                 );
@@ -272,8 +278,7 @@ impl PlayerView {
                         .hover(|s| s.bg(t.hover))
                         .child(sort.label())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.collection_playlist_sort = sort;
-                            this.collection_view_order_changed(cx);
+                            this.set_collection_sort(sort, cx);
                         })),
                 );
             }
@@ -287,8 +292,7 @@ impl PlayerView {
                 true,
                 "Reverse the current sort order without changing the saved manual order.",
                 |this, _, _, cx| {
-                    this.settings.collection_sort_descending = !this.settings.collection_sort_descending;
-                    this.collection_view_order_changed(cx);
+                    this.toggle_collection_sort_direction(cx);
                 },
                 cx,
             ))
@@ -317,8 +321,7 @@ impl PlayerView {
                         .hover(|s| s.bg(t.hover))
                         .child(sort.label())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.playlist_item_sort = sort;
-                            this.playlist_view_order_changed(cx);
+                            this.set_playlist_sort(sort, cx);
                         })),
                 );
             }
@@ -332,8 +335,7 @@ impl PlayerView {
                 true,
                 "Reverse the displayed order without changing playback or the saved manual order.",
                 |this, _, _, cx| {
-                    this.settings.playlist_sort_descending = !this.settings.playlist_sort_descending;
-                    this.playlist_view_order_changed(cx);
+                    this.toggle_playlist_sort_direction(cx);
                 },
                 cx,
             ))
@@ -368,6 +370,10 @@ impl PlayerView {
             label.clone()
         };
         let color = if enabled { t.text } else { t.text_disabled };
+        let history_shortcut = match item {
+            MenuItem::Action { icon: Some(Icon::Undo | Icon::Redo), shortcut, .. } => shortcut.clone(),
+            _ => None,
+        };
         div()
             .id(SharedString::from(format!("playlist-panel-action-{index}")))
             .flex_1()
@@ -388,6 +394,7 @@ impl PlayerView {
             .when(filmstrip, |d| d.child(filmstrip_icon(color)))
             .when_some(if picture { Some(Icon::Screenshot) } else { ic }, |d, ic| d.child(icon(ic, px(14.), color)))
             .child(div().flex_1().min_w_0().child(display))
+            .when_some(history_shortcut, |d, shortcut| d.child(div().text_size(px(10.)).opacity(0.65).child(shortcut)))
             .tooltip(tooltip(action_tooltip(label.as_ref()), t))
             .when(submenu, |d| d.child(icon(Icon::ChevronRight, px(12.), color)))
             .when(enabled, |d| {
@@ -581,7 +588,7 @@ impl PlayerView {
         let bounds = self.playlist_bounds.get();
         let width = px(420.).min((window.viewport_size().width - px(8.)).max(px(100.)));
         let pos = point((bounds.left() - width - px(4.)).max(px(4.)), bounds.top().max(px(4.)));
-        let items = self.playlist_panel_menu();
+        let items = self.playlist_panel_menu(cx);
         self.open_menu(items, pos, None, cx);
         if let Some(menu) = self.menu.as_mut() {
             menu.playlist_context = true;
@@ -598,7 +605,7 @@ impl PlayerView {
         };
         let width = px(400.).min((window.viewport_size().width - px(8.)).max(px(100.)));
         let pos = point((bounds.left() - width - px(4.)).max(px(4.)), bounds.top().max(px(4.)));
-        let items = self.collection_panel_menu();
+        let items = self.collection_panel_menu(cx);
         self.open_menu(items, pos, None, cx);
         if let Some(menu) = self.menu.as_mut() {
             menu.playlist_context = true;

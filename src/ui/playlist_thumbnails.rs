@@ -141,6 +141,37 @@ impl Drop for InlineJob {
     }
 }
 
+// Only called on thumbnail workers. Retain the requested write and its
+// preview while a compactor briefly owns the pack; never wait on the UI.
+fn open_pack_for_write(
+    directory: &std::path::Path,
+    playlist: PlaylistId,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<thumbnail_cache::Pack> {
+    let delays = [100, 200, 400, 800, 1600, 3200, 3200];
+    for delay in delays.into_iter().map(Some).chain(std::iter::once(None)) {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        match thumbnail_cache::Pack::open(directory, playlist) {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && delay.is_some() => {
+                // Check cancellation in short intervals, without busy waiting.
+                let mut remaining = delay.unwrap();
+                while remaining > 0 {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                    }
+                    let step = remaining.min(100);
+                    std::thread::sleep(std::time::Duration::from_millis(step));
+                    remaining -= step;
+                }
+            }
+            result => return result,
+        }
+    }
+    unreachable!("final attempt always returns")
+}
+
 fn to_bgra(mut thumb: Thumbnail) -> Thumbnail {
     let pixels: &mut [u8] = thumb.image.as_mut();
     for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -403,7 +434,7 @@ impl PlaylistPreviews {
             let matching = slot.as_ref().is_some_and(|(dir, id, _)| *dir == directory && *id == playlist);
             let mut temporary = None;
             if !matching {
-                match thumbnail_cache::Pack::open(&directory, playlist) {
+                match open_pack_for_write(&directory, playlist, None) {
                     Ok(pack) if active => *slot = Some((directory.clone(), playlist, pack)),
                     Ok(pack) => temporary = Some(pack),
                     Err(err) => log::debug!("could not open playlist for thumbnail selection: {err}"),
@@ -807,7 +838,13 @@ impl PlaylistPreviews {
                 let mut slot = pack_slot.lock();
                 if let Some(id) = playlist {
                     if !slot.as_ref().is_some_and(|(dir, old, _)| dir == &directory && *old == id) {
-                        *slot = thumbnail_cache::Pack::open(&directory, id).ok().map(|pack| (directory, id, pack));
+                        *slot = match open_pack_for_write(&directory, id, Some(&stop)) {
+                            Ok(pack) => Some((directory, id, pack)),
+                            Err(err) => {
+                                log::debug!("could not open playlist thumbnail pack: {err}");
+                                None
+                            }
+                        };
                     }
                 } else {
                     *slot = None;
@@ -1270,6 +1307,47 @@ impl PlaylistPreviews {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_thumbnail_write_retries_busy_pack() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("mav-selection-retry-{}", uuid::Uuid::new_v4()));
+        let result = (|| -> anyhow::Result<()> {
+            let playlist = PlaylistId::new();
+            let writer = thumbnail_cache::Pack::open(&root, playlist)?;
+            assert_eq!(
+                thumbnail_cache::Pack::open(&root, playlist).err().unwrap().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let stop = AtomicBool::new(true);
+            assert_eq!(
+                open_pack_for_write(&root, playlist, Some(&stop)).err().unwrap().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                drop(writer);
+            });
+            let opened = open_pack_for_write(&root, playlist, None);
+            release.join().expect("release cache writer");
+            let mut pack = opened?;
+            let row = RepresentativeRow {
+                key: Key { path: root.join("offline.mp4"), stream: 0, count: 20, directory: root.clone() },
+                target: 35.,
+                item: PlaylistItemId::new(),
+            };
+            let sample =
+                Thumbnail { time: 35., image: image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255])) };
+            persist_selection(&mut pack, &row, Some(&sample))?;
+            let selection =
+                thumbnail_cache::Selection { path: row.key.path.clone(), stream: 0, count: 20, target: 35. };
+            assert!(pack.read(row.item, &selection)?.is_some());
+            pack.invalidate_path(&row.key.path)?;
+            assert!(pack.read(row.item, &selection)?.is_none());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(root);
+        result
+    }
 
     #[test]
     fn explicit_selection_persists_preview_without_media_cache() -> anyhow::Result<()> {

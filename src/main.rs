@@ -67,6 +67,13 @@ struct Args {
     verbose: bool,
 }
 
+fn workspace_access_or_exit() -> std::fs::File {
+    playlist::collections::maintenance_lock::workspace_access(&settings::config_dir()).unwrap_or_else(|err| {
+        eprintln!("mavplayer: Could not open configuration — {err}");
+        std::process::exit(1);
+    })
+}
+
 fn parse_args() -> Args {
     let mut args = Args {
         sources: vec![],
@@ -101,7 +108,10 @@ fn parse_args() -> Args {
                     exit_with(integration::unintegrate().map(|_| "Removed desktop integration".to_string()))
                 }
                 "--temporary-collection" => args.collection = CollectionRequest::Temporary,
-                "--list-sessions" => exit_with(Library::list_sessions(&settings::config_dir()).map_err(Into::into)),
+                "--list-sessions" => {
+                    let _workspace = workspace_access_or_exit();
+                    exit_with(Library::list_sessions(&settings::config_dir()).map_err(Into::into))
+                }
                 _ if a.starts_with("--recover-session=") => {
                     let id = a["--recover-session=".len()..].parse().unwrap_or_else(|_| {
                         eprintln!("mavplayer: invalid session UUID");
@@ -110,13 +120,17 @@ fn parse_args() -> Args {
                     args.collection = CollectionRequest::Recover(id);
                 }
                 "--list-collections" => {
+                    let _workspace = workspace_access_or_exit();
                     exit_with(Library::list_collections(&settings::config_dir()).map_err(Into::into))
                 }
-                _ if a.starts_with("--create-collection=") => exit_with(
-                    Library::create_collection(&settings::config_dir(), &a["--create-collection=".len()..])
-                        .map(|id| id.to_string())
-                        .map_err(Into::into),
-                ),
+                _ if a.starts_with("--create-collection=") => {
+                    let _workspace = workspace_access_or_exit();
+                    exit_with(
+                        Library::create_collection(&settings::config_dir(), &a["--create-collection=".len()..])
+                            .map(|id| id.to_string())
+                            .map_err(Into::into),
+                    )
+                }
                 _ if a.starts_with("--collection=") || a.starts_with("--read-only-collection=") => {
                     let (option, value) = a.split_once('=').expect("collection option contains '='");
                     let id = value.parse().unwrap_or_else(|_| {
@@ -232,6 +246,8 @@ fn main() {
         log::debug!("startup: handed {} item(s) to the running MavPlayer", args.sources.len());
         return;
     }
+    // Keep this guard alive through shutdown and tray handover.
+    let _workspace = workspace_access_or_exit();
     engine::init(verbose);
     mem::start();
 

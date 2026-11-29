@@ -2,7 +2,9 @@
 //! Storage, migration and cache management are deliberately separate from this model.
 
 pub(crate) mod artwork;
+pub(crate) mod cache_roots;
 pub(crate) mod inbox;
+pub(crate) mod maintenance_lock;
 pub(crate) mod storage;
 // The background Collection panel will consume the summary API in 11A.8c.3b.3.
 #[allow(dead_code)]

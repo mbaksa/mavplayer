@@ -825,6 +825,19 @@ impl Library {
         self.slots.get(self.active).map(|slot| slot.id)
     }
 
+    /// Both saved and working states are roots, even for inactive slots and
+    /// memory-only temporary sessions. Do not flush or clone their contents.
+    #[allow(dead_code)] // Consumed by maintenance in a subsequent phase.
+    pub(crate) fn collect_workspace_cache_protection(&self, protection: &mut super::HistoryCacheProtection) {
+        for slot in &self.slots {
+            protection.items.extend(slot.saved.ids.iter().map(|&id| (slot.id, id)));
+            if let Some(draft) = &slot.draft {
+                protection.items.extend(draft.ids.iter().map(|&id| (slot.id, id)));
+            }
+            protection.items.extend(slot.draft_deleted.iter().map(|&id| (slot.id, id)));
+        }
+    }
+
     /// Change the order of already stored playlists without saving their drafts
     /// or switching the currently playing workspace. `to` is the final index.
     pub(crate) fn reorder_playlist(&mut self, id: PlaylistId, to: usize) -> io::Result<bool> {
@@ -886,6 +899,19 @@ impl Library {
                 self.collection_order_undo.shrink_to_fit();
             }
         }
+    }
+
+    pub(crate) fn has_collection_history(&self, redo: bool) -> bool {
+        if redo { !self.collection_order_redo.is_empty() } else { !self.collection_order_undo.is_empty() }
+    }
+
+    /// The next collection-order action, independent of focus or availability.
+    pub(crate) fn collection_history_action_label(&self, redo: bool) -> Option<String> {
+        let history = if redo { &self.collection_order_redo } else { &self.collection_order_undo };
+        let entry = history.back()?;
+        let verb = if redo { "Redo" } else { "Undo" };
+        let name = self.playlist_browse_name(entry.id).unwrap_or("Unknown playlist");
+        Some(format!("{verb} Move Playlist \"{name}\""))
     }
 
     pub(crate) fn replay_collection_order(&mut self, redo: bool) -> io::Result<Option<PlaylistId>> {
@@ -3980,6 +4006,30 @@ mod tests {
     }
 
     #[test]
+    fn workspace_cache_protection_includes_saved_drafts_and_inactive_slots() {
+        let mut library = Library::empty(true);
+        let saved = PlaylistItemId::new();
+        let draft = PlaylistItemId::new();
+        let deleted = PlaylistItemId::new();
+        library.slots[0].saved.ids.push(saved);
+        library.slots[0].draft = Some(Snapshot { ids: vec![draft], ..Snapshot::default() });
+        library.slots[0].draft_deleted.push(deleted);
+        let mut inactive = Slot::new("Inactive".into(), false);
+        let inactive_id = PlaylistItemId::new();
+        inactive.saved.ids.push(inactive_id);
+        let inactive_owner = inactive.id;
+        library.slots.push(inactive);
+        let mut protection = super::super::HistoryCacheProtection::default();
+        library.collect_workspace_cache_protection(&mut protection);
+        let owner = library.slots[0].id;
+        assert_eq!(protection.items.len(), 4);
+        for item in [saved, draft, deleted] {
+            assert!(protection.items.contains(&(owner, item)));
+        }
+        assert!(protection.items.contains(&(inactive_owner, inactive_id)));
+    }
+
+    #[test]
     fn collection_playlist_reorder_preserves_active_and_unsaved_drafts() {
         let root = std::env::temp_dir().join(format!("mavplayer-reorder-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
@@ -3990,11 +4040,15 @@ mod tests {
         let third = library.slots[2].id;
         let draft = snapshot("unsaved.mp4", 12.);
         library.capture(draft.clone(), false, false);
+        assert_eq!(library.collection_history_action_label(false), None);
         assert!(library.reorder_playlist(first, 2).unwrap());
+        let name = library.playlist_browse_name(first).unwrap().to_owned();
+        assert_eq!(library.collection_history_action_label(false), Some(format!("Undo Move Playlist \"{name}\"")));
         assert_eq!(library.active_playlist_id(), Some(first));
         assert_eq!(library.snapshot(), &draft);
         assert_eq!(library.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), vec![second, third, first]);
         assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.collection_history_action_label(true), Some(format!("Redo Move Playlist \"{name}\"")));
         assert_eq!(library.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), vec![first, second, third]);
         assert_eq!(library.replay_collection_order(false).unwrap(), None);
         assert_eq!(library.replay_collection_order(true).unwrap(), Some(first));

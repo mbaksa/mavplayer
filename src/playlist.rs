@@ -825,6 +825,65 @@ impl Playlist {
         if redo { !self.redo_order.is_empty() } else { !self.undo_order.is_empty() }
     }
 
+    /// Only actual reorder commands require an unlocked, manual list view.
+    pub(crate) fn history_is_reorder(&self, redo: bool) -> bool {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.is_some_and(|c| {
+            !c.addition
+                && !c.restoration
+                && c.removed.is_empty()
+                && c.rename.is_none()
+                && c.title.is_none()
+                && c.whole_restore.is_none()
+                && c.inactive_restore.is_none()
+        })
+    }
+
+    pub(crate) fn history_is_deletion(&self, redo: bool) -> bool {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.is_some_and(|c| !c.addition && !c.restoration && !c.removed.is_empty())
+    }
+
+    pub(crate) fn history_external_restore_target(&self, redo: bool) -> Option<(collections::PlaylistId, bool)> {
+        let command = if redo { self.redo_order.last()? } else { self.undo_order.back()? };
+        if let Some(restore) = &command.whole_restore {
+            Some((restore.playlist, true))
+        } else {
+            command.inactive_restore.as_ref().map(|restore| (restore.destination, false))
+        }
+    }
+
+    /// Describe the next command without cloning its snapshots or validating storage.
+    /// A description is not an availability check.
+    pub(crate) fn history_action_label(
+        &self,
+        redo: bool,
+        playlist_name: impl Fn(collections::PlaylistId) -> Option<String>,
+    ) -> Option<String> {
+        let command = if redo { self.redo_order.last()? } else { self.undo_order.back()? };
+        let verb = if redo { "Redo" } else { "Undo" };
+        let items = |count: usize| format!("{count} {}", if count == 1 { "Item" } else { "Items" });
+        let action = if let Some(restore) = &command.whole_restore {
+            format!("Restore Playlist \"{}\"", restore.name)
+        } else if let Some(restore) = &command.inactive_restore {
+            let name = playlist_name(restore.destination).unwrap_or_else(|| "Unknown playlist".into());
+            format!("Restore {} to \"{name}\"", items(restore.ids.len()))
+        } else if command.rename.is_some() {
+            "Rename Playlist".into()
+        } else if let Some(title) = &command.title {
+            if title.after.is_none() { "Reset Item Title".into() } else { "Change Item Title".into() }
+        } else if command.addition {
+            format!("Add {}", items(command.removed.len()))
+        } else if command.restoration {
+            format!("Restore {}", items(command.removed.len()))
+        } else if !command.removed.is_empty() {
+            format!("Delete {}", items(command.removed.len()))
+        } else {
+            "Reorder Items".into()
+        };
+        Some(format!("{verb} {action}"))
+    }
+
     /// The nearest command is incompatible with the current state. Older
     /// commands on that side cannot be reached without crossing this gap.
     pub(crate) fn discard_history_branch(&mut self, redo: bool) {
@@ -1906,6 +1965,70 @@ mod tests {
 
     fn names(p: &Playlist) -> Vec<String> {
         p.items.iter().map(|i| i.source.display_name()).collect()
+    }
+
+    #[test]
+    fn history_availability_classifies_mixed_operations() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[1].id;
+        assert!(p.set_item_title_recorded(id, "Edited"));
+        assert!(!p.history_is_reorder(false));
+        assert!(!p.history_is_deletion(false));
+        p.move_selected(&[id], true);
+        assert!(p.history_is_reorder(false));
+        assert!(p.undo_reorder());
+        assert!(p.history_is_reorder(true));
+        assert!(!p.history_is_reorder(false));
+        p.insert_recorded(3, vec![MediaSource::File(PathBuf::from("d"))]);
+        assert!(!p.history_is_reorder(false));
+        assert!(!p.history_is_deletion(false));
+        p.remove_ids_recorded(&HashSet::from([id]));
+        assert!(p.history_is_deletion(false));
+    }
+
+    #[test]
+    fn history_action_labels_follow_both_branches() {
+        let mut p = pl(&["a", "b"]);
+        assert_eq!(p.history_action_label(false, |_| None), None);
+        assert!(!p.history_is_reorder(false));
+        assert!(!p.history_is_deletion(false));
+        let id = p.items[0].id;
+        assert!(p.set_item_title_recorded(id, "Edited"));
+        assert_eq!(p.history_action_label(false, |_| None).as_deref(), Some("Undo Change Item Title"));
+        assert!(p.set_item_title_recorded(id, ""));
+        assert_eq!(p.history_action_label(false, |_| None).as_deref(), Some("Undo Reset Item Title"));
+        assert!(p.replay_title_history(false));
+        assert_eq!(p.history_action_label(true, |_| None).as_deref(), Some("Redo Reset Item Title"));
+        p.insert_recorded(2, vec![MediaSource::File(PathBuf::from("c"))]);
+        assert_eq!(p.history_action_label(false, |_| None).as_deref(), Some("Undo Add 1 Item"));
+        assert_eq!(p.history_action_label(true, |_| None), None);
+        p.remove_ids_recorded(&HashSet::from([id]));
+        assert_eq!(p.history_action_label(false, |_| None).as_deref(), Some("Undo Delete 1 Item"));
+        assert!(p.history_is_deletion(false));
+        assert!(!p.history_is_reorder(false));
+    }
+
+    #[test]
+    fn history_action_labels_describe_external_restore() {
+        let mut p = pl(&["a"]);
+        let destination = collections::PlaylistId::new();
+        let ids = vec![collections::PlaylistItemId::new(), collections::PlaylistItemId::new()];
+        p.record_inactive_restore(InactiveRestoreHistory {
+            destination,
+            origin: collections::trash::RestoreOrigin { playlist: destination, deletion: uuid::Uuid::new_v4() },
+            ids: ids.clone(),
+            after: ids,
+            deletion: None,
+        });
+        assert_eq!(
+            p.history_action_label(false, |id| (id == destination).then(|| "Movies".into())).as_deref(),
+            Some("Undo Restore 2 Items to \"Movies\"")
+        );
+        p.finish_inactive_restore_history(false, Some(uuid::Uuid::new_v4()));
+        assert_eq!(
+            p.history_action_label(true, |_| None).as_deref(),
+            Some("Redo Restore 2 Items to \"Unknown playlist\"")
+        );
     }
 
     #[test]

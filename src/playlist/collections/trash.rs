@@ -973,6 +973,75 @@ pub(crate) fn service_queued_confirmations(paths: &CollectionPaths, collection: 
 
 /// Return only requests which still need a destination decision. Retain the
 /// original request and receipt until the source has durably acknowledged it.
+fn protect_queued_cache(request: &QueuedRestoreRequest, protection: &mut crate::playlist::HistoryCacheProtection) {
+    protection.playlists.insert(request.record.playlist().id);
+    if let QueuedRestoreTarget::Items { playlist, .. } = &request.target {
+        protection.playlists.insert(*playlist);
+    }
+}
+
+pub(super) fn protect_cache_request(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    inbound: bool,
+    path: &std::path::Path,
+    protection: &mut crate::playlist::HistoryCacheProtection,
+) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    if inbound && path.extension().is_some_and(|ext| ext == "restore-receipt") {
+        let receipt: QueuedRestoreReceipt = serde_json::from_slice(&bytes)?;
+        receipt.validate()?;
+        if receipt.path(paths) != path || receipt.request.destination != collection {
+            return Err(io::Error::other("Invalid restoration receipt path"));
+        }
+        if !receipt.committed || !read_request_marker(&queued_finished_path(paths, &receipt.request), &receipt.request)?
+        {
+            protect_queued_cache(&receipt.request, protection);
+        }
+    } else {
+        let request: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
+        request.validate()?;
+        let expected = if inbound { request.inbox_path(paths) } else { request.outbox_path(paths) };
+        if expected != path || collection != if inbound { request.destination } else { request.record.collection } {
+            return Err(io::Error::other("Invalid restoration request path"));
+        }
+        if !read_request_marker(&queued_finished_path(paths, &request), &request)? {
+            protect_queued_cache(&request, protection);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn protect_cross_cache_receipt(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    path: &std::path::Path,
+    protection: &mut crate::playlist::HistoryCacheProtection,
+) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    if path.extension().is_some_and(|ext| ext == "cross-restore-receipt") {
+        let receipt: CrossRestoreReceipt = serde_json::from_slice(&bytes)?;
+        receipt.intent.validate()?;
+        if receipt.intent.receipt_path(paths) != path || receipt.intent.destination != collection {
+            return Err(io::Error::other("Invalid cross restoration receipt path"));
+        }
+        if receipt.state == CrossRestoreState::Pending {
+            protection.playlists.insert(receipt.intent.record.playlist().id);
+            protection.playlists.insert(receipt.intent.before.id);
+        }
+    } else {
+        let receipt: CrossPlaylistReceipt = serde_json::from_slice(&bytes)?;
+        receipt.intent.validate()?;
+        if receipt.intent.receipt_path(paths) != path || receipt.intent.destination != collection {
+            return Err(io::Error::other("Invalid cross playlist receipt path"));
+        }
+        if receipt.state == CrossRestoreState::Pending {
+            protection.playlists.insert(receipt.intent.restored.id);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pending_queued_requests(
     paths: &CollectionPaths,
     collection: CollectionId,

@@ -12,7 +12,7 @@ use super::keymap;
 use super::menu::MenuItem as M;
 use super::menus::MENUBAR;
 use super::picture::{Chrome, picture_rect};
-use super::player::{Aspect, Drag, PlayerView, SliderFn};
+use super::player::{Aspect, Drag, HistoryScope, PlayerView, SliderFn};
 use super::theme::{Theme, overlay_theme};
 use super::widgets::{format_speed, format_time, frac_to_speed, icon, speed_to_frac, tooltip};
 use crate::engine::{MediaSource, Status, SubContent, TrackKind};
@@ -30,6 +30,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+// Keep the panel's section layout while using submenus in the main menu.
+fn append_menu_section(items: &mut Vec<M>, title: &str, entries: Vec<M>, compact: bool) {
+    if compact {
+        items.push(M::submenu(title.to_owned(), entries));
+    } else {
+        items.push(M::Header(title.to_uppercase().into()));
+        items.extend(entries);
+    }
+}
 
 // Resolve relative paths lexically, without touching media files (including offline media).
 fn clipboard_media_path(source: &MediaSource) -> String {
@@ -2121,12 +2131,8 @@ impl PlayerView {
                     if self.settings.playlist_order_locked { "Unlock playlist order" } else { "Lock playlist order" },
                     t,
                     |this, _, window, cx| {
-                        this.stop_playlist_pan();
-                        this.settings.playlist_order_locked = !this.settings.playlist_order_locked;
-                        this.pl_drop = None;
-                        this.settings.save();
+                        this.toggle_playlist_order_lock(cx);
                         window.focus(&this.playlist_focus);
-                        cx.notify();
                     },
                     cx,
                 )
@@ -3086,10 +3092,23 @@ impl PlayerView {
         bounds.contains(&pos) && pos.y < bounds.top() + px(30.)
     }
 
-    pub(super) fn collection_panel_menu(&self) -> Vec<M> {
-        let writable = self.playlist_library.collection_id().is_some();
-        let (up, down, default, delete) =
-            self.playlist_library.collection_management_state(&crate::settings::config_dir()).unwrap_or_default();
+    pub(super) fn recycle_bin_menu_item(&self) -> M {
+        M::action("Recycle Bin…", |this, w, cx| this.show_dialog(super::dialogs::Dialog::RecycleBin, w, cx))
+            .enabled(self.playlist_library.collection_id().is_some())
+    }
+
+    pub(super) fn transfers_menu_item(&self) -> M {
+        M::action("Inbox & Outbox…", |this, w, cx| this.open_collection_transfers(w, cx))
+            .enabled(self.playlist_library.collection_id().is_some())
+    }
+
+    pub(super) fn collection_management_menu(&self, cx: &App, compact: bool) -> Vec<M> {
+        let writable = self.playlist_library.writable && self.playlist_library.collection_id().is_some();
+        let (up, down, default, delete) = if writable {
+            self.playlist_library.collection_management_state(&crate::settings::config_dir()).unwrap_or_default()
+        } else {
+            (false, false, false, false)
+        };
         let mut items = vec![
             M::Header(self.playlist_library.collection_label().to_owned().into()),
             M::action("Rename collection…", |this, w, cx| {
@@ -3099,30 +3118,45 @@ impl PlayerView {
             M::action("New collection…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::NewCollection, w, cx)
             }),
-            M::Header("ORGANIZE".into()),
-            M::action("Move up", |this, _, cx| this.edit_collection_order(Some(-1), cx)).enabled(up),
-            M::action("Move down", |this, _, cx| this.edit_collection_order(Some(1), cx)).enabled(down),
+        ];
+        let organize = vec![
+            M::action("Move up", |this, _, cx| this.edit_collection_order(Some(-1), cx)).enabled(writable && up),
+            M::action("Move down", |this, _, cx| this.edit_collection_order(Some(1), cx)).enabled(writable && down),
             M::action(if default { "Default collection" } else { "Set as default" }, |this, _, cx| {
                 this.edit_collection_order(None, cx)
             })
             .enabled(writable && !default),
-            M::Header("MANAGEMENT".into()),
-            M::action("Recycle Bin…", |this, w, cx| this.show_dialog(super::dialogs::Dialog::RecycleBin, w, cx))
-                .enabled(writable),
+        ];
+        append_menu_section(&mut items, "Organize", organize, compact);
+        if !compact {
+            items.push(M::Header("MANAGEMENT".into()));
+            items.push(self.transfers_menu_item());
+            items.push(self.recycle_bin_menu_item());
+        }
+        items.push(
             M::action("Delete collection…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::DeleteCollection, w, cx)
             })
             .icon(Icon::Delete)
-            .enabled(delete),
-            M::Header("SESSIONS".into()),
+            .enabled(writable && delete),
+        );
+        let mut sessions = vec![
             M::action("New temporary collection", |this, w, cx| this.switch_temporary_workspace(None, w, cx)),
             M::action("Recover session…", |this, w, cx| this.open_recovery_switch(w, cx)),
         ];
+        if !compact {
+            items.splice(
+                1..1,
+                std::iter::once(M::Header("PLAYLIST HISTORY".into()))
+                    .chain(self.history_menu_items(HistoryScope::Collection, cx))
+                    .chain(std::iter::once(M::Header("COLLECTION".into()))),
+            );
+        }
         if self.playlist_library.is_temporary() {
-            items.push(M::action("Save as permanent collection…", |this, w, cx| {
+            sessions.push(M::action("Save as permanent collection…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::PromoteCollection, w, cx)
             }));
-            items.push(M::action(
+            sessions.push(M::action(
                 if self.playlist_library.keep_session { "Discard session on exit" } else { "Keep session on exit" },
                 |this, _, cx| {
                     this.playlist_library.keep_session = !this.playlist_library.keep_session;
@@ -3137,65 +3171,132 @@ impl PlayerView {
                 },
             ));
         }
-        if self.playlist_library.collection_id().is_some() {
-            match self.playlist_library.inbox_pending_summary() {
-                Ok(requests) => {
-                    items.push(M::Header(format!("INBOX — {} pending", requests.len()).into()));
-                    if requests.is_empty() {
-                        items.push(M::Header("No pending requests".into()));
-                    }
-                    for (label, status) in requests {
-                        items.push(M::Header(format!("{label} — {status}").into()));
-                    }
-                }
-                Err(err) => {
-                    items.push(M::Header("INBOX".into()));
-                    log::warn!("Could not inspect inbox: {err}");
-                    items.push(M::Header("Could not read pending copy requests".into()));
-                }
-            }
-            for (inbound, heading) in [(true, "INCOMING MOVES"), (false, "OUTGOING MOVES")] {
-                match self.playlist_library.move_pending_summary(inbound) {
-                    Ok(requests) => {
-                        items.push(M::Header(format!("{heading} — {} pending", requests.len()).into()));
-                        for (label, status, id, can_cancel) in requests {
-                            items.push(M::Header(label.into()));
-                            items.push(M::Header(status.into()));
-                            if can_cancel {
-                                items.push(M::action(if inbound { "Reject move" } else { "Request cancellation" }, move |this, w, cx| {
-                                    match this.playlist_library.cancel_pending_move(inbound, id) {
-                                        Ok(true) => this.osd(if inbound { "Move rejected. The original items were kept." } else { "Cancellation requested. The destination must confirm it." }, cx),
-                                        Ok(false) => this.osd("Could not cancel this move because it is no longer waiting to be imported.", cx),
-                                        Err(err) => {
-                                            log::warn!("Could not cancel move {id}: {err}");
-                                            this.osd("Could not record the cancellation. The move may still finish; refresh transfers to check its status.", cx);
-                                        }
-                                    }
-                                    this.open_collection_settings(w, cx);
-                                }));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("Could not inspect {heading}: {err}");
-                        items.push(M::Header(heading.into()));
-                        items.push(M::Header("Could not read pending move requests".into()));
-                    }
-                }
-            }
-            items.push(M::action("Refresh transfers…", |this, w, cx| this.open_collection_settings(w, cx)));
-        }
+        append_menu_section(&mut items, "Sessions", sessions, compact);
         items
     }
 
-    pub(super) fn playlist_panel_menu(&self) -> Vec<M> {
-        vec![
-            M::Header("PLAYLIST".into()),
-            M::action("Recycle Bin…", |this, w, cx| this.show_dialog(super::dialogs::Dialog::RecycleBin, w, cx))
-                .enabled(self.playlist_library.collection_id().is_some()),
+    pub(super) fn collection_panel_menu(&self, cx: &App) -> Vec<M> {
+        self.collection_management_menu(cx, false)
+    }
+
+    /// Request summaries are read only when this dedicated overview is opened.
+    fn open_collection_transfers(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let collection = self.playlist_library.collection_id();
+        if collection.is_none() {
+            self.osd("Transfers are only available for permanent collections.", cx);
+            return;
+        }
+        let mut items = vec![M::Header(self.playlist_library.collection_label().to_owned().into())];
+        items.push(M::action("Refresh transfers", |this, w, cx| this.open_collection_transfers(w, cx)));
+        match self.playlist_library.inbox_pending_summary() {
+            Ok(requests) => {
+                items.push(M::Header(format!("INCOMING COPIES — {} pending", requests.len()).into()));
+                if requests.is_empty() {
+                    items.push(M::Header("No pending requests".into()));
+                }
+                for (label, status) in requests {
+                    items.push(M::Header(label.into()));
+                    items.push(M::Header(status.into()));
+                }
+            }
+            Err(err) => {
+                log::warn!("Could not inspect inbox: {err}");
+                items.push(M::Header("INCOMING COPIES".into()));
+                items.push(M::Header("Could not read pending copy requests".into()));
+            }
+        }
+        for (inbound, heading) in [(true, "INCOMING MOVES"), (false, "OUTGOING MOVES")] {
+            match self.playlist_library.move_pending_summary(inbound) {
+                Ok(requests) => {
+                    items.push(M::Header(format!("{heading} — {} pending", requests.len()).into()));
+                    for (label, status, id, can_cancel) in requests {
+                        items.push(M::Header(label.into()));
+                        items.push(M::Header(status.into()));
+                        if can_cancel {
+                            items.push(M::action(if inbound { "Reject move" } else { "Request cancellation" }, move |this, w, cx| {
+                                if this.playlist_library.collection_id() != collection {
+                                    this.osd("The collection has changed. Open transfers again.", cx);
+                                    return;
+                                }
+                                match this.playlist_library.cancel_pending_move(inbound, id) {
+                                    Ok(true) => this.osd(if inbound { "Move rejected. The original items were kept." } else { "Cancellation requested. The destination must confirm it." }, cx),
+                                    Ok(false) => this.osd("Could not cancel this move because it is no longer waiting to be imported.", cx),
+                                    Err(err) => {
+                                        log::warn!("Could not cancel move {id}: {err}");
+                                        this.osd("Could not record the cancellation. The move may still finish; refresh transfers to check its status.", cx);
+                                    }
+                                }
+                                this.open_collection_transfers(w, cx);
+                            }));
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("Could not inspect {heading}: {err}");
+                    items.push(M::Header(heading.into()));
+                    items.push(M::Header("Could not read pending move requests".into()));
+                }
+            }
+        }
+        match self.playlist_library.restore_request_summary() {
+            Ok(requests) => {
+                for (inbound, heading) in [(true, "INCOMING RESTORES"), (false, "OUTGOING RESTORES")] {
+                    items.push(M::Header(
+                        format!("{heading} — {} pending", requests.iter().filter(|row| row.inbound == inbound).count())
+                            .into(),
+                    ));
+                    for row in requests.iter().filter(|row| row.inbound == inbound) {
+                        items.push(M::Header(row.label.clone().into()));
+                        items.push(M::Header(row.status.clone().into()));
+                        if row.can_cancel {
+                            let operation = row.operation;
+                            items.push(M::action(if inbound { "Reject restoration" } else { "Request cancellation" }, move |this, w, cx| {
+                                if this.playlist_library.collection_id() != collection {
+                                    this.osd("The collection has changed. Open transfers again.", cx);
+                                    return;
+                                }
+                                match this.playlist_library.cancel_pending_restore(inbound, operation) {
+                                    Ok(true) => this.osd(if inbound { "Restoration rejected. Deleted items were kept in the source collection." } else { "Cancellation requested. The destination must confirm it." }, cx),
+                                    Ok(false) => this.osd("This restoration can no longer be cancelled or rejected.", cx),
+                                    Err(err) => {
+                                        log::warn!("Could not cancel restoration {operation}: {err}");
+                                        this.osd("Could not record the cancellation. Refresh transfers to check its status.", cx);
+                                    }
+                                }
+                                this.open_collection_transfers(w, cx);
+                            }));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("Could not inspect restoration requests: {err}");
+                items.push(M::Header("RESTORATION REQUESTS".into()));
+                items.push(M::Header("Could not read pending restoration requests".into()));
+            }
+        }
+        self.open_menu(items, window.mouse_position(), None, cx);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.min_width = px(400.);
+        }
+    }
+
+    pub(super) fn playlist_panel_menu(&self, cx: &App) -> Vec<M> {
+        self.playlist_commands_menu(cx, false)
+    }
+
+    pub(super) fn playlist_commands_menu(&self, cx: &App, compact: bool) -> Vec<M> {
+        let writable = self.playlist_library.writable;
+        let can_waveform = self.settings.timeline_waveform
+            && self.playlist.items.iter().any(|it| {
+                matches!(it.source, MediaSource::File(_))
+                    && (it.audio_stream.is_some() || !it.probed || it.duration.is_none())
+            });
+        let mut items = vec![
             M::action("Rename playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::NamePlaylist(true), w, cx)
-            }),
+            })
+            .enabled(writable),
             M::action("Delete playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::DeletePlaylist, w, cx)
             })
@@ -3207,8 +3308,10 @@ impl PlayerView {
             .enabled(self.playlist_library.writable),
             M::action("New playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::NamePlaylist(false), w, cx)
-            }),
-            M::Header("TRANSFER".into()),
+            })
+            .enabled(writable),
+        ];
+        let transfer = vec![
             M::action("Copy playlist to collection…", |this, w, cx| {
                 this.open_copy_playlist(super::menu::CopyChoice::Playlist, w, cx)
             }),
@@ -3219,31 +3322,48 @@ impl PlayerView {
             M::action("Send playlist to collection inbox…", |this, w, cx| {
                 this.open_copy_playlist(super::menu::CopyChoice::QueuePlaylist, w, cx)
             }),
-            M::Header("SAVE".into()),
+        ];
+        append_menu_section(&mut items, "Transfer", transfer, compact);
+        if !compact {
+            items.push(M::Header("SAVE".into()));
+        }
+        items.push(
             M::action("Save current playlist state", |this, _, cx| this.save_playlist_workspace(cx))
                 .icon(Icon::Save)
+                .shortcut_of(&super::actions::SavePlaylist)
                 .enabled(self.playlist_library.writable),
-            M::Header("CONTENTS".into()),
+        );
+        let contents = vec![
             M::action("Add files", |this, w, cx| {
                 this.prompt_playlist_add(false, w, cx);
             })
-            .icon(Icon::Add),
+            .icon(Icon::Add)
+            .enabled(writable),
             M::action("Add folder", |this, w, cx| {
                 this.prompt_playlist_add(true, w, cx);
             })
-            .icon(Icon::OpenFolder),
+            .icon(Icon::OpenFolder)
+            .enabled(writable),
             M::action("Import playlist from file…", |this, w, cx| this.prompt_playlist_import(w, cx))
-                .icon(Icon::OpenFolder),
-            M::action("Export playlist (M3U)", |this, w, cx| this.export_playlist(w, cx)).icon(Icon::Export),
+                .icon(Icon::OpenFolder)
+                .enabled(writable),
+            M::action("Export playlist (M3U)", |this, w, cx| this.export_playlist(w, cx))
+                .icon(Icon::Export)
+                .shortcut_of(&super::actions::ExportPlaylist)
+                .enabled(!self.playlist.items.is_empty()),
             M::action("Clear playlist", |this, w, cx| {
-                this.stop(w, cx);
-                this.playlist.clear();
-                this.playlist_selection.clear();
-                this.playlist_hovered = None;
-                cx.notify();
+                if this.playlist_library.writable {
+                    let ids: Vec<_> = this.playlist.items.iter().map(|item| item.id).collect();
+                    if !ids.is_empty() {
+                        this.remove_playlist_items(&ids, w, cx);
+                    }
+                }
             })
-            .icon(Icon::Clear),
-            M::Header("GENERATE".into()),
+            .icon(Icon::Clear)
+            .enabled(writable && !self.playlist.items.is_empty()),
+        ];
+        append_menu_section(&mut items, "Contents", contents, compact);
+        let generate = vec![
             M::action("Generate missing playlist thumbnails", |this, _, cx| {
                 this.generate_playlist_representatives(None, cx)
             })
@@ -3262,10 +3382,20 @@ impl PlayerView {
                     }),
             ),
             M::action("Generate missing waveforms", |this, _, cx| this.generate_playlist_waveforms(None, true, cx))
-                .enabled(self.settings.timeline_waveform),
+                .enabled(can_waveform),
             M::action("Regenerate audio waveforms", |this, _, cx| this.generate_playlist_waveforms(None, false, cx))
-                .enabled(self.settings.timeline_waveform),
-        ]
+                .enabled(can_waveform),
+        ];
+        append_menu_section(&mut items, "Generate", generate, compact);
+        if !compact {
+            items.splice(
+                0..0,
+                std::iter::once(M::Header("HISTORY".into()))
+                    .chain(self.history_menu_items(HistoryScope::Playlist, cx))
+                    .chain([M::Header("PLAYLIST".into()), self.recycle_bin_menu_item()]),
+            );
+        }
+        items
     }
 
     /// Hit-test measured rows, including filtered and partially visible rows.
@@ -3503,7 +3633,7 @@ impl PlayerView {
             M::action("Edit title", move |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::EditPlaylistItemTitle(item_id), w, cx)
             })
-            .enabled(count == 1),
+            .enabled(self.playlist_library.writable && count == 1),
             M::Header("ORGANIZE".into()),
             M::action("Move Up", move |this, _, cx| this.move_playlist_items(&up, true, cx))
                 .icon(Icon::Up)
@@ -3514,8 +3644,11 @@ impl PlayerView {
             M::action(if count > 1 { format!("Remove {count} items") } else { "Remove".into() }, move |this, w, cx| {
                 this.remove_playlist_items(&remove, w, cx)
             })
-            .icon(Icon::Remove),
+            .icon(Icon::Remove)
+            .enabled(self.playlist_library.writable),
         ];
+        v.push(M::Header("HISTORY".into()));
+        v.extend(self.history_menu_items(HistoryScope::Playlist, cx));
         let copy = ids.clone();
         v.push(M::Header("TRANSFER".into()));
         v.push(

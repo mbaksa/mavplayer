@@ -235,7 +235,14 @@ impl PlayerView {
         let theme = self.theme;
         let win_w = window.viewport_size().width;
         // Taller menus scroll rather than run off a short window.
-        let max_h = (window.viewport_size().height - px(16.)).clamp(px(120.), px(563.));
+        let available_h = (window.viewport_size().height - px(16.)).max(px(1.));
+        let max_h = if menu.playlist_context {
+            available_h.min(px(563.))
+        } else if menu.menubar_index.is_some() {
+            (available_h - self.menubar_bounds.get().size.height).max(px(1.))
+        } else {
+            available_h
+        };
         let open_left = menu.pos.x + px(MENU_W * 2.0) > win_w;
         // The backdrop takes every click and hover outside the menu, so
         // nothing behind it reacts. A menu-bar menu leaves the menu bar

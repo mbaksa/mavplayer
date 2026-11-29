@@ -747,6 +747,35 @@ pub(crate) fn requests(
     Ok(result)
 }
 
+/// Strict reader for maintenance; unlike the transfer UI, never skip corrupt requests.
+pub(super) fn protect_cache_request(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    inbound: bool,
+    path: &std::path::Path,
+    protection: &mut crate::playlist::HistoryCacheProtection,
+) -> io::Result<()> {
+    let request: MoveRequest = serde_json::from_slice(&fs::read(path)?)?;
+    request.validate()?;
+    let mut expected = if inbound { request.inbox(paths) } else { request.outbox(paths) };
+    if inbound && path.extension().is_some_and(|ext| ext == "move-import") {
+        expected.set_extension("move-import");
+    }
+    if expected != path || collection != if inbound { request.destination } else { request.source } {
+        return Err(conflict("Invalid cache protection move request path"));
+    }
+    if path.extension().is_some_and(|ext| ext == "move")
+        && (request.source_completed(paths)? || request.rejection_delivered(paths)?)
+    {
+        return Ok(());
+    }
+    protection.playlists.insert(request.snapshot.id);
+    if let MoveTarget::Playlist(id) = request.target {
+        protection.playlists.insert(id);
+    }
+    Ok(())
+}
+
 // One writer per intent/receipt, enforced by the caller's collection lock.
 fn persist(root: PathBuf, path: PathBuf, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| conflict("Missing transfer directory"))?;

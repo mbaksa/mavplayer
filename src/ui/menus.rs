@@ -10,14 +10,17 @@
 use super::actions::*;
 use super::dialogs::Dialog;
 use super::menu::MenuItem as M;
-use super::player::{ASPECTS, PlayerView, SPEEDS};
+use super::player::{ASPECTS, HistoryScope, PlayerView, SPEEDS};
 use super::widgets::format_time;
 use crate::engine::{self, Anime4KMode, DvdCommand, DvdDomain, DvdMenu, MediaSource, Rotation, TrackKind, Upscaler};
 use crate::icons::Icon;
-use crate::settings::RepeatMode;
-use gpui::{Action, Context, Window};
+use crate::settings::{
+    CollectionPlaylistSort, PlaylistItemSort, PlaylistThumbnails, RepeatMode, TimelineVisualization as V,
+};
+use gpui::{Action, App, Context, Window};
 
-pub const MENUBAR: &[&str] = &["Media", "Playback", "Audio", "Video", "Subtitle", "View", "Help"];
+pub const MENUBAR: &[&str] =
+    &["Media", "Playback", "Audio", "Video", "Subtitle", "Management", "Playlist", "Collection", "View", "Help"];
 
 /// A menu item that dispatches `a`, showing its current shortcut.
 fn act<A: Action + Clone>(label: &str, a: A) -> M {
@@ -29,6 +32,44 @@ fn act<A: Action + Clone>(label: &str, a: A) -> M {
 }
 
 impl PlayerView {
+    /// Shared explicit-scope commands for panel menus and the future main menu.
+    pub(super) fn history_menu_items(&self, scope: HistoryScope, cx: &App) -> Vec<M> {
+        let collection = self.playlist_library.collection_id();
+        let playlist = self.playlist_library.active_playlist_id();
+        [false, true]
+            .into_iter()
+            .map(|redo| {
+                let label = match scope {
+                    HistoryScope::Playlist => self.playlist.history_action_label(redo, |id| {
+                        self.playlist_library.playlist_browse_name(id).map(str::to_owned)
+                    }),
+                    HistoryScope::Collection => self.playlist_library.collection_history_action_label(redo),
+                }
+                .unwrap_or_else(|| if redo { "Redo".into() } else { "Undo".into() });
+                let item = M::action(label, move |this, w, cx| {
+                    if this.playlist_library.collection_id() != collection
+                        || (scope == HistoryScope::Playlist && this.playlist_library.active_playlist_id() != playlist)
+                    {
+                        this.osd("The playlist or collection has changed. Open the menu again.", cx);
+                        return;
+                    }
+                    // Return keyboard focus to the same visible panel after a menu command.
+                    match scope {
+                        HistoryScope::Playlist if this.playlist_shown() => w.focus(&this.playlist_focus),
+                        HistoryScope::Collection if this.collection_panel.open && this.playlist_region_shown() => {
+                            w.focus(&this.collection_panel.focus);
+                        }
+                        _ => {}
+                    }
+                    this.replay_history(scope, redo, w, cx);
+                })
+                .icon(if redo { Icon::Redo } else { Icon::Undo })
+                .enabled(self.history_availability(scope, redo, cx).is_ok());
+                if redo { item.shortcut_of(&PlaylistRedoReorder) } else { item.shortcut_of(&PlaylistUndoReorder) }
+            })
+            .collect()
+    }
+
     pub fn menubar_menu(&self, i: usize, cx: &mut Context<Self>) -> Vec<M> {
         match i {
             0 => self.menu_media(cx),
@@ -36,8 +77,12 @@ impl PlayerView {
             2 => self.menu_audio(),
             3 => self.menu_video(),
             4 => self.menu_subtitle(),
-            5 => self.menu_view(),
-            _ => self.menu_help(),
+            5 => self.menu_management(cx),
+            6 => self.menu_playlist(cx),
+            7 => self.menu_collection(cx),
+            8 => self.menu_view(),
+            9 => self.menu_help(),
+            _ => Vec::new(),
         }
     }
 
@@ -90,6 +135,9 @@ impl PlayerView {
             M::submenu("Audio", self.menu_audio()),
             M::submenu("Video", self.menu_video()),
             M::submenu("Subtitle", self.menu_subtitle()),
+            M::submenu("Management", self.menu_management(cx)),
+            M::submenu("Playlist", self.menu_playlist(cx)),
+            M::submenu("Collection", self.menu_collection(cx)),
             M::submenu("View", self.menu_view()),
             M::submenu("Help", self.menu_help()),
             M::Separator,
@@ -162,15 +210,164 @@ impl PlayerView {
             act("Open URL…", OpenUrl).icon(Icon::Url),
             M::submenu("Recent Media", recent).icon(Icon::Recent),
             M::Separator,
-            act("Save Playlist", SavePlaylist).icon(Icon::Save).enabled(self.playlist_library.writable),
-            act("Export Playlist…", ExportPlaylist).icon(Icon::Export).enabled(!self.playlist.items.is_empty()),
-            M::Separator,
         ];
         if self.can_hide_to_tray(cx) {
             v.push(act("Hide to Tray", HideToTray));
         }
         v.push(act("Quit", Quit));
         v
+    }
+
+    pub(super) fn set_playlist_sort(&mut self, sort: PlaylistItemSort, cx: &mut Context<Self>) {
+        if self.settings.playlist_item_sort != sort {
+            self.settings.playlist_item_sort = sort;
+            self.playlist_view_order_changed(cx);
+        }
+    }
+
+    pub(super) fn set_collection_sort(&mut self, sort: CollectionPlaylistSort, cx: &mut Context<Self>) {
+        if self.settings.collection_playlist_sort != sort {
+            self.settings.collection_playlist_sort = sort;
+            self.collection_view_order_changed(cx);
+        }
+    }
+
+    pub(super) fn toggle_playlist_sort_direction(&mut self, cx: &mut Context<Self>) {
+        if self.settings.playlist_item_sort != PlaylistItemSort::Manual {
+            self.settings.playlist_sort_descending = !self.settings.playlist_sort_descending;
+            self.playlist_view_order_changed(cx);
+        }
+    }
+
+    pub(super) fn toggle_collection_sort_direction(&mut self, cx: &mut Context<Self>) {
+        if self.settings.collection_playlist_sort != CollectionPlaylistSort::Manual {
+            self.settings.collection_sort_descending = !self.settings.collection_sort_descending;
+            self.collection_view_order_changed(cx);
+        }
+    }
+
+    pub(super) fn toggle_playlist_order_lock(&mut self, cx: &mut Context<Self>) {
+        self.stop_playlist_pan();
+        self.settings.playlist_order_locked = !self.settings.playlist_order_locked;
+        self.pl_drop = None;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_collection_order_lock(&mut self, cx: &mut Context<Self>) {
+        self.stop_playlist_pan();
+        self.settings.collection_order_locked = !self.settings.collection_order_locked;
+        self.collection_panel.clear_order_drag();
+        self.collection_panel.clear_scrub();
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn playlist_order_menu(&self) -> M {
+        let mut items: Vec<_> = PlaylistItemSort::ALL
+            .into_iter()
+            .map(|sort| {
+                M::action(sort.label(), move |this, _, cx| this.set_playlist_sort(sort, cx))
+                    .selected(self.settings.playlist_item_sort == sort)
+            })
+            .collect();
+        items.push(M::Separator);
+        items.push(
+            M::action("Descending order", |this, _, cx| this.toggle_playlist_sort_direction(cx))
+                .checked(self.settings.playlist_sort_descending)
+                .enabled(self.settings.playlist_item_sort != PlaylistItemSort::Manual),
+        );
+        M::submenu("Sort items", items)
+    }
+
+    fn collection_order_menu(&self) -> M {
+        let mut items: Vec<_> = CollectionPlaylistSort::ALL
+            .into_iter()
+            .map(|sort| {
+                M::action(sort.label(), move |this, _, cx| this.set_collection_sort(sort, cx))
+                    .selected(self.settings.collection_playlist_sort == sort)
+            })
+            .collect();
+        items.push(M::Separator);
+        items.push(
+            M::action("Descending order", |this, _, cx| this.toggle_collection_sort_direction(cx))
+                .checked(self.settings.collection_sort_descending)
+                .enabled(self.settings.collection_playlist_sort != CollectionPlaylistSort::Manual),
+        );
+        M::submenu("Sort playlists", items)
+    }
+
+    fn menu_management(&self, cx: &App) -> Vec<M> {
+        let mut items = vec![M::Header("PLAYLIST HISTORY".into())];
+        items.extend(self.history_menu_items(HistoryScope::Playlist, cx));
+        items.push(M::Header("COLLECTION HISTORY".into()));
+        items.extend(self.history_menu_items(HistoryScope::Collection, cx));
+        items.extend([M::Separator, self.recycle_bin_menu_item(), self.transfers_menu_item()]);
+        items
+    }
+
+    fn menu_playlist(&self, cx: &App) -> Vec<M> {
+        let mut items = self.playlist_commands_menu(cx, true);
+        items.push(M::Separator);
+        items.push(self.playlist_order_menu());
+        items.push(
+            M::action("Lock item order", |this, _, cx| this.toggle_playlist_order_lock(cx))
+                .checked(self.settings.playlist_order_locked),
+        );
+        let selection = vec![
+            M::action("Select all", |this, w, cx| {
+                if this.playlist_shown() {
+                    this.playlist_key_select_all(cx);
+                    w.focus(&this.playlist_focus);
+                    cx.notify();
+                }
+            })
+            .shortcut_of(&PlaylistSelectAll)
+            .enabled(self.playlist_shown() && !self.visible_playlist_indices(cx).is_empty()),
+            M::action("Deselect all", |this, w, cx| {
+                if this.playlist_shown() {
+                    this.playlist_selection.clear();
+                    w.focus(&this.playlist_focus);
+                    cx.notify();
+                }
+            })
+            .enabled(
+                self.playlist_shown()
+                    && self.playlist.items.iter().any(|item| self.playlist_selection.contains(item.id)),
+            ),
+        ];
+        items.push(M::submenu("Selection", selection));
+        items.push(M::Separator);
+        items.push(
+            M::action("Autosave", |this, _, cx| this.toggle_playlist_autosave(cx))
+                .checked(self.playlist_library.autosave())
+                .enabled(self.playlist_library.writable),
+        );
+        items.push(
+            M::action("Playlist Settings…", |this, w, cx| this.open_playlist_settings(w, cx)).icon(Icon::Settings),
+        );
+        items
+    }
+
+    fn menu_collection(&self, cx: &App) -> Vec<M> {
+        let mut items = self.collection_management_menu(cx, true);
+        items.push(M::Separator);
+        items.push(self.collection_order_menu());
+        items.push(
+            M::action("Lock playlist order", |this, _, cx| this.toggle_collection_order_lock(cx))
+                .checked(self.settings.collection_order_locked),
+        );
+        items.insert(
+            1,
+            M::action("Open collection…", |this, w, cx| {
+                this.open_collection_switch(w.mouse_position(), w, cx);
+            }),
+        );
+        items.push(M::Separator);
+        items.push(
+            M::action("Collection Settings…", |this, w, cx| this.open_collection_settings(w, cx)).icon(Icon::Settings),
+        );
+        items
     }
 
     fn menu_playback(&self) -> Vec<M> {
@@ -515,11 +712,121 @@ impl PlayerView {
         ]
     }
 
+    fn panel_thumbnail_menu(&self, collection: bool) -> M {
+        let current =
+            if collection { self.settings.collection_panel_thumbnails } else { self.settings.playlist_thumbnails };
+        let items = PlaylistThumbnails::ALL
+            .into_iter()
+            .map(|mode| {
+                M::action(mode.label(), move |this, _, cx| {
+                    if collection {
+                        this.set_collection_thumbnail_mode(mode, cx);
+                    } else {
+                        this.set_playlist_thumbnail_mode(mode, cx);
+                    }
+                })
+                .selected(current == mode)
+            })
+            .collect();
+        M::submenu(if collection { "Collection thumbnails" } else { "Playlist thumbnails" }, items)
+    }
+
+    fn timeline_view_menu(&self, fullscreen: bool) -> M {
+        let s = &self.settings;
+        let current = s.timeline_visualization(fullscreen);
+        let explicit = !fullscreen || s.timeline_fullscreen_visualization.is_some();
+        let choice = |mode: V| {
+            M::action(mode.label(), move |this, _, cx| {
+                if mode == V::None
+                    || mode.available(this.settings.timeline_thumbnails, this.settings.timeline_waveform) != V::None
+                {
+                    this.settings.set_timeline_visualization(fullscreen, mode);
+                    this.apply_settings(cx);
+                }
+            })
+            .selected(explicit && current == mode)
+            .enabled(mode == V::None || mode.available(s.timeline_thumbnails, s.timeline_waveform) != V::None)
+        };
+        let mut items = Vec::new();
+        if fullscreen {
+            items.push(
+                M::action("Same visualization as windowed mode", |this, _, cx| {
+                    this.settings.timeline_fullscreen_visualization = None;
+                    this.apply_settings(cx);
+                })
+                .selected(!explicit),
+            );
+            items.push(M::Separator);
+        }
+        items.extend(super::timeline_settings::MAIN.into_iter().map(&choice));
+        items.push(M::submenu("Video barcodes", super::timeline_settings::BARCODES.into_iter().map(choice).collect()));
+        items.push(M::Separator);
+        if fullscreen {
+            items.push(
+                M::action("Use windowed preview setting", |this, _, cx| {
+                    this.settings.timeline_fullscreen_hover = if this.settings.timeline_fullscreen_hover.is_none() {
+                        Some(this.settings.timeline_hover_enabled(false))
+                    } else {
+                        None
+                    };
+                    this.apply_settings(cx);
+                })
+                .checked(s.timeline_fullscreen_hover.is_none())
+                .enabled(s.timeline_thumbnails),
+            );
+        }
+        items.push(
+            M::action("Thumbnail preview on hover", move |this, _, cx| {
+                if this.settings.timeline_thumbnails {
+                    let enabled = !this.settings.timeline_hover_enabled(fullscreen);
+                    this.settings.set_timeline_hover(fullscreen, enabled);
+                    this.apply_settings(cx);
+                }
+            })
+            .checked(s.timeline_hover_enabled(fullscreen))
+            .enabled(s.timeline_thumbnails),
+        );
+        M::submenu(if fullscreen { "Fullscreen timeline" } else { "Windowed timeline" }, items)
+    }
+
     fn menu_view(&self) -> Vec<M> {
         vec![
-            act("Playlist", TogglePlaylist).checked(self.playlist_region_shown()).icon(Icon::Playlist),
-            act("Menu Bar", ToggleMenubar).checked(self.settings.show_menubar),
+            act("Playlist", TogglePlaylist).checked(self.playlist_enabled()).icon(Icon::Playlist),
+            M::action("Collection panel", |this, w, cx| {
+                this.track_fullscreen(w);
+                let was_enabled = this.playlist_enabled();
+                if !was_enabled {
+                    this.toggle_playlist(w, cx);
+                }
+                this.playlist_autohide_open = true;
+                if was_enabled || !this.collection_panel.open {
+                    this.toggle_collection_panel(w, cx);
+                } else {
+                    w.focus(&this.collection_panel.focus);
+                    cx.notify();
+                }
+            })
+            .checked(self.playlist_enabled() && self.collection_panel.open),
+            self.panel_thumbnail_menu(false),
+            self.panel_thumbnail_menu(true),
+            M::submenu(
+                "Collection layout",
+                vec![
+                    M::action("Side by side when space permits", |this, w, cx| {
+                        this.set_collection_panel_replace(false, w, cx)
+                    })
+                    .selected(!self.settings.collection_panel_replace),
+                    M::action("Replace the media playlist panel", |this, w, cx| {
+                        this.set_collection_panel_replace(true, w, cx)
+                    })
+                    .selected(self.settings.collection_panel_replace),
+                ],
+            ),
             M::Separator,
+            self.timeline_view_menu(false),
+            self.timeline_view_menu(true),
+            M::Separator,
+            act("Menu Bar", ToggleMenubar).checked(self.settings.show_menubar),
             act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),
             act("Fit Window to Video", FitWindow),
             M::Separator,

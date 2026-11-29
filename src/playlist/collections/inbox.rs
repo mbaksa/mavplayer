@@ -274,3 +274,31 @@ pub(crate) fn describe_pending(
     }
     Ok(result)
 }
+
+/// Pending copy payloads are roots even before the destination is linked.
+pub(super) fn protect_cache_request(
+    path: &std::path::Path,
+    protection: &mut crate::playlist::HistoryCacheProtection,
+) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    if path.extension().is_some_and(|ext| ext == "items") {
+        let request: ItemRequest = serde_json::from_slice(&bytes)?;
+        let mut check = PlaylistManifest::new("Inbox items".into());
+        check.entries = request.entries;
+        check.validate().map_err(io::Error::other)?;
+        if request.version != 1 || request.target.0.is_nil() || check.entries.is_empty() {
+            return Err(io::Error::other("Invalid pending item copy"));
+        }
+        protection.playlists.insert(request.target);
+    } else {
+        let manifest: PlaylistManifest = serde_json::from_slice(&bytes)?;
+        manifest.validate().map_err(io::Error::other)?;
+        if manifest.revision != 0
+            || path.file_stem().is_none_or(|stem| stem != std::ffi::OsStr::new(&manifest.id.to_string()))
+        {
+            return Err(io::Error::other("Invalid pending playlist copy"));
+        }
+        protection.playlists.insert(manifest.id);
+    }
+    Ok(())
+}
