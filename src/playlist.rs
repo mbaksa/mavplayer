@@ -294,6 +294,19 @@ impl Selection {
     }
 }
 
+// Local history tracks reorder and explicit deletions.
+// Untracked membership changes invalidate the history.
+const REORDER_HISTORY_LIMIT: usize = 32;
+const REORDER_HISTORY_MAX_ITEMS: usize = 16_384;
+
+struct ReorderCommand {
+    before: Vec<u64>,
+    after: Vec<u64>,
+    removed: Vec<PlaylistItem>,
+    deletion: Option<uuid::Uuid>,
+    restoration: bool,
+}
+
 pub struct Playlist {
     pub items: Vec<PlaylistItem>,
     pub current: Option<usize>,
@@ -302,6 +315,8 @@ pub struct Playlist {
     order: Vec<usize>,
     next_id: u64,
     rng: u64,
+    undo_order: std::collections::VecDeque<ReorderCommand>,
+    redo_order: Vec<ReorderCommand>,
 }
 
 impl Playlist {
@@ -310,7 +325,17 @@ impl Playlist {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(42);
-        Self { items: vec![], current: None, repeat, shuffle, order: vec![], next_id: 1, rng: seed | 1 }
+        Self {
+            items: vec![],
+            current: None,
+            repeat,
+            shuffle,
+            order: vec![],
+            next_id: 1,
+            rng: seed | 1,
+            undo_order: Default::default(),
+            redo_order: Vec::new(),
+        }
     }
 
     fn rand(&mut self) -> u64 {
@@ -355,6 +380,14 @@ impl Playlist {
     /// Inserts `sources` before index `at` (clamped to the end) and returns
     /// the indices they now occupy.
     pub fn insert(&mut self, at: usize, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
+        self.insert_impl(at, sources, false)
+    }
+
+    pub(crate) fn insert_restored(&mut self, at: usize, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
+        self.insert_impl(at, sources, true)
+    }
+
+    fn insert_impl(&mut self, at: usize, sources: Vec<MediaSource>, preserve_history: bool) -> std::ops::Range<usize> {
         let start = at.min(self.items.len());
         let new: Vec<PlaylistItem> = sources
             .into_iter()
@@ -379,6 +412,9 @@ impl Playlist {
             })
             .collect();
         let n = new.len();
+        if n != 0 && !preserve_history {
+            self.clear_reorder_history();
+        }
         let end = start + n;
         self.items.splice(start..start, new);
         let shift = |i: usize| if i >= start { i + n } else { i };
@@ -402,6 +438,7 @@ impl Playlist {
     }
 
     pub fn clear(&mut self) {
+        self.clear_reorder_history();
         self.items.clear();
         self.order.clear();
         self.current = None;
@@ -411,6 +448,7 @@ impl Playlist {
         if idx >= self.items.len() {
             return;
         }
+        self.clear_reorder_history();
         self.items.remove(idx);
         self.current = match self.current {
             Some(c) if c == idx => None,
@@ -428,6 +466,13 @@ impl Playlist {
     /// Removes every item whose id is in `ids` in one pass (removing them one
     /// by one is quadratic on long playlists). Same rules as `remove`.
     pub fn remove_ids(&mut self, ids: &HashSet<u64>) {
+        if self.items.iter().any(|item| ids.contains(&item.id)) {
+            self.clear_reorder_history();
+        }
+        self.remove_ids_inner(ids);
+    }
+
+    fn remove_ids_inner(&mut self, ids: &HashSet<u64>) {
         let mut next = 0;
         let map: Vec<Option<usize>> = self
             .items
@@ -447,6 +492,179 @@ impl Playlist {
         self.items.retain(|it| !ids.contains(&it.id));
         self.current = self.current.and_then(|c| map.get(c).copied().flatten());
         self.order = self.order.iter().filter_map(|&x| map.get(x).copied().flatten()).collect();
+    }
+
+    pub(crate) fn clear_reorder_history(&mut self) {
+        self.undo_order.clear();
+        self.redo_order.clear();
+    }
+
+    fn item_order(&self) -> Vec<u64> {
+        self.items.iter().map(|item| item.id).collect()
+    }
+
+    fn record_reorder(&mut self, order: &[u64]) {
+        let before = self.item_order();
+        if before.as_slice() == order {
+            return;
+        }
+        self.reorder(order);
+        if !self.items.iter().map(|item| item.id).eq(order.iter().copied()) {
+            return;
+        }
+        if self.items.len() > REORDER_HISTORY_MAX_ITEMS {
+            self.clear_reorder_history();
+            return;
+        }
+        self.push_history(ReorderCommand {
+            before,
+            after: order.to_vec(),
+            removed: Vec::new(),
+            deletion: None,
+            restoration: false,
+        });
+    }
+
+    fn push_history(&mut self, command: ReorderCommand) {
+        self.redo_order.clear();
+        self.undo_order.push_back(command);
+        while self.undo_order.len() > REORDER_HISTORY_LIMIT
+            || self.undo_order.iter().map(|command| command.removed.len()).sum::<usize>() > REORDER_HISTORY_MAX_ITEMS
+        {
+            self.undo_order.pop_front();
+        }
+    }
+
+    pub(crate) fn remove_ids_recorded(&mut self, ids: &HashSet<u64>) {
+        if self.items.len() > REORDER_HISTORY_MAX_ITEMS {
+            self.remove_ids(ids);
+            return;
+        }
+        let removed: Vec<_> = self.items.iter().filter(|item| ids.contains(&item.id)).cloned().collect();
+        if removed.is_empty() {
+            return;
+        }
+        let before = self.item_order();
+        self.remove_ids_inner(ids);
+        self.push_history(ReorderCommand {
+            before,
+            after: self.item_order(),
+            removed,
+            deletion: None,
+            restoration: false,
+        });
+    }
+
+    // A save boundary turns draft deletions into durable Trash operations.
+    // Save-mode boundaries discard deletion history rather than converting commands.
+    pub(crate) fn clear_draft_delete_history(&mut self) {
+        if self.undo_order.iter().chain(self.redo_order.iter()).any(|command| !command.removed.is_empty()) {
+            self.clear_reorder_history();
+        }
+    }
+
+    pub(crate) fn runtime_item_order(&self) -> Vec<u64> {
+        self.item_order()
+    }
+
+    pub(crate) fn record_restoration(&mut self, before: Vec<u64>) {
+        let after = self.item_order();
+        if before == after {
+            return;
+        }
+        let old: HashSet<_> = before.iter().copied().collect();
+        if after.len() > REORDER_HISTORY_MAX_ITEMS
+            || !after.iter().copied().filter(|id| old.contains(id)).eq(before.iter().copied())
+        {
+            self.clear_reorder_history();
+            return;
+        }
+        let removed = self.items.iter().filter(|item| !old.contains(&item.id)).cloned().collect();
+        self.push_history(ReorderCommand { before, after, removed, deletion: None, restoration: true });
+    }
+
+    pub(crate) fn history_is_restoration(&self, redo: bool) -> bool {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.is_some_and(|command| command.restoration)
+    }
+
+    pub(crate) fn set_redo_restoration_deletion(&mut self, deletion: uuid::Uuid) {
+        if let Some(command) = self.redo_order.last_mut().filter(|command| command.restoration) {
+            command.deletion = Some(deletion);
+        }
+    }
+
+    pub(crate) fn history_deletion(&self, redo: bool) -> Option<uuid::Uuid> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.and_then(|command| command.deletion)
+    }
+
+    pub(crate) fn set_latest_history_deletion(&mut self, deletion: Option<uuid::Uuid>) {
+        if let Some(command) = self.undo_order.back_mut().filter(|command| !command.removed.is_empty()) {
+            command.deletion = deletion;
+        }
+    }
+
+    pub(crate) fn history_matches(&self, redo: bool) -> bool {
+        let expected =
+            if redo { self.redo_order.last().map(|c| &c.before) } else { self.undo_order.back().map(|c| &c.after) };
+        expected.is_some_and(|ids| self.items.iter().map(|item| item.id).eq(ids.iter().copied()))
+    }
+
+    pub(crate) fn history_deleted_items(&self, redo: bool) -> Vec<(u64, collections::PlaylistItemId)> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command
+            .map(|command| command.removed.iter().map(|item| (item.id, item.persistent_id)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Replay against the expected membership/order, without replacing surviving items.
+    pub(crate) fn undo_reorder(&mut self) -> bool {
+        let Some(mut command) = self.undo_order.pop_back() else { return false };
+        if !self.items.iter().map(|item| item.id).eq(command.after.iter().copied()) {
+            self.clear_reorder_history();
+            return false;
+        }
+        if command.restoration {
+            let ids: HashSet<_> = command.removed.iter().map(|item| item.id).collect();
+            command.removed = self.items.iter().filter(|item| ids.contains(&item.id)).cloned().collect();
+            self.remove_ids_inner(&ids);
+        } else {
+            let start = self.items.len();
+            self.items.extend(command.removed.iter().cloned().map(|mut item| {
+                // A probe may have completed while this item was absent.
+                item.probed = false;
+                item
+            }));
+            self.order.extend(start..self.items.len());
+        }
+        self.reorder(&command.before);
+        self.redo_order.push(command);
+        true
+    }
+
+    pub(crate) fn redo_reorder(&mut self) -> bool {
+        let Some(mut command) = self.redo_order.pop() else { return false };
+        if !self.items.iter().map(|item| item.id).eq(command.before.iter().copied()) {
+            self.clear_reorder_history();
+            return false;
+        }
+        if command.restoration {
+            let start = self.items.len();
+            self.items.extend(command.removed.iter().cloned().map(|mut item| {
+                item.probed = false;
+                item
+            }));
+            self.order.extend(start..self.items.len());
+        } else if !command.removed.is_empty() {
+            let ids: HashSet<_> = command.removed.iter().map(|item| item.id).collect();
+            // Keep edits made after Undo if the deletion is redone.
+            command.removed = self.items.iter().filter(|item| ids.contains(&item.id)).cloned().collect();
+            self.remove_ids_inner(&ids);
+        }
+        self.reorder(&command.after);
+        self.undo_order.push_back(command);
+        true
     }
 
     /// Puts the items in the order of `ids`, which must hold every item's id
@@ -509,7 +727,7 @@ impl Playlist {
         }
         let mut others = self.items.iter().filter(|it| !ids.contains(&it.id)).map(|it| it.id);
         let order: Vec<_> = order.into_iter().map(|id| id.unwrap_or_else(|| others.next().unwrap())).collect();
-        self.reorder(&order);
+        self.record_reorder(&order);
     }
 
     /// Drop a selected group at an insertion point in the original list.
@@ -551,7 +769,7 @@ impl Playlist {
         let before = self.items[..at].iter().filter(|it| !ids.contains(&it.id)).count();
         let mut order: Vec<_> = self.items.iter().filter(|it| !ids.contains(&it.id)).map(|it| it.id).collect();
         order.splice(before..before, self.items.iter().filter(|it| ids.contains(&it.id)).map(|it| it.id));
-        self.reorder(&order);
+        self.record_reorder(&order);
     }
 
     #[cfg(test)]
@@ -986,6 +1204,123 @@ mod tests {
     }
 
     #[test]
+    fn playlist_reorder_undo_redo_preserves_current_metadata_and_shuffle() {
+        let mut p = pl(&["a", "b", "c"]);
+        p.current = Some(1);
+        p.set_shuffle(true);
+        let playback_order: Vec<_> = p.order.iter().map(|&i| p.items[i].id).collect();
+        let id = p.items[1].id;
+        p.move_selected(&[id], true);
+        p.items[0].custom_title = Some("Edited".into());
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "b", "c"]);
+        assert_eq!(p.current, Some(1));
+        assert_eq!(p.items[1].custom_title.as_deref(), Some("Edited"));
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["b", "a", "c"]);
+        assert_eq!(p.current, Some(0));
+        assert_eq!(p.order.iter().map(|&i| p.items[i].id).collect::<Vec<_>>(), playback_order);
+    }
+
+    #[test]
+    fn playlist_draft_delete_undo_redo_preserves_identity_and_order() {
+        let mut p = pl(&["a", "b", "c", "d"]);
+        let id = p.items[1].id;
+        let persistent = p.items[1].persistent_id;
+        p.move_selected(&[id], true);
+        p.current = Some(2);
+        p.set_shuffle(true);
+        p.remove_ids_recorded(&HashSet::from([id]));
+        assert_eq!(names(&p), ["a", "c", "d"]);
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["b", "a", "c", "d"]);
+        assert_eq!(p.items[0].persistent_id, persistent);
+        assert_eq!(p.current, Some(2));
+        p.items[0].custom_title = Some("Edited".into());
+        assert!(p.redo_reorder());
+        assert!(p.undo_reorder());
+        assert_eq!(p.items[0].custom_title.as_deref(), Some("Edited"));
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "b", "c", "d"]);
+        p.clear_draft_delete_history();
+        assert!(!p.redo_reorder());
+    }
+
+    #[test]
+    fn playlist_restore_history_preserves_prior_reorder_and_identity() {
+        let mut p = pl(&["a", "c"]);
+        let id = p.items[1].id;
+        p.move_selected(&[id], true);
+        let before = p.runtime_item_order();
+        let at = p.insert_restored(1, vec![MediaSource::File(PathBuf::from("b"))]).start;
+        let persistent = p.items[at].persistent_id;
+        p.record_restoration(before);
+        assert!(p.history_is_restoration(false));
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["c", "a"]);
+        let deletion = uuid::Uuid::new_v4();
+        p.set_redo_restoration_deletion(deletion);
+        assert_eq!(p.history_deletion(true), Some(deletion));
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "c"]);
+        assert!(p.redo_reorder());
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["c", "b", "a"]);
+        assert_eq!(p.items[1].persistent_id, persistent);
+    }
+
+    #[test]
+    fn playlist_saved_delete_history_tracks_replacement_record() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[1].id;
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        p.remove_ids_recorded(&HashSet::from([id]));
+        p.set_latest_history_deletion(Some(first));
+        assert_eq!(p.history_deletion(false), Some(first));
+        assert!(p.undo_reorder());
+        assert_eq!(p.history_deletion(true), Some(first));
+        assert!(p.redo_reorder());
+        p.set_latest_history_deletion(Some(second));
+        assert_eq!(p.history_deletion(false), Some(second));
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn playlist_reorder_history_invalidates_redo_and_membership_changes() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[1].id;
+        p.move_selected(&[id], true);
+        assert!(p.undo_reorder());
+        p.move_selected(&[id], false);
+        assert!(!p.redo_reorder());
+        p.add(vec![MediaSource::File(PathBuf::from("d"))]);
+        assert!(!p.undo_reorder());
+        p.move_selected(&[id], true);
+        p.remove(0);
+        assert!(!p.undo_reorder());
+        p.clear();
+        assert!(!p.redo_reorder());
+    }
+
+    #[test]
+    fn playlist_reorder_history_ignores_noop_and_is_bounded() {
+        let mut p = pl(&["a", "b"]);
+        let id = p.items[0].id;
+        p.move_selected(&[id], true);
+        assert!(!p.undo_reorder());
+        for i in 0..REORDER_HISTORY_LIMIT + 5 {
+            p.move_selected(&[id], i % 2 != 0);
+        }
+        assert_eq!(p.undo_order.len(), REORDER_HISTORY_LIMIT);
+        for _ in 0..REORDER_HISTORY_LIMIT {
+            assert!(p.undo_reorder());
+        }
+        assert!(!p.undo_reorder());
+    }
+
+    #[test]
     fn playlist_multi_selection_survives_group_move() {
         let mut p = pl(&["a", "b", "c", "d", "e"]);
         let mut selection = Selection::default();
@@ -1040,6 +1375,8 @@ mod tests {
                     order: a.order.clone(),
                     next_id: a.next_id,
                     rng: a.rng,
+                    undo_order: Default::default(),
+                    redo_order: Vec::new(),
                 };
                 let gone: HashSet<u64> = [1, 3, 5].iter().map(|&i| a.items[i].id).collect();
                 a.remove_ids(&gone);

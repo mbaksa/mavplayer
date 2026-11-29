@@ -697,7 +697,19 @@ impl PlayerView {
                 ));
         }
         if menu.playlist_settings {
-            body = body.child(heading("ITEM ORDER", t)).child(self.playlist_order_controls(cx));
+            body = body
+                .child(heading("ITEM ORDER", t))
+                .child(self.playlist_order_controls(cx))
+                .child(heading("AUTOSAVE", t))
+                .child(self.timeline_panel_toggle(
+                    "playlist-panel-autosave",
+                    "Auto save playlist",
+                    self.playlist_library.autosave(),
+                    self.playlist_library.writable,
+                    "Automatically save changes to this playlist.",
+                    |this, _, _, cx| this.toggle_playlist_autosave(cx),
+                    cx,
+                ));
         }
         if menu.collection_settings {
             body = body
@@ -801,17 +813,6 @@ impl PlayerView {
                 MenuItem::Header(label) => {
                     section = label.as_ref();
                     body = body.child(div().mt_1().h(px(1.)).bg(t.border)).child(heading(label.clone(), t));
-                    if menu.playlist_settings && label.as_ref() == "SAVE" {
-                        body = body.child(self.timeline_panel_toggle(
-                            "playlist-panel-autosave",
-                            "Auto save playlist",
-                            self.playlist_library.autosave(),
-                            self.playlist_library.writable,
-                            "Automatically save changes to this playlist.",
-                            |this, _, _, cx| this.toggle_playlist_autosave(cx),
-                            cx,
-                        ));
-                    }
                     i += 1;
                 }
                 MenuItem::Separator => {

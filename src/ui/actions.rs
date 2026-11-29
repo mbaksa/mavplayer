@@ -84,6 +84,8 @@ actions!(
         PlaylistDelete,
         PlaylistPlay,
         PlaylistSelectAll,
+        PlaylistUndoReorder,
+        PlaylistRedoReorder,
         PlaylistFilter,
         ToggleMenubar,
         JumpToTime,

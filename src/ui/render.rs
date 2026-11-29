@@ -2883,7 +2883,7 @@ impl PlayerView {
             cx.stop_propagation();
             cx.notify();
         }))
-        .on_drop(cx.listener(|this, d: &PlaylistDrag, _, cx| {
+        .on_drop(cx.listener(|this, d: &PlaylistDrag, window, cx| {
             this.playlist_dragging = false;
             if !this.playlist_can_reorder(cx) {
                 this.pl_drop = None;
@@ -2895,6 +2895,7 @@ impl PlayerView {
             if d.ids.len() == 1 && !this.playlist_selection.contains(d.ids[0]) {
                 this.playlist_selection.single(d.ids[0]);
             }
+            window.focus(&this.playlist_focus);
             this.drop_playlist_items(&d.ids, at, cx);
         }));
 

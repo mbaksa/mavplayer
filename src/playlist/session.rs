@@ -196,8 +196,43 @@ pub(crate) struct MoveProgress {
     pub notice: Option<String>,
 }
 
+/// Best-effort cache work, emitted only after the destination is committed.
+pub(crate) struct RestoreCacheTransfer {
+    pub source: PlaylistId,
+    pub destination: PlaylistId,
+    pub entries: Vec<(PlaylistItemId, std::path::PathBuf)>,
+}
+
+impl RestoreCacheTransfer {
+    pub(crate) fn new(
+        record: &super::collections::trash::TrashRecord,
+        target: &super::collections::trash::QueuedRestoreTarget,
+    ) -> Option<Self> {
+        use super::collections::trash::{QueuedRestoreTarget, TrashContent};
+        let TrashContent::Items { before, removed } = &record.content else { return None };
+        let QueuedRestoreTarget::Items { playlist, selected } = target else { return None };
+        if before.id == *playlist {
+            return None;
+        }
+        let entries: Vec<_> = before
+            .entries
+            .iter()
+            .filter(|entry| removed.contains(&entry.id) && selected.contains(&entry.id))
+            .filter_map(|entry| match &entry.source {
+                MediaSource::File(path) => Some((entry.id, path.clone())),
+                _ => None,
+            })
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        Some(Self { source: before.id, destination: *playlist, entries })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RestoreProgress {
+    pub cache_transfers: Vec<RestoreCacheTransfer>,
     pub received: usize,
     pub finished: usize,
     pub cancelled: usize,
@@ -1044,13 +1079,75 @@ impl Library {
         slot.draft = Some(snapshot);
     }
 
+    pub(crate) fn can_undo_draft_deletion(&self) -> bool {
+        self.writable && !self.temporary && self.storage.is_some() && !self.autosave()
+    }
+
+    pub(crate) fn undo_draft_deletion(&mut self, ids: &[PlaylistItemId]) -> io::Result<()> {
+        if !self.can_undo_draft_deletion() {
+            return Err(io::Error::other("Only unsaved deletions can be undone"));
+        }
+        self.check_move_source(self.slots[self.active].id, Some(ids))?;
+        self.slots[self.active].draft_deleted.retain(|id| !ids.contains(id));
+        Ok(())
+    }
+
     /// Persist an autosaved deletion before changing the visible playlist.
     /// For manual-save playlists, remember explicit deletions until flush.
     /// Temporary playlists retain their existing semantics.
+    #[cfg(test)]
     pub(crate) fn trash_delete_items(&mut self, snapshot: Snapshot, ids: &[PlaylistItemId]) -> io::Result<bool> {
+        self.trash_delete_items_tracked(snapshot, ids).map(|id| id.is_some())
+    }
+
+    pub(crate) fn can_undo_saved_deletion(&self) -> bool {
+        self.writable && !self.temporary && self.storage.is_some() && self.autosave()
+    }
+
+    pub(crate) fn undo_saved_deletion(
+        &mut self,
+        snapshot: Snapshot,
+        deletion: uuid::Uuid,
+        ids: &[PlaylistItemId],
+    ) -> io::Result<()> {
+        use super::collections::trash::{TrashContent, TrashState, TrashStore};
+        if !self.can_undo_saved_deletion() {
+            return Err(io::Error::other("Autosave deletion undo is unavailable"));
+        }
+        self.capture(snapshot, true, false);
+        self.flush()?;
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let slot = &self.slots[self.active];
+        let trash = TrashStore::new(&storage.paths, storage.collection.id);
+        let store = PlaylistStore::new(&storage.paths, storage.collection.id, slot.id);
+        let loaded = store.load()?;
+        trash.recover_items(&loaded.manifest)?;
+        let record = trash.read(deletion, TrashState::Committed)?;
+        let TrashContent::Items { before, removed } = &record.content else {
+            return Err(io::Error::other("The original deletion is no longer available"));
+        };
+        if before.id != slot.id
+            || removed.len() != ids.len()
+            || !ids.iter().all(|id| removed.contains(id))
+            || !before.entries.iter().filter(|entry| !removed.contains(&entry.id)).map(|entry| entry.id).eq(slot
+                .saved
+                .ids
+                .iter()
+                .copied())
+        {
+            return Err(io::Error::other("The original deletion or playlist order has changed"));
+        }
+        self.trash_restore_selected_items(deletion, Some(ids), None).map(|_| ())
+    }
+
+    pub(crate) fn trash_delete_items_tracked(
+        &mut self,
+        snapshot: Snapshot,
+        ids: &[PlaylistItemId],
+    ) -> io::Result<Option<uuid::Uuid>> {
         use super::collections::trash::{TrashContent, TrashRecord, TrashStore};
         if !self.writable || self.temporary || self.storage.is_none() || ids.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let playlist = self.slots[self.active].id;
         self.check_move_source(playlist, Some(ids))?;
@@ -1061,7 +1158,7 @@ impl Library {
                     slot.draft_deleted.push(*id);
                 }
             }
-            return Ok(false);
+            return Ok(None);
         }
         self.capture(snapshot, true, false);
         self.flush()?;
@@ -1110,7 +1207,7 @@ impl Library {
         if let Err(err) = trash.commit(record.id) {
             log::warn!("Could not finalize trash record {}: {err}", record.id);
         }
-        Ok(true)
+        Ok(Some(record.id))
     }
 
     pub(crate) fn trash_records(&self) -> io::Result<Vec<super::collections::trash::TrashRecord>> {
@@ -2242,6 +2339,9 @@ impl Library {
                     draft: None,
                     draft_deleted: Vec::new(),
                 });
+            }
+            if let Some(transfer) = RestoreCacheTransfer::new(&request.record, &request.target) {
+                progress.cache_transfers.push(transfer);
             }
             progress.received += 1;
         }
@@ -4333,6 +4433,79 @@ mod tests {
     }
 
     #[test]
+    fn trash_saved_delete_undo_redo_tracks_exact_record() {
+        let root = std::env::temp_dir().join(format!("mavplayer-saved-undo-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(true);
+        let mut before = snapshot("first.mp4", 10.0);
+        let id = before.ids[0];
+        let survivor = PlaylistItemId::new();
+        before.ids.push(survivor);
+        before.sources.push(MediaSource::File(root.join("second.mp4")));
+        before.custom_titles.insert(0, "Original title".into());
+        lib.capture(before.clone(), true, true);
+        lib.flush().unwrap();
+        let deletion = lib.trash_delete_items_tracked(before, &[id]).unwrap().unwrap();
+        let mut after = lib.snapshot().clone();
+        after.custom_titles.insert(0, "Edited survivor".into());
+        lib.undo_saved_deletion(after, deletion, &[id]).unwrap();
+        assert_eq!(lib.snapshot().ids, vec![id, survivor]);
+        assert_eq!(lib.snapshot().custom_titles.get(&0).map(String::as_str), Some("Original title"));
+        assert_eq!(lib.snapshot().custom_titles.get(&1).map(String::as_str), Some("Edited survivor"));
+        assert!(lib.trash_records().unwrap().is_empty());
+        let mut restored = lib.snapshot().clone();
+        restored.custom_titles.insert(0, "Edited restored item".into());
+        let second = lib.trash_delete_items_tracked(restored, &[id]).unwrap().unwrap();
+        assert_ne!(deletion, second);
+        let after = lib.snapshot().clone();
+        assert!(lib.undo_saved_deletion(after.clone(), deletion, &[id]).is_err());
+        assert_eq!(lib.snapshot().ids, vec![survivor]);
+        lib.undo_saved_deletion(after, second, &[id]).unwrap();
+        assert_eq!(lib.snapshot().custom_titles.get(&0).map(String::as_str), Some("Edited restored item"));
+        assert!(lib.trash_records().unwrap().is_empty());
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.snapshot().ids, vec![id, survivor]);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_draft_delete_undo_redo_does_not_create_spurious_trash() {
+        let root = std::env::temp_dir().join(format!("mavplayer-draft-undo-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(false);
+        let saved = snapshot("saved.mp4", 10.0);
+        let saved_id = saved.ids[0];
+        lib.capture(saved.clone(), true, true);
+        lib.flush().unwrap();
+        let mut before = saved;
+        let added = PlaylistItemId::new();
+        before.ids.push(added);
+        before.sources.push(MediaSource::File(root.join("added.mp4")));
+        let ids = [saved_id, added];
+        assert!(!lib.trash_delete_items(before.clone(), &ids).unwrap());
+        let mut after = before.clone();
+        after.remove_entries(&ids);
+        lib.capture(after.clone(), true, false);
+        lib.undo_draft_deletion(&ids).unwrap();
+        lib.capture(before.clone(), true, false);
+        assert!(lib.slots[lib.active].draft_deleted.is_empty());
+        assert!(lib.trash_records().unwrap().is_empty());
+        assert!(!lib.trash_delete_items(before, &ids).unwrap());
+        lib.capture(after, true, false);
+        assert_eq!(lib.slots[lib.active].draft_deleted, vec![saved_id]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        lib.capture(lib.snapshot().clone(), true, true);
+        lib.flush().unwrap();
+        let records = lib.trash_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].playlist().entries[0].id, saved_id);
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_manual_save_commits_only_explicit_saved_item_deletions() {
         use crate::playlist::collections::trash::{TrashState, TrashStore};
         let root = std::env::temp_dir().join(format!("mavplayer-draft-trash-{}", uuid::Uuid::new_v4()));
@@ -4655,6 +4828,12 @@ mod tests {
         assert_eq!(progress.active_added[0].id, deleted[0]);
         assert_eq!(progress.active_added[1].id, deleted[2]);
         assert_eq!(progress.active_added[0].custom_title.as_deref(), Some("My title"));
+        assert_eq!(progress.cache_transfers.len(), 1);
+        let transfer = &progress.cache_transfers[0];
+        assert_eq!(transfer.source, record.playlist().id);
+        assert_eq!(transfer.destination, playlist);
+        assert_eq!(transfer.entries.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![deleted[0], deleted[2]]);
+
         let mut expected = draft.clone();
         expected.append_entries(&progress.active_added);
         assert_eq!(target.snapshot(), &expected);
@@ -4667,6 +4846,7 @@ mod tests {
         target.poll_queued_restores(&expected, &mut repeated).unwrap();
         assert_eq!(repeated.received, 0);
         assert!(repeated.active_added.is_empty());
+        assert!(repeated.cache_transfers.is_empty());
         // The destination committed but has not yet delivered its ack.
         // Reopening the source must recover from the durable receipt itself.
         drop(source);

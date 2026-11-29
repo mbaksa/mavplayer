@@ -1322,6 +1322,7 @@ impl PlayerView {
             } else {
                 Ok(())
             };
+            self.transfer_restored_cache(std::mem::take(&mut restores.cache_transfers), cx);
             if !restores.active_added.is_empty() {
                 self.append_inbox_items(std::mem::take(&mut restores.active_added), cx);
                 changed = true;
@@ -1995,8 +1996,14 @@ impl PlayerView {
         let persistent: Vec<_> =
             self.playlist.items.iter().filter(|item| ids.contains(&item.id)).map(|item| item.persistent_id).collect();
         let snapshot = self.playlist_snapshot();
-        match self.playlist_library.trash_delete_items(snapshot, &persistent) {
-            Ok(saved) => self.remove_playlist_items_from_view(ids, saved, window, cx),
+        match self.playlist_library.trash_delete_items_tracked(snapshot, &persistent) {
+            Ok(deletion) => {
+                let record = deletion.is_some() || self.playlist_library.can_undo_draft_deletion();
+                self.remove_playlist_items_from_view_impl(ids, deletion.is_some(), record, window, cx);
+                if deletion.is_some() && !persistent.is_empty() {
+                    self.playlist.set_latest_history_deletion(deletion);
+                }
+            }
             Err(err) => self.osd(format!("Could not delete items from ‘{}’ — {err}", self.playlist_library.name()), cx),
         }
     }
@@ -2010,6 +2017,17 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remove_playlist_items_from_view_impl(ids, already_saved, false, window, cx);
+    }
+
+    fn remove_playlist_items_from_view_impl(
+        &mut self,
+        ids: &[u64],
+        already_saved: bool,
+        record: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
         if self.playlist.current.and_then(|i| self.playlist.items.get(i)).is_some_and(|it| ids.contains(&it.id)) {
             if already_saved {
@@ -2018,8 +2036,18 @@ impl PlayerView {
                 self.stop(window, cx);
             }
         }
-        self.playlist.remove_ids(&ids);
-        self.playlist_selection.remove(&ids);
+        if record {
+            self.playlist.remove_ids_recorded(&ids);
+            let snapshot = self.playlist_snapshot();
+            self.playlist_library.capture(snapshot, true, false);
+        } else {
+            self.playlist.remove_ids(&ids);
+        }
+        self.clear_removed_playlist_selection(&ids, cx);
+    }
+
+    fn clear_removed_playlist_selection(&mut self, ids: &std::collections::HashSet<u64>, cx: &mut Context<Self>) {
+        self.playlist_selection.remove(ids);
         if self.playlist_hovered.is_some_and(|id| ids.contains(&id)) {
             self.playlist_hovered = None;
         }
@@ -2028,6 +2056,112 @@ impl PlayerView {
         }
         self.update_next();
         cx.notify();
+    }
+
+    fn replay_playlist_reorder(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.playlist_library.writable
+            || !self.playlist_shown()
+            || self.inputs.values().any(|input| input.focus_handle(cx).is_focused(window))
+            || self.dialog.is_some()
+            || self.menu.is_some()
+            || self.editing_volume
+            || cx.has_active_drag()
+        {
+            return;
+        }
+        let restoration = self.playlist.history_is_restoration(redo);
+        let removing = redo != restoration;
+        let deleted = self.playlist.history_deleted_items(redo);
+        if deleted.is_empty() && !self.playlist_can_reorder(cx) {
+            return;
+        }
+        let deletion = self.playlist.history_deletion(redo);
+        let mut new_deletion = None;
+        if !deleted.is_empty() {
+            let supported = if restoration || deletion.is_some() {
+                self.playlist_library.can_undo_saved_deletion()
+            } else {
+                self.playlist_library.can_undo_draft_deletion()
+            };
+            if !self.playlist.history_matches(redo) || !supported {
+                self.playlist.clear_reorder_history();
+                self.osd("This playlist change can no longer be undone or redone", cx);
+                return;
+            }
+            let persistent: Vec<_> = deleted.iter().map(|(_, id)| *id).collect();
+            let result = if removing {
+                let snapshot = self.playlist_snapshot();
+                self.playlist_library.trash_delete_items_tracked(snapshot, &persistent).map(|id| {
+                    new_deletion = id;
+                })
+            } else if let Some(deletion) = deletion {
+                let snapshot = self.playlist_snapshot();
+                self.playlist_library.undo_saved_deletion(snapshot, deletion, &persistent)
+            } else if restoration {
+                Err(std::io::Error::other("The restoration undo record is unavailable"))
+            } else {
+                self.playlist_library.undo_draft_deletion(&persistent)
+            };
+            if let Err(err) = result {
+                self.osd(
+                    format!(
+                        "Could not {} {} — {err}",
+                        if redo { "redo" } else { "undo" },
+                        if restoration { "restoration" } else { "deletion" }
+                    ),
+                    cx,
+                );
+                return;
+            }
+            if removing
+                && self
+                    .playlist
+                    .current
+                    .and_then(|i| self.playlist.items.get(i))
+                    .is_some_and(|item| deleted.iter().any(|(id, _)| *id == item.id))
+            {
+                self.stop_after_playlist_save(window, cx);
+            }
+        }
+        let changed = if redo { self.playlist.redo_reorder() } else { self.playlist.undo_reorder() };
+        if changed {
+            if restoration && !redo {
+                if let Some(deletion) = new_deletion {
+                    self.playlist.set_redo_restoration_deletion(deletion);
+                }
+            } else if redo && !deleted.is_empty() && !restoration {
+                self.playlist.set_latest_history_deletion(new_deletion);
+            }
+            self.stop_playlist_pan();
+            self.playlist_previews.hover = None;
+            self.playlist_previews.pointer = None;
+            self.playlist_row_bounds.borrow_mut().clear();
+            self.playlist_scrub_bounds.borrow_mut().clear();
+            self.update_next();
+            self.save_playlist_session(true, false);
+            if deleted.is_empty() {
+                self.osd(if redo { "Redo playlist reorder" } else { "Undo playlist reorder" }, cx);
+            } else {
+                if removing {
+                    let ids = deleted.iter().map(|(id, _)| *id).collect();
+                    self.clear_removed_playlist_selection(&ids, cx);
+                } else {
+                    self.probe_playlist(cx);
+                }
+                self.osd(
+                    match (restoration, redo) {
+                        (true, true) => "Redo item restoration",
+                        (true, false) => "Undo item restoration",
+                        (false, true) => "Redo item deletion",
+                        (false, false) => "Undo item deletion",
+                    },
+                    cx,
+                );
+            }
+            cx.notify();
+        } else {
+            self.osd(if redo { "Nothing to redo" } else { "Nothing to undo" }, cx);
+        }
     }
 
     pub(super) fn move_playlist_items(&mut self, ids: &[u64], up: bool, cx: &mut Context<Self>) {
@@ -2400,25 +2534,27 @@ impl PlayerView {
             }
         };
         let result =
-            self.restore_trash_cross(target.deletion, target.collection, kind.clone()).map(|outcome| match outcome {
-                RestoreOutcome::Queued(_) => format!(
-                    "Restoration request sent to \"{}\". Restoration will be processed automatically.",
-                    target.collection_name
-                ),
-                RestoreOutcome::Playlist => {
-                    let QueuedRestoreTarget::Playlist { name } = &kind else { unreachable!() };
-                    format!(
-                        "Restored playlist \"{}\" to collection \"{}\".",
-                        name.as_deref().unwrap_or(""),
+            self.restore_trash_cross(target.deletion, target.collection, kind.clone(), cx).map(
+                |outcome| match outcome {
+                    RestoreOutcome::Queued(_) => format!(
+                        "Restoration request sent to \"{}\". Restoration will be processed automatically.",
                         target.collection_name
-                    )
-                }
-                RestoreOutcome::Items(count) => format!(
-                    "Restored {count} item(s) to \"{}\" in collection \"{}\".",
-                    target.playlist.as_ref().map(|(_, name)| name.as_str()).unwrap_or(""),
-                    target.collection_name
-                ),
-            });
+                    ),
+                    RestoreOutcome::Playlist => {
+                        let QueuedRestoreTarget::Playlist { name } = &kind else { unreachable!() };
+                        format!(
+                            "Restored playlist \"{}\" to collection \"{}\".",
+                            name.as_deref().unwrap_or(""),
+                            target.collection_name
+                        )
+                    }
+                    RestoreOutcome::Items(count) => format!(
+                        "Restored {count} item(s) to \"{}\" in collection \"{}\".",
+                        target.playlist.as_ref().map(|(_, name)| name.as_str()).unwrap_or(""),
+                        target.collection_name
+                    ),
+                },
+            );
         self.trash_purge_confirmation = None;
         self.trash_message = Some(match result {
             Ok(message) => {
@@ -2435,7 +2571,13 @@ impl PlayerView {
         deletion: uuid::Uuid,
         collection: playlist::collections::CollectionId,
         target: playlist::collections::trash::QueuedRestoreTarget,
+        cx: &mut Context<Self>,
     ) -> std::io::Result<playlist::session::RestoreOutcome> {
+        let transfer = self
+            .trash_records
+            .iter()
+            .find(|record| record.id == deletion)
+            .and_then(|record| playlist::session::RestoreCacheTransfer::new(record, &target));
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, false, false);
         let result = self.playlist_library.trash_restore_to_collection_auto(
@@ -2447,6 +2589,11 @@ impl PlayerView {
         if result.is_ok() {
             self.collection_panel.invalidate_media_previews();
             self.playlist_previews.invalidate_read_cache();
+        }
+        if matches!(&result, Ok(playlist::session::RestoreOutcome::Items(_))) {
+            if let Some(transfer) = transfer {
+                self.transfer_restored_cache(vec![transfer], cx);
+            }
         }
         result
     }
@@ -2597,6 +2744,8 @@ impl PlayerView {
                 .collect();
             Some((before.id, target, entries))
         });
+        let record_history = !whole_playlist && self.playlist_library.can_undo_saved_deletion();
+        let before_order = self.playlist.runtime_item_order();
         let result = if whole_playlist {
             self.playlist_library
                 .trash_restore_playlist_as(deletion, name.as_deref())
@@ -2623,51 +2772,82 @@ impl PlayerView {
                     if self.playlist.items.iter().any(|item| item.persistent_id == id) {
                         continue;
                     }
-                    let at = self.playlist.insert(index, vec![snapshot.sources[index].clone()]).start;
+                    let sources = vec![snapshot.sources[index].clone()];
+                    let at = if record_history {
+                        self.playlist.insert_restored(index, sources).start
+                    } else {
+                        self.playlist.insert(index, sources).start
+                    };
                     let item = &mut self.playlist.items[at];
                     item.persistent_id = id;
                     item.custom_title = snapshot.custom_titles.get(&index).cloned();
                     item.thumbnail_selection = snapshot.thumbnail_selections.get(&index).copied();
                 }
+                if record_history {
+                    self.playlist.record_restoration(before_order);
+                }
                 self.collection_panel.invalidate_media_previews();
                 self.playlist_previews.invalidate_read_cache();
                 if let Some((source, target, entries)) = transfer {
-                    let directory = self.settings.thumbnail_cache_dir();
-                    let task = cx.background_executor().spawn(async move {
-                        use playlist::collections::thumbnail_cache::{Pack, TransferEntry, transfer_entries};
-                        let pack =
-                            match Pack::open_for_browse(&directory, source, &std::sync::atomic::AtomicBool::new(false))
-                            {
-                                Ok(pack) => pack,
-                                Err(_) => return Ok(0),
-                            };
-                        let entries: Vec<_> = entries
-                            .into_iter()
-                            .filter_map(|(id, path)| {
-                                let selection = pack.browse_selection(id, &path)?;
-                                Some(TransferEntry { source: id, destination: id, selection })
-                            })
-                            .collect();
-                        drop(pack);
-                        transfer_entries(&directory, source, target, &entries)
-                    });
-                    cx.spawn(async move |this, cx| match task.await {
-                        Ok(count) if count > 0 => {
-                            let _ = this.update(cx, |v, cx| {
-                                v.collection_panel.invalidate_media_previews();
-                                v.playlist_previews.invalidate_read_cache();
-                                cx.notify();
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(err) => log::debug!("could not transfer restored thumbnail cache: {err}"),
-                    })
-                    .detach();
+                    self.transfer_restored_cache(
+                        vec![playlist::session::RestoreCacheTransfer { source, destination: target, entries }],
+                        cx,
+                    );
                 }
                 Ok(message)
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Optional cache work never changes the outcome of an authoritative restore.
+    fn transfer_restored_cache(
+        &mut self,
+        transfers: Vec<playlist::session::RestoreCacheTransfer>,
+        cx: &mut Context<Self>,
+    ) {
+        if transfers.is_empty() {
+            return;
+        }
+        let directory = self.settings.thumbnail_cache_dir();
+        let task = cx.background_executor().spawn(async move {
+            use playlist::collections::thumbnail_cache::{Pack, TransferEntry, transfer_entries};
+            let mut copied = 0;
+            for transfer in transfers {
+                let pack = match Pack::open_for_browse(&directory, transfer.source, &AtomicBool::new(false)) {
+                    Ok(pack) => pack,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        log::debug!("could not open restored thumbnail cache: {err}");
+                        continue;
+                    }
+                };
+                let entries: Vec<_> = transfer
+                    .entries
+                    .into_iter()
+                    .filter_map(|(id, path)| {
+                        let selection = pack.browse_selection(id, &path)?;
+                        Some(TransferEntry { source: id, destination: id, selection })
+                    })
+                    .collect();
+                drop(pack);
+                match transfer_entries(&directory, transfer.source, transfer.destination, &entries) {
+                    Ok(count) => copied += count,
+                    Err(err) => log::debug!("could not transfer restored thumbnail cache: {err}"),
+                }
+            }
+            copied
+        });
+        cx.spawn(async move |this, cx| {
+            if task.await > 0 {
+                let _ = this.update(cx, |v, cx| {
+                    v.collection_panel.invalidate_media_previews();
+                    v.playlist_previews.invalidate_read_cache();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Each deletion has its own durable journal. A failed operation must not
@@ -2785,6 +2965,7 @@ impl PlayerView {
                             deletion,
                             *collection,
                             QueuedRestoreTarget::Items { playlist: *playlist, selected: ids },
+                            cx,
                         )
                     }
                     (TrashBatchTarget::Collection { id, .. }, TrashSelection::Playlist) => {
@@ -2799,6 +2980,7 @@ impl PlayerView {
                                 deletion,
                                 *id,
                                 QueuedRestoreTarget::Playlist { name: Some(name.to_owned()) },
+                                cx,
                             );
                             if result.is_ok() {
                                 reserved_names.insert(key);
@@ -2920,6 +3102,9 @@ impl PlayerView {
     }
 
     pub(super) fn save_playlist_session(&mut self, exact: bool, manual: bool) {
+        if manual {
+            self.playlist.clear_draft_delete_history();
+        }
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, exact, manual);
         if let Err(err) = self.playlist_library.flush() {
@@ -2948,6 +3133,7 @@ impl PlayerView {
     }
 
     pub(super) fn toggle_playlist_autosave(&mut self, cx: &mut Context<Self>) {
+        self.playlist.clear_draft_delete_history();
         let enabled = !self.playlist_library.autosave();
         self.playlist_library.set_autosave(enabled);
         self.save_playlist_session(true, false);
@@ -2959,6 +3145,7 @@ impl PlayerView {
             self.osd("Playlist state is not writable in this window", cx);
             return;
         }
+        self.playlist.clear_draft_delete_history();
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, true, true);
         match self.playlist_library.flush() {
@@ -3470,6 +3657,7 @@ impl PlayerView {
                 cx,
             );
         }
+        self.playlist.clear_reorder_history();
         // The live queue is now the duplicate, without restarting playback.
         for (item, id) in self.playlist.items.iter_mut().zip(&self.playlist_library.snapshot().ids) {
             item.persistent_id = *id;
@@ -5158,6 +5346,8 @@ impl PlayerView {
             PlaylistDelete => |this, w, cx| this.playlist_key_delete(w, cx),
             PlaylistPlay => |this, w, cx| this.playlist_key_play(w, cx),
             PlaylistSelectAll => |this, _w, cx| this.playlist_key_select_all(cx),
+            PlaylistUndoReorder => |this, w, cx| this.replay_playlist_reorder(false, w, cx),
+            PlaylistRedoReorder => |this, w, cx| this.replay_playlist_reorder(true, w, cx),
             PlaylistFilter => |this, w, cx| this.playlist_focus_filter(w, cx),
             ToggleMenubar => |this, _w, cx| {
                 this.settings.show_menubar = !this.settings.show_menubar;
