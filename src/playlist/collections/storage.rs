@@ -518,7 +518,15 @@ fn finish_playlist_move(paths: &CollectionPaths, intent: &PlaylistMoveIntent) ->
         expected_source.active_playlist = expected_source.playlist_order.first().copied();
     }
     let mut expected_destination = intent.destination_before.clone();
-    expected_destination.playlist_order.push(id);
+    // A reverse move can insert at the original position, not just append.
+    let destination_index = intent
+        .destination_after
+        .playlist_order
+        .iter()
+        .position(|entry| *entry == id)
+        .filter(|index| *index <= expected_destination.playlist_order.len())
+        .ok_or_else(|| invalid("Invalid playlist transfer manifests"))?;
+    expected_destination.playlist_order.insert(destination_index, id);
     if expected_source.playlist_order.is_empty()
         || expected_source != intent.source_after
         || expected_destination != intent.destination_after
@@ -624,10 +632,11 @@ pub(crate) fn move_playlist_transaction(
     destination: &super::CollectionManifest,
     loaded: &LoadedPlaylist,
     name: String,
-) -> io::Result<(super::CollectionManifest, super::CollectionManifest, LoadedPlaylist)> {
+    destination_index: usize,
+) -> io::Result<(super::CollectionManifest, super::CollectionManifest, LoadedPlaylist, Uuid)> {
     let _guard = playlist_move_lock(paths)?;
     let path = playlist_move_path(paths);
-    if read_optional(&path)?.is_some() {
+    if read_optional(&path)?.is_some() || read_optional(&cross_item_move_path(paths))?.is_some() {
         return Err(conflict("Previous playlist transfer requires recovery"));
     }
     let id = loaded.manifest.id;
@@ -656,7 +665,10 @@ pub(crate) fn move_playlist_transaction(
         source_after.active_playlist = source_after.playlist_order.first().copied();
     }
     let mut destination_after = destination.clone();
-    destination_after.playlist_order.push(id);
+    if destination_index > destination_after.playlist_order.len() {
+        return Err(invalid("The destination playlist position is no longer available"));
+    }
+    destination_after.playlist_order.insert(destination_index, id);
     source_after.validate().map_err(invalid)?;
     destination_after.validate().map_err(invalid)?;
     if source_after.playlist_order.is_empty() || !source.playlist_order.contains(&id) || source.id == destination.id {
@@ -681,7 +693,179 @@ pub(crate) fn move_playlist_transaction(
     };
     write_atomic(&path, &serde_json::to_vec(&intent)?)?;
     finish_playlist_move(paths, &intent)?;
-    Ok((intent.source_after, intent.destination_after, dst.load()?))
+    Ok((intent.source_after, intent.destination_after, dst.load()?, intent.transaction))
+}
+
+// Cross-collection item compensation keeps both existing playlist pairs intact.
+// Both collection ownership locks must be held by the caller when publishing.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CrossItemMoveIntent {
+    version: u32,
+    transaction: Uuid,
+    collections: [CollectionId; 2],
+    pairs: [MovePair; 2],
+}
+
+fn cross_item_move_path(paths: &CollectionPaths) -> PathBuf {
+    paths.index().with_file_name("item-move.pending.json")
+}
+
+fn validate_cross_item_move(paths: &CollectionPaths, intent: &CrossItemMoveIntent) -> io::Result<()> {
+    if intent.version != 1 || intent.transaction.is_nil() || intent.collections[0] == intent.collections[1] {
+        return Err(invalid("Invalid cross-collection item move"));
+    }
+    let mut manifests = Vec::new();
+    for (collection, pair) in intent.collections.iter().copied().zip(&intent.pairs) {
+        let collection_manifest: super::CollectionManifest =
+            serde_json::from_slice(&fs::read(paths.collection_manifest(collection))?)?;
+        if collection_manifest.id != collection || !collection_manifest.playlist_order.contains(&pair.id) {
+            return Err(conflict("Playlist is no longer in the collection"));
+        }
+        let store = PlaylistStore::new(paths, collection, pair.id);
+        store.ensure_no_pending()?;
+        let before = store.checked_manifest(&pair.before_json)?;
+        let after = store.checked_manifest(&pair.after_json)?;
+        if before.revision.checked_add(1) != Some(after.revision) || render_m3u(&after)? != pair.after_m3u {
+            return Err(invalid("Invalid item move revision or M3U"));
+        }
+        for (file, old, new) in
+            [(&store.json, &pair.before_json, &pair.after_json), (&store.m3u, &pair.before_m3u, &pair.after_m3u)]
+        {
+            let current = fs::read(file)?;
+            if &current != old && &current != new {
+                return Err(conflict("Item move conflicts with newer playlist data"));
+            }
+        }
+        manifests.push((before, after));
+    }
+    let (dst_before, dst_after) = &manifests[0];
+    let (src_before, src_after) = &manifests[1];
+    let remaining: std::collections::HashSet<_> = src_after.entries.iter().map(|e| e.id).collect();
+    let moved: HashMap<_, _> =
+        src_before.entries.iter().filter(|e| !remaining.contains(&e.id)).map(|e| (e.id, e)).collect();
+    let mut expected_src = src_before.clone();
+    expected_src.entries.retain(|e| remaining.contains(&e.id));
+    expected_src.revision = src_after.revision;
+    if expected_src.current.is_some_and(|id| moved.contains_key(&id)) {
+        expected_src.current = None;
+        expected_src.position = None;
+    }
+    let mut expected_dst = dst_before.clone();
+    expected_dst.revision = dst_after.revision;
+    let mut found = std::collections::HashSet::new();
+    let mut retained = Vec::new();
+    for entry in &dst_after.entries {
+        if let Some(original) = moved.get(&entry.id) {
+            if *original != entry || !found.insert(entry.id) {
+                return Err(invalid("Item move modifies or duplicates transferred items"));
+            }
+        } else {
+            retained.push(entry.clone());
+        }
+    }
+    if moved.is_empty() || found.len() != moved.len() || retained != dst_before.entries || expected_src != *src_after {
+        return Err(invalid("Item move does not preserve playlist items"));
+    }
+    expected_dst.entries = dst_after.entries.clone();
+    if expected_dst != *dst_after {
+        return Err(invalid("Item move modifies destination metadata"));
+    }
+    Ok(())
+}
+
+fn finish_cross_item_move(paths: &CollectionPaths, intent: &CrossItemMoveIntent) -> io::Result<()> {
+    validate_cross_item_move(paths, intent)?;
+    for (collection, pair) in intent.collections.iter().copied().zip(&intent.pairs) {
+        let store = PlaylistStore::new(paths, collection, pair.id);
+        for (file, after) in [(&store.m3u, &pair.after_m3u), (&store.json, &pair.after_json)] {
+            if fs::read(file)? != *after {
+                write_atomic(file, after)?;
+            }
+        }
+        sync_directory(store.json.parent().unwrap_or(Path::new(".")))?;
+    }
+    let path = cross_item_move_path(paths);
+    fs::remove_file(&path)?;
+    sync_directory(path.parent().unwrap_or(Path::new(".")))
+}
+
+pub(crate) fn recover_cross_item_move(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    read_only: bool,
+) -> io::Result<()> {
+    let _guard = playlist_move_lock(paths)?;
+    let Some(bytes) = read_optional(&cross_item_move_path(paths))? else { return Ok(()) };
+    let intent: CrossItemMoveIntent = serde_json::from_slice(&bytes)?;
+    let Some(index) = intent.collections.iter().position(|id| *id == collection) else { return Ok(()) };
+    if read_only || intent.collections[0] == intent.collections[1] {
+        return Err(conflict("Item move requires writable recovery in both collections"));
+    }
+    let other = intent.collections[1 - index];
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.collection_dir(other).join("collection.lock"))?;
+    lock.try_lock().map_err(|err| io::Error::other(format!("Item move recovery requires both collections: {err}")))?;
+    finish_cross_item_move(paths, &intent)
+}
+
+/// Publish a compensating transfer with explicit destination placement.
+/// The caller must reload both libraries after any failure once publication begins.
+#[allow(dead_code)] // Library/history integration follows separately.
+pub(crate) fn cross_item_move_transaction(
+    paths: &CollectionPaths,
+    destination_collection: CollectionId,
+    source_collection: CollectionId,
+    destination: &LoadedPlaylist,
+    source: &LoadedPlaylist,
+    destination_next: PlaylistManifest,
+    source_next: PlaylistManifest,
+) -> io::Result<Uuid> {
+    let _guard = playlist_move_lock(paths)?;
+    let path = cross_item_move_path(paths);
+    if read_optional(&path)?.is_some() || read_optional(&playlist_move_path(paths))?.is_some() {
+        return Err(conflict("Previous transfer requires recovery"));
+    }
+    fn pair(
+        paths: &CollectionPaths,
+        collection: CollectionId,
+        loaded: &LoadedPlaylist,
+        mut next: PlaylistManifest,
+    ) -> io::Result<MovePair> {
+        let store = PlaylistStore::new(paths, collection, loaded.manifest.id);
+        store.ensure_no_pending()?;
+        if loaded.externally_edited
+            || fs::read(&store.json)? != loaded.original_json
+            || fs::read(&store.m3u)? != loaded.original_m3u
+        {
+            return Err(conflict("Playlist changed on disk; reload before moving"));
+        }
+        next.revision = loaded.manifest.revision.checked_add(1).ok_or_else(|| invalid("Playlist revision overflow"))?;
+        store.validate(&next)?;
+        Ok(MovePair {
+            id: next.id,
+            before_json: loaded.original_json.clone(),
+            before_m3u: loaded.original_m3u.clone(),
+            after_json: serde_json::to_vec_pretty(&next)?,
+            after_m3u: render_m3u(&next)?,
+        })
+    }
+    let intent = CrossItemMoveIntent {
+        version: 1,
+        transaction: Uuid::new_v4(),
+        collections: [destination_collection, source_collection],
+        pairs: [
+            pair(paths, destination_collection, destination, destination_next)?,
+            pair(paths, source_collection, source, source_next)?,
+        ],
+    };
+    validate_cross_item_move(paths, &intent)?;
+    write_atomic(&path, &serde_json::to_vec(&intent)?)?;
+    finish_cross_item_move(paths, &intent)?;
+    Ok(intent.transaction)
 }
 
 #[cfg(test)]
@@ -723,6 +907,59 @@ mod tests {
             before_m3u: loaded.original_m3u.clone(),
             after_json: serde_json::to_vec_pretty(&next).unwrap(),
             after_m3u: render_m3u(&next).unwrap(),
+        }
+    }
+
+    #[test]
+    fn cross_item_move_recovery_at_every_write_boundary() {
+        for stage in 0..=4 {
+            let f = Fixture::new();
+            let paths = CollectionPaths::new(&f.root);
+            let mut destination = super::super::CollectionManifest::new("Destination".into());
+            let mut source = super::super::CollectionManifest::new("Source".into());
+            let mut a_manifest = PlaylistManifest::new("Destination playlist".into());
+            a_manifest.entries.push(PlaylistEntry::new(f.manifest.entries[0].source.clone()));
+            destination.playlist_order = vec![a_manifest.id];
+            destination.active_playlist = Some(a_manifest.id);
+            source.playlist_order = vec![f.manifest.id];
+            source.active_playlist = Some(f.manifest.id);
+            let dst = PlaylistStore::new(&paths, destination.id, a_manifest.id);
+            let src = PlaylistStore::new(&paths, source.id, f.manifest.id);
+            let a = dst.create(a_manifest).unwrap();
+            let b = src.create(f.manifest.clone()).unwrap();
+            for manifest in [&destination, &source] {
+                write_atomic(&paths.collection_manifest(manifest.id), &serde_json::to_vec_pretty(manifest).unwrap())
+                    .unwrap();
+            }
+            let mut a_next = a.manifest.clone();
+            let mut b_next = b.manifest.clone();
+            a_next.entries.insert(0, b_next.entries.remove(0));
+            b_next.current = None;
+            b_next.position = None;
+            let intent = CrossItemMoveIntent {
+                version: 1,
+                transaction: Uuid::new_v4(),
+                collections: [destination.id, source.id],
+                pairs: [move_pair(&a, a_next.clone()), move_pair(&b, b_next.clone())],
+            };
+            validate_cross_item_move(&paths, &intent).unwrap();
+            let journal = cross_item_move_path(&paths);
+            write_atomic(&journal, &serde_json::to_vec(&intent).unwrap()).unwrap();
+            let writes = [
+                (&dst.m3u, &intent.pairs[0].after_m3u),
+                (&dst.json, &intent.pairs[0].after_json),
+                (&src.m3u, &intent.pairs[1].after_m3u),
+                (&src.json, &intent.pairs[1].after_json),
+            ];
+            for (file, bytes) in writes.into_iter().take(stage) {
+                write_atomic(file, bytes).unwrap();
+            }
+            assert!(recover_cross_item_move(&paths, source.id, true).is_err());
+            recover_cross_item_move(&paths, source.id, false).unwrap();
+            recover_cross_item_move(&paths, source.id, false).unwrap();
+            assert!(!journal.exists());
+            assert_eq!(dst.load().unwrap().manifest.entries, a_next.entries);
+            assert_eq!(src.load().unwrap().manifest.entries, b_next.entries);
         }
     }
 
@@ -811,7 +1048,7 @@ mod tests {
 
     #[test]
     fn playlist_move_recovery_at_every_write_boundary() {
-        for stage in 0..=6 {
+        for (stage, destination_index) in (0..=6).flat_map(|stage| [(stage, 0), (stage, 1)]) {
             let f = Fixture::new();
             let paths = CollectionPaths::new(&f.root);
             let mut source = super::super::CollectionManifest::new("Source".into());
@@ -831,7 +1068,7 @@ mod tests {
             source_after.playlist_order.remove(0);
             source_after.active_playlist = source_after.playlist_order.first().copied();
             let mut destination_after = destination.clone();
-            destination_after.playlist_order.push(id);
+            destination_after.playlist_order.insert(destination_index, id);
             for manifest in [&source, &destination] {
                 write_atomic(&paths.collection_manifest(manifest.id), &serde_json::to_vec_pretty(manifest).unwrap())
                     .unwrap();

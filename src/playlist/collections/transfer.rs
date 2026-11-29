@@ -14,6 +14,18 @@ pub(crate) enum MoveTarget {
     Collection,
 }
 
+/// Durable observations, not a reservation of the destination. Only the
+/// destination owner can decide whether a cancellation wins against import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveState {
+    Pending,
+    CancellationRequested,
+    Cancelled,
+    ImportStarted,
+    Received,
+    Completed,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MoveRequest {
     version: u32,
@@ -23,6 +35,30 @@ pub(crate) struct MoveRequest {
     pub target: MoveTarget,
     pub snapshot: PlaylistManifest,
     pub selected: Vec<PlaylistItemId>,
+}
+
+/// Committed positions for an item move, separate from the protocol's
+/// immutable intent receipt. Positions refer to saved manifests, not UI drafts.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ItemMoveResult {
+    version: u32,
+    request: Uuid,
+    source: CollectionId,
+    source_playlist: super::PlaylistId,
+    source_revision: u64,
+    destination: CollectionId,
+    destination_playlist: super::PlaylistId,
+    destination_revision: u64,
+    entries: Vec<(usize, usize, super::PlaylistEntry)>,
+}
+
+/// Actual committed destination position and manifest for a whole-playlist move.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WholeMoveResult {
+    version: u32,
+    request: Uuid,
+    pub destination_index: usize,
+    pub manifest: PlaylistManifest,
 }
 
 fn conflict(message: &str) -> io::Error {
@@ -258,9 +294,44 @@ impl MoveRequest {
         Ok(self.marker_matches(self.outbox(paths).with_extension("move-rejected"))? && self.rejected(paths)?)
     }
 
+    /// Inspect even terminal requests, which are omitted from pending lists.
+    /// A cancellation is final only after both durable rejection records match.
+    pub(crate) fn state(&self, paths: &CollectionPaths) -> io::Result<MoveState> {
+        self.verify_source_intent(paths)?;
+        let received = self.has_receipt(paths)?;
+        if self.source_completed(paths)? {
+            if !received {
+                return Err(conflict("Move completion has no destination receipt"));
+            }
+            return Ok(MoveState::Completed);
+        }
+        if received {
+            return Ok(MoveState::Received);
+        }
+        let started = self.import_started(paths)?;
+        if self.rejected(paths)? {
+            if started {
+                return Err(conflict("Move has conflicting import and rejection records"));
+            }
+            return Ok(if self.rejection_delivered(paths)? {
+                MoveState::Cancelled
+            } else {
+                MoveState::CancellationRequested
+            });
+        }
+        if started {
+            return Ok(MoveState::ImportStarted);
+        }
+        Ok(if self.cancellation_requested(paths)? { MoveState::CancellationRequested } else { MoveState::Pending })
+    }
+
     // Source owner only. Publishing a cancellation is a request, not a decision.
     pub(crate) fn request_cancel(&self, paths: &CollectionPaths) -> io::Result<bool> {
-        self.verify_source_intent(paths)?;
+        match self.state(paths)? {
+            MoveState::Completed | MoveState::Received | MoveState::ImportStarted => return Ok(false),
+            MoveState::Cancelled => return Ok(true),
+            MoveState::Pending | MoveState::CancellationRequested => {}
+        }
         if self.has_receipt(paths)? || self.import_started(paths)? {
             return Ok(false);
         }
@@ -455,7 +526,147 @@ impl MoveRequest {
         }
         sync_directory(&paths.playlists_dir(self.destination))?;
         sync_directory(&paths.collection_dir(self.destination))?;
+        if matches!(self.target, MoveTarget::Playlist(_)) {
+            let entries = self
+                .snapshot
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| self.selected.contains(&entry.id))
+                .map(|(source_index, entry)| {
+                    let destination_index = disk
+                        .manifest
+                        .entries
+                        .iter()
+                        .position(|actual| actual == entry)
+                        .ok_or_else(|| conflict("Committed move is missing an entry"))?;
+                    Ok((source_index, destination_index, entry.clone()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let result = ItemMoveResult {
+                version: 1,
+                request: self.id,
+                source: self.source,
+                source_playlist: self.snapshot.id,
+                source_revision: self.snapshot.revision,
+                destination: self.destination,
+                destination_playlist: id,
+                destination_revision: disk.manifest.revision,
+                entries,
+            };
+            persist(
+                paths.collection_dir(self.destination),
+                request.with_extension("move-result"),
+                &serde_json::to_vec(&result)?,
+            )?;
+        }
+        if self.target == MoveTarget::Collection && self.whole_move_result(paths)?.is_none() {
+            let destination_index = collection
+                .playlist_order
+                .iter()
+                .position(|&entry| entry == id)
+                .ok_or_else(|| conflict("Move destination not linked"))?;
+            let result =
+                WholeMoveResult { version: 1, request: self.id, destination_index, manifest: disk.manifest.clone() };
+            persist(
+                paths.collection_dir(self.destination),
+                request.with_extension("playlist-move-result"),
+                &serde_json::to_vec(&result)?,
+            )?;
+        }
         persist(paths.collection_dir(self.destination), request.with_extension("move-done"), &bytes)
+    }
+
+    pub(crate) fn whole_move_result(&self, paths: &CollectionPaths) -> io::Result<Option<WholeMoveResult>> {
+        if self.target != MoveTarget::Collection {
+            return Ok(None);
+        }
+        let result: WholeMoveResult = match fs::read(self.inbox(paths).with_extension("playlist-move-result")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut expected = self.snapshot.clone();
+        expected.revision = result.manifest.revision;
+        if result.version != 1
+            || result.request != self.id
+            || result.manifest.revision == 0
+            || result.manifest != expected
+        {
+            return Err(conflict("Invalid whole-playlist move result"));
+        }
+        Ok(Some(result))
+    }
+
+    /// Read the immutable result only after both owners have committed the move.
+    /// Never infer original positions from the current destination playlist.
+    #[allow(dead_code)] // Used by item move compensation in the next step.
+    pub(crate) fn completed_item_move_result(&self, paths: &CollectionPaths) -> io::Result<ItemMoveResult> {
+        if self.state(paths)? != MoveState::Completed {
+            return Err(conflict("The item move has not finished"));
+        }
+        let MoveTarget::Playlist(destination_playlist) = self.target else {
+            return Err(conflict("Expected an item move"));
+        };
+        let result: ItemMoveResult =
+            serde_json::from_slice(&fs::read(self.inbox(paths).with_extension("move-result"))?)?;
+        let expected: Vec<_> =
+            self.snapshot.entries.iter().enumerate().filter(|(_, entry)| self.selected.contains(&entry.id)).collect();
+        if result.version != 1
+            || result.request != self.id
+            || result.source != self.source
+            || result.source_playlist != self.snapshot.id
+            || result.source_revision != self.snapshot.revision
+            || result.destination != self.destination
+            || result.destination_playlist != destination_playlist
+            || result.destination_revision == 0
+            || result.entries.len() != expected.len()
+            || result.entries.iter().zip(expected).any(|((index, _, entry), (i, old))| *index != i || entry != old)
+            || result.entries.windows(2).any(|pair| pair[0].1 >= pair[1].1)
+        {
+            return Err(conflict("Invalid item move result"));
+        }
+        Ok(result)
+    }
+
+    /// Plan restoration without changing either playlist. Surviving original
+    /// entries must still occur in their original relative order; new entries
+    /// are preserved. Missing anchors are allowed, reordered anchors are not.
+    #[allow(dead_code)] // Storage integration follows separately.
+    pub(crate) fn plan_item_move_restore(
+        &self,
+        source_now: &PlaylistManifest,
+        destination_now: &PlaylistManifest,
+    ) -> io::Result<Vec<super::PlaylistEntry>> {
+        self.validate()?;
+        if self.target != MoveTarget::Playlist(destination_now.id) || source_now.id != self.snapshot.id {
+            return Err(conflict("Wrong playlists for item move restoration"));
+        }
+        let selected: std::collections::HashSet<_> = self.selected.iter().copied().collect();
+        if source_now.entries.iter().any(|entry| selected.contains(&entry.id)) {
+            return Err(conflict("The source already contains a moved item"));
+        }
+        let moved: Vec<_> = self.snapshot.entries.iter().filter(|entry| selected.contains(&entry.id)).collect();
+        if moved.iter().any(|entry| !destination_now.entries.iter().any(|live| live == *entry)) {
+            return Err(conflict("The moved items have been modified or removed"));
+        }
+        let original_positions: std::collections::HashMap<_, _> =
+            self.snapshot.entries.iter().enumerate().map(|(index, entry)| (entry.id, index)).collect();
+        let anchors: Vec<_> = source_now.entries.iter().filter_map(|entry| original_positions.get(&entry.id)).collect();
+        if anchors.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(conflict("The original playlist items have been reordered"));
+        }
+        let mut restored = source_now.entries.clone();
+        for entry in moved {
+            let original_index = original_positions[&entry.id];
+            let next =
+                restored.iter().position(|live| original_positions.get(&live.id).is_some_and(|&i| i > original_index));
+            let previous =
+                restored.iter().rposition(|live| original_positions.get(&live.id).is_some_and(|&i| i < original_index));
+            let index = next.or_else(|| previous.map(|i| i + 1)).unwrap_or(restored.len());
+            restored.insert(index, entry.clone());
+        }
+        Ok(restored)
     }
 
     /// Complete an item move under the source collection's exclusive ownership.
@@ -819,17 +1030,22 @@ mod tests {
             MoveRequest::new(source.id, destination.id, MoveTarget::Collection, loaded.manifest.clone(), vec![])
                 .unwrap();
         request.stage(&paths, &loaded).unwrap();
+        assert_eq!(request.state(&paths).unwrap(), MoveState::Pending);
         assert!(request.request_cancel(&paths).unwrap());
+        assert_eq!(request.state(&paths).unwrap(), MoveState::CancellationRequested);
         assert_eq!(requests(&paths, source.id, false).unwrap().len(), 1);
         assert!(request.import_destination(&paths, &mut destination).unwrap().is_none());
         assert!(request.rejected(&paths).unwrap());
+        assert_eq!(request.state(&paths).unwrap(), MoveState::Cancelled);
         assert!(!request.has_receipt(&paths).unwrap());
         assert!(requests(&paths, source.id, false).unwrap().is_empty());
         assert!(requests(&paths, destination.id, true).unwrap().is_empty());
         // Simulate interruption before delivery of the rejection to the source.
         fs::remove_file(request.outbox(&paths).with_extension("move-rejected")).unwrap();
+        assert_eq!(request.state(&paths).unwrap(), MoveState::CancellationRequested);
         assert_eq!(requests(&paths, destination.id, true).unwrap().len(), 1);
         assert!(request.reject(&paths).unwrap());
+        assert_eq!(request.state(&paths).unwrap(), MoveState::Cancelled);
         assert!(requests(&paths, source.id, false).unwrap().is_empty());
         assert!(request.import_destination(&paths, &mut destination).unwrap().is_none());
         assert_eq!(store.load().unwrap().manifest, loaded.manifest);
@@ -840,10 +1056,12 @@ mod tests {
         next.stage(&paths, &loaded).unwrap();
         next.publish(&paths).unwrap();
         next.begin_import(&paths).unwrap();
+        assert_eq!(next.state(&paths).unwrap(), MoveState::ImportStarted);
         assert!(!next.request_cancel(&paths).unwrap());
         assert!(!next.reject(&paths).unwrap());
         assert!(next.import_destination(&paths, &mut destination).unwrap().is_some());
         assert!(next.has_receipt(&paths).unwrap());
+        assert_eq!(next.state(&paths).unwrap(), MoveState::Received);
     }
 
     #[test]
@@ -1005,9 +1223,18 @@ mod tests {
         store.save(&mut target_loaded).unwrap();
         assert!(!request.acknowledged_source_unchanged(&paths).unwrap());
         let imported = request.import_destination(&paths, &mut destination).unwrap().unwrap();
-        assert_eq!(imported.manifest.entries, vec![item]);
+        assert_eq!(imported.manifest.entries, vec![item.clone()]);
+        let result_path = request.inbox(&paths).with_extension("move-result");
+        let result_bytes = fs::read(&result_path).unwrap();
+        let result: ItemMoveResult = serde_json::from_slice(&result_bytes).unwrap();
+        assert_eq!(result.request, request.id);
+        assert_eq!(result.source_playlist, source_loaded.manifest.id);
+        assert_eq!(result.destination_playlist, imported.manifest.id);
+        assert_eq!(result.destination_revision, imported.manifest.revision);
+        assert_eq!(result.entries, vec![(0, 0, item.clone())]);
         assert_eq!(imported.manifest.revision, target_loaded.manifest.revision);
         assert!(request.import_destination(&paths, &mut destination).unwrap().is_none());
+        assert_eq!(fs::read(&result_path).unwrap(), result_bytes);
         assert!(request.acknowledged_source_unchanged(&paths).unwrap());
         assert_eq!(
             PlaylistStore::new(&paths, source.id, source_loaded.manifest.id).load().unwrap().manifest,
@@ -1045,5 +1272,13 @@ mod tests {
         assert!(request.cleanup_source_items(&paths).unwrap());
         assert!(request.cleanup_source_items(&paths).unwrap());
         assert_eq!(source_store.load().unwrap().manifest, cleaned.manifest);
+        assert_eq!(request.completed_item_move_result(&paths).unwrap(), result);
+        let mut source_now = cleaned.manifest.clone();
+        let extra = PlaylistEntry::new(item.source.clone());
+        source_now.entries.push(extra.clone());
+        assert_eq!(request.plan_item_move_restore(&source_now, &imported.manifest).unwrap(), vec![extra, item]);
+        let mut changed = imported.manifest.clone();
+        changed.entries[0].custom_title = Some("Changed".into());
+        assert!(request.plan_item_move_restore(&source_now, &changed).is_err());
     }
 }

@@ -5,6 +5,7 @@ pub(crate) mod artwork;
 pub(crate) mod cache_roots;
 pub(crate) mod inbox;
 pub(crate) mod maintenance_lock;
+pub(crate) mod replay;
 pub(crate) mod storage;
 // The background Collection panel will consume the summary API in 11A.8c.3b.3.
 #[allow(dead_code)]
@@ -236,6 +237,7 @@ impl PlaylistManifest {
 
 /// Pure path construction; nothing is created on disk until the storage layer
 /// explicitly writes a manifest. User-visible names are never path components.
+#[derive(Clone)]
 pub(crate) struct CollectionPaths {
     root: PathBuf,
 }

@@ -3578,6 +3578,9 @@ impl PlayerView {
         preview: super::thumbnails::Preview,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_library.writable {
             self.osd("Could not set thumbnail - this playlist is open for viewing only.", cx);
             return;
@@ -3633,6 +3636,9 @@ impl PlayerView {
             key.has_selection(&self.settings, item.duration.unwrap_or_default(), item.thumbnail_selection);
         Some(
             M::action("Reset thumbnail", move |this, _, cx| {
+                if this.reject_pending_history_edit(cx) {
+                    return;
+                }
                 if !this.playlist_library.writable {
                     return;
                 }

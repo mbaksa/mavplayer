@@ -20,7 +20,7 @@ use crate::settings::{
 use gpui::{Action, App, Context, Window};
 
 pub const MENUBAR: &[&str] =
-    &["Media", "Playback", "Audio", "Video", "Subtitle", "Management", "Playlist", "Collection", "View", "Help"];
+    &["Media", "Playback", "Audio", "Video", "Subtitle", "Manage", "Playlist", "Collection", "View", "Help"];
 
 /// A menu item that dispatches `a`, showing its current shortcut.
 fn act<A: Action + Clone>(label: &str, a: A) -> M {
@@ -122,7 +122,7 @@ impl PlayerView {
             M::submenu("Audio", self.menu_audio()),
             M::submenu("Video", self.menu_video()),
             M::submenu("Subtitle", self.menu_subtitle()),
-            M::submenu("Management", self.menu_management(cx)),
+            M::submenu("Manage", self.menu_management(cx)),
             M::submenu("Playlist", self.menu_playlist(cx)),
             M::submenu("Collection", self.menu_collection(cx)),
             M::submenu("View", self.menu_view()),

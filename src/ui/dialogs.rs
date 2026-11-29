@@ -241,6 +241,9 @@ impl PlayerView {
 
     /// Plays a whole DVD from the dialog: from its menu, or its main feature.
     fn play_disc_dvd(&mut self, path: String, menus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         self.close_dialog(window, cx);
         if menus {
             self.save_current_position();
@@ -4647,6 +4650,9 @@ impl PlayerView {
                                 )
                             })
                             .on_click(cx.listener(move |this, _, w, cx| {
+                                if this.reject_pending_history_edit(cx) {
+                                    return;
+                                }
                                 this.close_dialog(w, cx);
                                 this.invalidate_untracked_playlist_edit();
                                 this.playlist.clear();
@@ -4731,6 +4737,9 @@ impl PlayerView {
                     "Play CD",
                     true,
                     move |this, _, w, cx| {
+                        if this.reject_pending_history_edit(cx) {
+                            return;
+                        }
                         this.close_dialog(w, cx);
                         this.save_current_position();
                         this.invalidate_untracked_playlist_edit();

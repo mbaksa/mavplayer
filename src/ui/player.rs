@@ -65,12 +65,14 @@ pub(super) enum HistoryUnavailable {
     OrderLocked,
     Storage,
     Destination,
+    Pending,
 }
 
 impl HistoryUnavailable {
     fn message(self, redo: bool) -> &'static str {
         match self {
             Self::ReadOnly => "This collection is read-only",
+            Self::Pending => "Undo or Redo is waiting for confirmation from the other collection",
             Self::Empty => {
                 if redo {
                     "Nothing to redo"
@@ -1452,7 +1454,73 @@ impl PlayerView {
                 self.playlist_library.capture(snapshot, false, false);
                 changed = true;
             }
-            let retry = self.playlist_library.has_pending_copies().unwrap_or(true) || moves.retry || restores.retry;
+            let history_edit = self.playlist_library.last_history_edit();
+            let dispatch_retry = match self.playlist_library.poll_playlist_copy_replays() {
+                Ok((retry, notice)) => {
+                    if notice.is_some() && moves.notice.is_none() {
+                        moves.notice = notice;
+                    }
+                    retry
+                }
+                Err(err) => {
+                    log::warn!("Could not process remote playlist copy history: {err}");
+                    true
+                }
+            };
+            if self.playlist_library.last_history_edit() != history_edit {
+                let removed: Vec<_> = self
+                    .parked_playlist_history
+                    .iter()
+                    .filter(|(id, ..)| self.playlist_library.playlist_index(*id).is_none())
+                    .map(|(id, ..)| *id)
+                    .collect();
+                for id in removed {
+                    self.invalidate_parked_playlist_history(id);
+                }
+                self.enforce_history_budget();
+                self.refresh_trash_records(cx);
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                changed = true;
+            }
+            let replay_retry = match self.playlist_library.poll_remote_replay_transport() {
+                Ok(retry) => retry,
+                Err(err) => {
+                    log::warn!("Could not reconcile remote history messages: {err}");
+                    true
+                }
+            };
+            // Confirm before resuming ordinary transfer work on the next tick.
+            use playlist::session::RemoteHistoryCompletion;
+            match self.playlist_library.poll_remote_history_completion() {
+                Ok(Some(completion)) => {
+                    self.enforce_history_budget();
+                    self.refresh_trash_records(cx);
+                    self.collection_panel.invalidate_media_previews();
+                    self.playlist_previews.invalidate_read_cache();
+                    match completion {
+                        RemoteHistoryCompletion::Committed { redo } => {
+                            self.osd(if redo { "Redid playlist copy" } else { "Undid playlist copy" }, cx);
+                        }
+                        RemoteHistoryCompletion::Rejected { redo, message } => {
+                            self.osd(
+                                format!("Could not {} playlist copy - {message}", if redo { "redo" } else { "undo" }),
+                                cx,
+                            );
+                        }
+                    }
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(err) => log::warn!("Could not confirm remote Undo or Redo: {err}"),
+            }
+            let retry = self.playlist_library.has_pending_copies().unwrap_or(true)
+                || moves.retry
+                || restores.retry
+                || self.playlist_library.has_deferred_restore_undo()
+                || replay_retry
+                || dispatch_retry
+                || self.playlist_library.has_pending_remote_history();
             self.playlist_library.retry_transfers(retry);
             let copied = match copied {
                 Ok(count) => count,
@@ -1545,6 +1613,24 @@ impl PlayerView {
                 }
             } else {
                 self.last_transfer_notice = None;
+            }
+            let global_undo = self.global_history_sequence(false);
+            let was_pending = self.playlist_library.has_deferred_restore_undo();
+            match self.playlist_library.poll_deferred_restore_undo(global_undo) {
+                Ok(true) => {
+                    self.refresh_trash_records(cx);
+                    self.enforce_history_budget();
+                    self.osd("Undid Restore to Collection", cx);
+                    changed = true;
+                }
+                Ok(false) => {
+                    if was_pending && !self.playlist_library.has_deferred_restore_undo() {
+                        self.refresh_trash_records(cx);
+                        self.osd("Undo confirmation finished; review the current history", cx);
+                        changed = true;
+                    }
+                }
+                Err(err) => log::warn!("Could not confirm restoration Undo: {err}"),
             }
         }
         if self.scrub.is_none() {
@@ -2162,6 +2248,9 @@ impl PlayerView {
     }
 
     pub(super) fn remove_playlist_items(&mut self, ids: &[u64], window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let persistent: Vec<_> =
             self.playlist.items.iter().filter(|item| ids.contains(&item.id)).map(|item| item.persistent_id).collect();
         let snapshot = self.playlist_snapshot();
@@ -2239,6 +2328,9 @@ impl PlayerView {
         redo: bool,
         _cx: &App,
     ) -> Result<(), HistoryUnavailable> {
+        if self.playlist_library.has_deferred_restore_undo() || self.playlist_library.has_pending_remote_history() {
+            return Err(HistoryUnavailable::Pending);
+        }
         if !self.playlist_library.writable {
             return Err(HistoryUnavailable::ReadOnly);
         }
@@ -2336,6 +2428,9 @@ impl PlayerView {
     }
 
     pub(super) fn global_history_availability(&self, redo: bool, cx: &App) -> Result<(), HistoryUnavailable> {
+        if self.playlist_library.has_deferred_restore_undo() || self.playlist_library.has_pending_remote_history() {
+            return Err(HistoryUnavailable::Pending);
+        }
         if !self.playlist_library.writable {
             return Err(HistoryUnavailable::ReadOnly);
         }
@@ -2362,6 +2457,10 @@ impl PlayerView {
 
     pub(super) fn replay_global_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() || self.menu.is_some() || self.editing_volume || cx.has_active_drag() {
+            return;
+        }
+        if self.playlist_library.has_deferred_restore_undo() || self.playlist_library.has_pending_remote_history() {
+            self.osd(HistoryUnavailable::Pending.message(redo), cx);
             return;
         }
         if !self.playlist_library.writable {
@@ -2456,6 +2555,71 @@ impl PlayerView {
                 self.discard_active_history_branch(redo);
             }
             self.osd(reason.message(redo), cx);
+            return;
+        }
+        if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_move(redo) {
+            let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
+            match self.playlist_library.replay_direct_remote_move(redo) {
+                Ok(()) => {
+                    self.collection_panel.invalidate_media_previews();
+                    self.playlist_previews.invalidate_read_cache();
+                    self.enforce_history_budget();
+                    self.osd(history_confirmation(&label, redo), cx);
+                }
+                Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
+            }
+            return;
+        }
+        if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_restore(redo) {
+            let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
+            match self.playlist_library.replay_remote_restore(redo) {
+                Ok(()) => {
+                    self.refresh_trash_records(cx);
+                    self.collection_panel.invalidate_media_previews();
+                    self.playlist_previews.invalidate_read_cache();
+                    self.enforce_history_budget();
+                    self.osd(history_confirmation(&label, redo), cx);
+                }
+                Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
+            }
+            return;
+        }
+        if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_item_move(redo) {
+            let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
+            match self.playlist_library.replay_remote_item_move(redo) {
+                Ok(()) => {
+                    self.collection_panel.invalidate_media_previews();
+                    self.playlist_previews.invalidate_read_cache();
+                    self.enforce_history_budget();
+                    self.osd(history_confirmation(&label, redo), cx);
+                }
+                Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
+            }
+            return;
+        }
+        if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_item_copy(redo) {
+            let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
+            match self.playlist_library.replay_remote_item_copy(redo) {
+                Ok(()) => {
+                    self.collection_panel.invalidate_media_previews();
+                    self.playlist_previews.invalidate_read_cache();
+                    self.enforce_history_budget();
+                    self.osd(history_confirmation(&label, redo), cx);
+                }
+                Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
+            }
+            return;
+        }
+        if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_copy(redo) {
+            let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
+            match self.playlist_library.replay_playlist_copy(redo) {
+                Ok(false) => {
+                    self.enforce_history_budget();
+                    self.osd(history_confirmation(&label, redo), cx);
+                }
+                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
+                Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
+            }
             return;
         }
         if scope == HistoryScope::Collection {
@@ -2800,6 +2964,9 @@ impl PlayerView {
     }
 
     pub(super) fn move_playlist_items(&mut self, ids: &[u64], up: bool, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_can_reorder(cx) {
             return;
         }
@@ -2811,6 +2978,9 @@ impl PlayerView {
     }
 
     pub(super) fn drop_playlist_items(&mut self, ids: &[u64], at: usize, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_can_reorder(cx) {
             return;
         }
@@ -2935,6 +3105,19 @@ impl PlayerView {
     }
 
     // ───────────────────────── opening media ─────────────────────────
+
+    /// Content edits must not branch the global history while a remote replay
+    /// owns its next command. Playback and browsing do not use this guard.
+    pub(super) fn reject_pending_history_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.playlist_library.has_pending_remote_history() {
+            return false;
+        }
+        self.osd(
+            "Could not change the collection - Undo or Redo is waiting for confirmation from the other collection.",
+            cx,
+        );
+        true
+    }
 
     pub fn osd(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         if self.settings.osd_messages {
@@ -3110,6 +3293,9 @@ impl PlayerView {
 
     /// The backend automatically routes restoration to an occupied collection.
     pub(super) fn restore_trash_to_collection(&mut self, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         use playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
         use playlist::session::RestoreOutcome;
         let Some(target) = self.trash_destination.clone() else { return };
@@ -3228,6 +3414,7 @@ impl PlayerView {
             self.invalidate_parked_deletion_history(deletion);
             let boundary = self.playlist.invalidate_consumed_deletion_history(deletion);
             self.apply_history_boundary(boundary);
+            self.enforce_history_budget();
             self.collection_panel.invalidate_media_previews();
             self.playlist_previews.invalidate_read_cache();
         }
@@ -3240,6 +3427,9 @@ impl PlayerView {
     }
 
     pub(super) fn cancel_trash_request(&mut self, inbound: bool, operation: uuid::Uuid, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let label = self
             .trash_requests
             .iter()
@@ -3267,6 +3457,9 @@ impl PlayerView {
     }
 
     pub(super) fn purge_trash_batch(&mut self, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let Some(batch) = self.trash_purge_confirmation.take() else { return };
         let mut removed = 0;
         let mut failures = Vec::new();
@@ -3304,6 +3497,9 @@ impl PlayerView {
     }
 
     pub(super) fn expire_trash_records(&mut self, cx: &mut Context<Self>) {
+        if self.playlist_library.has_pending_remote_history() {
+            return;
+        }
         self.trash_purge_confirmation = None;
         let mut removed = Vec::new();
         let result = self.playlist_library.trash_expire(self.settings.trash_retention_days, &mut removed);
@@ -3355,6 +3551,9 @@ impl PlayerView {
         name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let result = self.restore_trash_selection_inner(deletion, selection, destination, whole_playlist, name, cx);
         if result.is_ok() {
             self.probe_playlist(cx);
@@ -3573,6 +3772,9 @@ impl PlayerView {
         target: TrashBatchTarget,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         use playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
         use playlist::session::RestoreOutcome;
         if self.dialog != Some(Dialog::RecycleBin) || !self.playlist_library.writable || batch.is_empty() {
@@ -3845,6 +4047,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if let Some(item) = self.playlist.items.iter().find(|item| item.id == id) {
             if let Err(err) = self.playlist_library.check_title_edit(item.persistent_id) {
                 self.osd(format!("Could not change item title - {err}"), cx);
@@ -3868,6 +4073,9 @@ impl PlayerView {
     }
 
     pub(super) fn toggle_playlist_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let enabled = !self.playlist_library.autosave();
         let snapshot = self.playlist_snapshot();
         match self.playlist_library.change_autosave(snapshot, enabled) {
@@ -3888,6 +4096,9 @@ impl PlayerView {
         autosave: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let Some(index) = self.playlist_library.playlist_index(id) else { return };
         if self.playlist_library.active_playlist_id() == Some(id)
             || autosave == Some(self.playlist_library.slots[index].autosave)
@@ -3917,6 +4128,9 @@ impl PlayerView {
     }
 
     pub(super) fn save_playlist_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_library.writable {
             self.osd("Playlist state is not writable in this window", cx);
             return;
@@ -3933,6 +4147,9 @@ impl PlayerView {
     }
 
     fn prepare_collection_switch(&mut self) -> std::io::Result<()> {
+        if self.playlist_library.has_deferred_restore_undo() || self.playlist_library.has_pending_remote_history() {
+            return Err(std::io::Error::other("Undo or Redo is waiting for confirmation from the other collection"));
+        }
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, true, false);
         if !self.playlist_library.can_leave() {
@@ -3998,6 +4215,9 @@ impl PlayerView {
     }
 
     pub(super) fn promote_collection_workspace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, true, true);
         match self.playlist_library.promote_session(&crate::settings::config_dir(), name) {
@@ -4012,6 +4232,9 @@ impl PlayerView {
     }
 
     pub(super) fn create_collection_workspace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let result = self
             .prepare_collection_switch()
             .and_then(|()| PlaylistLibrary::create_collection(&crate::settings::config_dir(), name));
@@ -4025,6 +4248,9 @@ impl PlayerView {
     }
 
     pub(super) fn rename_collection_workspace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         match self.playlist_library.rename_collection(&crate::settings::config_dir(), name) {
             Ok(()) => self.close_dialog(window, cx),
             Err(err) => self.osd(format!("Could not rename collection: {err}"), cx),
@@ -4032,6 +4258,9 @@ impl PlayerView {
     }
 
     pub(super) fn edit_collection_order(&mut self, delta: Option<isize>, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if let Err(err) = self.playlist_library.edit_collection_index(&crate::settings::config_dir(), delta) {
             self.osd(format!("Could not update collection index: {err}"), cx);
         }
@@ -4039,6 +4268,9 @@ impl PlayerView {
     }
 
     pub(super) fn delete_collection_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let result = self
             .prepare_collection_switch()
             .and_then(|()| self.playlist_library.remove_collection(&crate::settings::config_dir()));
@@ -4127,6 +4359,9 @@ impl PlayerView {
     }
 
     pub(super) fn copy_playlist_items_to(&mut self, target: usize, ids: &[u64], cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
         let indices: Vec<_> = self
             .playlist
@@ -4168,6 +4403,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
         let indices: Vec<_> = self
             .playlist
@@ -4210,6 +4448,9 @@ impl PlayerView {
         ids: &[u64],
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
         let indices: Vec<_> = self
             .playlist
@@ -4229,7 +4470,9 @@ impl PlayerView {
             &self.playlist_snapshot(),
             &indices,
         ) {
-            Ok(copied_ids) => {
+            Ok((request_id, copied_ids)) => {
+                self.playlist_library.record_remote_item_copy(collection, target, request_id);
+                self.enforce_history_budget();
                 self.transfer_playlist_thumbnail_records(
                     self.playlist_library.active_playlist_id(),
                     Some(target),
@@ -4250,6 +4493,9 @@ impl PlayerView {
         ids: &[u64],
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
         let indices: Vec<_> = self
             .playlist
@@ -4267,13 +4513,9 @@ impl PlayerView {
             return;
         }
         let snapshot = self.playlist_snapshot();
-        match self.playlist_library.queue_move(
-            collection,
-            crate::playlist::collections::transfer::MoveTarget::Playlist(target),
-            &snapshot,
-            &indices,
-        ) {
+        match self.playlist_library.queue_item_move_recorded(collection, target, &snapshot, &indices) {
             Ok(()) => {
+                self.enforce_history_budget();
                 // Cache prepopulation is optional and is not a move receipt.
                 // Keep the source records for cancellation and recovery.
                 self.transfer_playlist_thumbnail_records(
@@ -4294,7 +4536,10 @@ impl PlayerView {
         id: crate::playlist::collections::CollectionId,
         cx: &mut Context<Self>,
     ) {
-        let result = PlaylistLibrary::queue_playlist_copy(
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
+        let result = PlaylistLibrary::queue_playlist_copy_with_result(
             &crate::settings::config_dir(),
             id,
             self.playlist_library.name(),
@@ -4302,14 +4547,22 @@ impl PlayerView {
             self.playlist_snapshot(),
         );
         match result {
-            Ok((destination, ids)) => {
+            Ok(result) => {
+                let destination = result.manifest.id;
+                let ids: Vec<_> = result.manifest.entries.iter().map(|entry| entry.id).collect();
+                let history = self.playlist_library.record_remote_copy(&result);
+                self.enforce_history_budget();
                 self.transfer_playlist_thumbnail_records(
                     self.playlist_library.active_playlist_id(),
                     Some(destination),
                     ids.into_iter().enumerate(),
                     cx,
                 );
-                self.osd("Playlist copy queued for the destination collection", cx);
+                if let Err(err) = history {
+                    self.osd(format!("Playlist copy queued, but could not record Undo - {err}"), cx);
+                } else {
+                    self.osd("Playlist copy queued for the destination collection", cx);
+                }
             }
             Err(err) => self.osd(format!("Could not queue playlist copy: {err}"), cx),
         }
@@ -4325,6 +4578,9 @@ impl PlayerView {
         queued: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if self.playlist_library.collection_id() != collection
             || collection == Some(destination)
             || self.playlist_library.active_playlist_id() == Some(source)
@@ -4341,8 +4597,9 @@ impl PlayerView {
         let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(source).cloned() else { return };
         if moving {
             match PlaylistLibrary::open_for_switch(destination) {
-                Ok(mut target) => match self.playlist_library.move_inactive_playlist_to(source, &mut target) {
-                    Ok(name) => {
+                Ok(mut target) => match self.playlist_library.move_inactive_playlist_recorded(source, &mut target) {
+                    Ok(result) => {
+                        let name = result.after.name;
                         self.invalidate_parked_playlist_history(source);
                         self.enforce_history_budget();
                         self.collection_panel.invalidate_media_previews();
@@ -4352,8 +4609,11 @@ impl PlayerView {
                     Err(err) => self.osd(format!("Could not move playlist '{name}' - {err}"), cx),
                 },
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    match self.playlist_library.queue_inactive_playlist_move(source, destination) {
-                        Ok(()) => self.osd(format!("Move requested for playlist '{name}'. The original will remain until the destination confirms the move."), cx),
+                    match self.playlist_library.queue_playlist_move_recorded(source, destination, &snapshot) {
+                        Ok(()) => {
+                            self.enforce_history_budget();
+                            self.osd(format!("Move requested for playlist '{name}'. The original will remain until the destination confirms the move."), cx);
+                        }
                         Err(err) => self.osd(format!("Could not request move of playlist '{name}' - {err}"), cx),
                     }
                 }
@@ -4361,30 +4621,40 @@ impl PlayerView {
             }
         } else {
             let result = if queued {
-                PlaylistLibrary::queue_playlist_copy(
+                PlaylistLibrary::queue_playlist_copy_with_result(
                     &crate::settings::config_dir(),
                     destination,
                     &name,
                     autosave,
                     snapshot.clone(),
                 )
+                .map(|result| {
+                    (
+                        result.manifest.id,
+                        result.manifest.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+                        Some(result),
+                    )
+                })
             } else {
                 PlaylistLibrary::open_for_switch(destination).and_then(|mut target| {
-                    target.copy_playlist(&name, autosave, snapshot.clone())?;
-                    let id = target
-                        .playlist_id_at(target.slots.len() - 1)
-                        .ok_or_else(|| std::io::Error::other("Copied playlist is unavailable"))?;
-                    let ids = target
-                        .playlist_browse_snapshot(id)
-                        .ok_or_else(|| std::io::Error::other("Copied playlist is unavailable"))?
-                        .ids
-                        .clone();
-                    Ok((id, ids))
+                    let result = target.copy_playlist_with_result(&name, autosave, snapshot.clone())?;
+                    Ok((
+                        result.manifest.id,
+                        result.manifest.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+                        Some(result),
+                    ))
                 })
             };
             match result {
-                Ok((id, ids)) => {
+                Ok((id, ids, result)) => {
+                    let history =
+                        result.as_ref().map(|result| self.playlist_library.record_remote_copy(result)).transpose();
+                    self.enforce_history_budget();
                     self.copy_inactive_thumbnail_records(source, id, &snapshot, &ids, cx);
+                    if let Err(err) = history {
+                        self.osd(format!("Copied playlist '{name}', but could not record Undo - {err}"), cx);
+                        return;
+                    }
                     self.osd(
                         if queued {
                             format!("Playlist '{name}' queued for copying")
@@ -4460,29 +4730,38 @@ impl PlayerView {
         id: crate::playlist::collections::CollectionId,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if self.playlist_library.collection_id() == Some(id) {
             return;
         }
         let snapshot = self.playlist_snapshot();
         let result = PlaylistLibrary::open_for_switch(id).and_then(|mut target| {
-            let name =
-                target.copy_playlist(self.playlist_library.name(), self.playlist_library.autosave(), snapshot)?;
-            let destination = target.playlist_id_at(target.slots.len() - 1);
-            let ids = destination
-                .and_then(|id| target.playlist_browse_snapshot(id))
-                .map(|snapshot| snapshot.ids.clone())
-                .unwrap_or_default();
-            Ok((name, destination, ids))
+            let result = target.copy_playlist_with_result(
+                self.playlist_library.name(),
+                self.playlist_library.autosave(),
+                snapshot,
+            )?;
+            let ids: Vec<_> = result.manifest.entries.iter().map(|entry| entry.id).collect();
+            Ok((result, ids))
         });
         match result {
-            Ok((name, destination, ids)) => {
+            Ok((result, ids)) => {
+                let name = result.manifest.name.clone();
+                let destination = Some(result.manifest.id);
+                let history = self.playlist_library.record_remote_copy(&result);
+                self.enforce_history_budget();
                 self.transfer_playlist_thumbnail_records(
                     self.playlist_library.active_playlist_id(),
                     destination,
                     ids.into_iter().enumerate(),
                     cx,
                 );
-                self.osd(format!("Copied playlist: {name}"), cx);
+                match history {
+                    Ok(()) => self.osd(format!("Copied playlist: {name}"), cx),
+                    Err(err) => self.osd(format!("Copied playlist '{name}', but could not record Undo - {err}"), cx),
+                }
             }
             Err(err) => self.osd(format!("Could not confirm playlist copy: {err}"), cx),
         }
@@ -4495,24 +4774,25 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if self.playlist_library.collection_id() == Some(id) {
             return;
         }
         let snapshot = self.playlist_snapshot();
         let source = self.playlist_library.active_playlist_id();
         let result = match PlaylistLibrary::open_for_switch(id) {
-            Ok(mut target) => self.playlist_library.move_playlist_to(&mut target, &snapshot),
+            Ok(mut target) => self.playlist_library.move_playlist_recorded(&mut target, &snapshot),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                match self.playlist_library.queue_move(
-                    id,
-                    crate::playlist::collections::transfer::MoveTarget::Collection,
-                    &snapshot,
-                    &[],
-                ) {
-                    Ok(()) => self.osd(
-                        "Move requested. Switch to another playlist to finish moving this one after it is received.",
-                        cx,
-                    ),
+                match source
+                    .ok_or_else(|| std::io::Error::other("The playlist no longer exists"))
+                    .and_then(|source| self.playlist_library.queue_playlist_move_recorded(source, id, &snapshot))
+                {
+                    Ok(()) => {
+                        self.enforce_history_budget();
+                        self.osd("Move requested. Switch to another playlist to finish moving this one after it is received.", cx);
+                    }
                     Err(err) => self.osd(format!("Could not request the playlist move: {err}"), cx),
                 }
                 cx.notify();
@@ -4521,7 +4801,8 @@ impl PlayerView {
             Err(err) => Err(err),
         };
         match result {
-            Ok(name) => {
+            Ok(result) => {
+                let name = result.after.name;
                 self.stop_after_playlist_save(window, cx);
                 if let Some(source) = source {
                     self.invalidate_parked_playlist_history(source);
@@ -4545,6 +4826,9 @@ impl PlayerView {
     }
 
     pub(super) fn delete_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_library.can_delete() {
             return;
         }
@@ -4586,6 +4870,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if self.playlist_library.collection_id() != collection {
             self.close_dialog(window, cx);
             self.osd("Could not delete playlist - the collection changed", cx);
@@ -4627,6 +4914,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_library.valid_name(&name, rename) {
             self.osd("Choose a unique playlist name", cx);
             return;
@@ -4667,6 +4957,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let parked = self
             .parked_playlist_history
             .iter()
@@ -4688,6 +4981,9 @@ impl PlayerView {
     }
 
     pub(super) fn duplicate_playlist_workspace(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if !self.playlist_library.writable {
             self.osd("Playlist state is not writable in this window", cx);
             return;
@@ -4735,6 +5031,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if self.playlist_library.collection_id() != collection {
             self.osd("Could not duplicate playlist - the collection changed", cx);
             return;
@@ -4939,6 +5238,10 @@ impl PlayerView {
     /// One shared estimated memory budget for active, parked and collection history.
     /// Evict chronological endpoints globally, never whole owners by recency.
     pub(super) fn enforce_history_budget(&mut self) {
+        // Do not evict a command while its outcome is owned by another instance.
+        if self.playlist_library.has_pending_remote_history() {
+            return;
+        }
         self.invalidate_redo_after_new_edit();
         self.prune_unreachable_parked_history();
         let budget = playlist::HISTORY_BUDGET_BYTES;
@@ -5249,6 +5552,9 @@ impl PlayerView {
     }
 
     pub fn open_sources(&mut self, sources: Vec<MediaSource>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if sources.is_empty() {
             self.osd("No playable files found", cx);
             return;
@@ -5271,6 +5577,9 @@ impl PlayerView {
 
     /// Media sent by another launch while this window is open.
     pub fn open_remote(&mut self, req: crate::instance::Request, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         use crate::settings::RunningMode;
         self.show_window(window, cx);
         if req.sources.is_empty() {
@@ -5305,6 +5614,9 @@ impl PlayerView {
     /// Inserts into the playlist before index `at` without interrupting
     /// playback (starts playing if nothing is).
     pub fn enqueue_at(&mut self, at: usize, sources: Vec<MediaSource>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if sources.is_empty() {
             return;
         }
@@ -5519,6 +5831,9 @@ impl PlayerView {
         id: playlist::collections::PlaylistId,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         if self.playlist_library.collection_id() != collection || self.playlist_library.active_playlist_id() == Some(id)
         {
             self.osd("Could not clear playlist - the playlist or collection changed", cx);
@@ -5596,6 +5911,9 @@ impl PlayerView {
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
+                    if v.reject_pending_history_edit(cx) {
+                        return;
+                    }
                     if v.playlist_library.collection_id() != collection
                         || v.playlist_library.active_playlist_id() == Some(id)
                     {
@@ -5778,6 +6096,9 @@ impl PlayerView {
             self.osd("This build of MavPlayer can't show DVD menus", cx);
             return;
         }
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         self.save_current_position();
         let src = MediaSource::Dvd { path, title: 0, angle: 1 };
         if let Some(i) = self.playlist.current {
@@ -5861,6 +6182,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let sources: Vec<MediaSource> =
             toc.tracks.iter().map(|t| MediaSource::Cd { device: device.clone(), track: t.number }).collect();
         if sources.is_empty() {
@@ -5890,6 +6214,9 @@ impl PlayerView {
     }
 
     pub fn play_dvd_title(&mut self, path: String, title: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_pending_history_edit(cx) {
+            return;
+        }
         let src = MediaSource::Dvd { path, title, angle: 1 };
         let idx = self.playlist.current.filter(|&i| matches!(self.playlist.items[i].source, MediaSource::Dvd { .. }));
         match idx {

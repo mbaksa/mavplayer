@@ -13,6 +13,114 @@ pub(crate) fn enqueue(paths: &CollectionPaths, target: CollectionId, manifest: &
     write_atomic(&inbox.join(format!("{}.json", manifest.id)), &serde_json::to_vec(manifest)?)
 }
 
+/// Result of a whole-playlist copy, separate from the immutable request receipt.
+/// The request ID is the freshly allocated destination playlist ID.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CopyResult {
+    version: u32,
+    pub(crate) destination: CollectionId,
+    pub(crate) manifest: PlaylistManifest,
+}
+
+impl CopyResult {
+    pub(crate) fn new(destination: CollectionId, manifest: PlaylistManifest) -> Self {
+        Self { version: 1, destination, manifest }
+    }
+}
+
+pub(crate) fn read_copy_result(
+    paths: &CollectionPaths,
+    destination: CollectionId,
+    id: super::PlaylistId,
+) -> io::Result<CopyResult> {
+    let path = paths.collection_dir(destination).join("inbox").join(format!("{id}.copy-result"));
+    let result: CopyResult = serde_json::from_slice(&fs::read(path)?)?;
+    if result.version != 1
+        || result.destination != destination
+        || result.manifest.id != id
+        || result.manifest.revision == 0
+    {
+        return Err(io::Error::other("Invalid committed copy result"));
+    }
+    result.manifest.validate().map_err(io::Error::other)?;
+    Ok(result)
+}
+
+fn persist_copy_result(
+    path: &std::path::Path,
+    destination: CollectionId,
+    manifest: &PlaylistManifest,
+) -> io::Result<()> {
+    let result = CopyResult::new(destination, manifest.clone());
+    let bytes = serde_json::to_vec(&result)?;
+    match fs::read(path) {
+        Ok(previous) if previous == bytes => Ok(()),
+        Ok(_) => Err(io::Error::other("Copy result conflicts with existing receipt")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => write_atomic(path, &bytes),
+        Err(err) => Err(err),
+    }
+}
+
+/// Outcome of an attempt to cancel a queued whole-playlist copy.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CopyCancellation {
+    Cancelled,
+    ImportStarted,
+    Missing,
+}
+
+/// The caller must own the destination collection exclusively and pass its
+/// current manifest. Never cancel by unlinking a request from another window.
+/// A cancelled request is retained as a durable tombstone; it is not a copy
+/// completion receipt. Redo must use a separate, explicitly authorized request.
+#[allow(dead_code)] // Global history dispatch is added in the next step.
+pub(crate) fn cancel_pending_copy(
+    paths: &CollectionPaths,
+    collection: &CollectionManifest,
+    id: super::PlaylistId,
+) -> io::Result<CopyCancellation> {
+    let inbox = paths.collection_dir(collection.id).join("inbox");
+    let request = inbox.join(format!("{id}.json"));
+    let cancelled = request.with_extension("copy-cancelled");
+    if request.with_extension("done").try_exists()?
+        || request.with_extension("copy-result").try_exists()?
+        || collection.playlist_order.contains(&id)
+    {
+        return Ok(CopyCancellation::ImportStarted);
+    }
+    // Recover a partial playlist write before deciding whether cancellation
+    // is safe. Once storage has begun, leave completion to the normal importer.
+    let store = PlaylistStore::new(paths, collection.id, id);
+    if store.recover()?
+        || paths.playlist_manifest(collection.id, id).try_exists()?
+        || paths.playlist_m3u8(collection.id, id).try_exists()?
+    {
+        return Ok(CopyCancellation::ImportStarted);
+    }
+    let bytes = match fs::read(&request) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(if cancelled.try_exists()? { CopyCancellation::Cancelled } else { CopyCancellation::Missing });
+        }
+        Err(err) => return Err(err),
+    };
+    let manifest: PlaylistManifest = serde_json::from_slice(&bytes)?;
+    manifest.validate().map_err(io::Error::other)?;
+    if manifest.id != id || manifest.revision != 0 {
+        return Err(io::Error::other("Invalid pending playlist copy"));
+    }
+    if cancelled.try_exists()? {
+        if fs::read(&cancelled)? != bytes {
+            return Err(io::Error::other("Copy request conflicts with cancellation receipt"));
+        }
+        fs::remove_file(&request)?;
+    } else {
+        fs::rename(&request, &cancelled)?;
+    }
+    sync_directory(&inbox)?;
+    Ok(CopyCancellation::Cancelled)
+}
+
 /// Must be called under the destination's exclusive lock, before loading slots.
 /// The freshly allocated playlist ID doubles as the request's idempotency key.
 pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut CollectionManifest) -> io::Result<()> {
@@ -51,6 +159,22 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
                 continue;
             }
         };
+        let cancelled = path.with_extension("copy-cancelled");
+        if cancelled.try_exists()? {
+            if fs::read(&cancelled)? != fs::read(&path)?
+                || path.with_extension("done").try_exists()?
+                || path.with_extension("copy-result").try_exists()?
+                || collection.playlist_order.contains(&manifest.id)
+                || paths.playlist_manifest(collection.id, manifest.id).try_exists()?
+                || paths.playlist_m3u8(collection.id, manifest.id).try_exists()?
+            {
+                return Err(io::Error::other("Copy request conflicts with cancellation receipt"));
+            }
+            // A replay of an already cancelled request must not create a copy.
+            fs::remove_file(&path)?;
+            sync_directory(&inbox)?;
+            continue;
+        }
         let receipt = path.with_extension("done");
         if receipt.try_exists()? {
             // A previously completed request must never be imported again.
@@ -87,7 +211,7 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
                 return Err(io::Error::other("Import request conflicts with existing playlist"));
             }
         } else {
-            store.create(manifest.clone())?;
+            manifest = store.create(manifest)?.manifest;
         }
         if !already_linked {
             let mut next = collection.clone();
@@ -95,6 +219,9 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
             write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec_pretty(&next)?)?;
             *collection = next;
         }
+        // Publish the actual committed result before acknowledging the request.
+        // Unlike the original request, this includes the resolved name and revision.
+        persist_copy_result(&path.with_extension("copy-result"), collection.id, &manifest)?;
         // Keep a durable receipt, even if the user later deletes the playlist.
         fs::rename(&path, &receipt)?;
         sync_directory(&inbox)?;
@@ -109,12 +236,70 @@ struct ItemRequest {
     entries: Vec<super::PlaylistEntry>,
 }
 
+/// A committed item copy, identified by the request filename rather than
+/// the destination playlist or its mutable row indices.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ItemCopyResult {
+    version: u32,
+    pub(crate) request: uuid::Uuid,
+    pub(crate) destination: CollectionId,
+    pub(crate) playlist: super::PlaylistId,
+    pub(crate) revision: u64,
+    pub(crate) entries: Vec<(usize, super::PlaylistEntry)>,
+}
+
+fn persist_item_copy_result(
+    path: &std::path::Path,
+    request: uuid::Uuid,
+    destination: CollectionId,
+    manifest: &PlaylistManifest,
+    entries: &[super::PlaylistEntry],
+) -> io::Result<()> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let previous: ItemCopyResult = serde_json::from_slice(&bytes)?;
+            if previous.version != 1
+                || previous.request != request
+                || previous.destination != destination
+                || previous.playlist != manifest.id
+                || !previous.entries.iter().map(|(_, entry)| entry).eq(entries.iter())
+            {
+                return Err(io::Error::other("Item copy result conflicts with request"));
+            }
+            // Preserve the original observed positions on retry.
+            return Ok(());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let positions = entries
+        .iter()
+        .map(|entry| {
+            manifest
+                .entries
+                .iter()
+                .position(|actual| actual == entry)
+                .map(|index| (index, entry.clone()))
+                .ok_or_else(|| io::Error::other("Committed item copy is missing an entry"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let result = ItemCopyResult {
+        version: 1,
+        request,
+        destination,
+        playlist: manifest.id,
+        revision: manifest.revision,
+        entries: positions,
+    };
+    write_atomic(path, &serde_json::to_vec(&result)?)
+}
+
 pub(crate) fn enqueue_items(
     paths: &CollectionPaths,
     collection: CollectionId,
     target: super::PlaylistId,
     entries: Vec<super::PlaylistEntry>,
-) -> io::Result<()> {
+) -> io::Result<uuid::Uuid> {
     let mut check = PlaylistManifest::new("Inbox items".into());
     check.entries = entries.clone();
     check.validate().map_err(io::Error::other)?;
@@ -124,7 +309,87 @@ pub(crate) fn enqueue_items(
     fs::create_dir_all(&inbox)?;
     sync_directory(&root)?;
     let request = ItemRequest { version: 1, target, entries };
-    write_atomic(&inbox.join(format!("{}.items", uuid::Uuid::new_v4())), &serde_json::to_vec(&request)?)
+    let id = uuid::Uuid::new_v4();
+    write_atomic(&inbox.join(format!("{id}.items")), &serde_json::to_vec(&request)?)?;
+    Ok(id)
+}
+
+/// Only the exclusive destination owner may cancel or requeue a request.
+pub(crate) fn cancel_item_copy(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    target: super::PlaylistId,
+    id: uuid::Uuid,
+) -> io::Result<CopyCancellation> {
+    let path = paths.collection_dir(collection).join("inbox").join(format!("{id}.items"));
+    let cancelled = path.with_extension("items-cancelled");
+    if path.with_extension("items-result").try_exists()? || path.with_extension("items-done").try_exists()? {
+        return Ok(CopyCancellation::ImportStarted);
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(if cancelled.try_exists()? { CopyCancellation::Cancelled } else { CopyCancellation::Missing });
+        }
+        Err(err) => return Err(err),
+    };
+    let request: ItemRequest = serde_json::from_slice(&bytes)?;
+    if request.version != 1 || request.target != target || request.entries.is_empty() {
+        return Err(io::Error::other("Invalid item copy request"));
+    }
+    let store = PlaylistStore::new(paths, collection, target);
+    store.recover()?;
+    let loaded = store.load()?;
+    if loaded.externally_edited {
+        return Err(io::Error::other("Destination playlist changed on disk"));
+    }
+    if request.entries.iter().any(|entry| loaded.manifest.entries.iter().any(|live| live.id == entry.id)) {
+        return Ok(CopyCancellation::ImportStarted);
+    }
+    if cancelled.try_exists()? {
+        if fs::read(&cancelled)? != bytes {
+            return Err(io::Error::other("Item cancellation conflicts with request"));
+        }
+        fs::remove_file(&path)?;
+    } else {
+        fs::rename(&path, &cancelled)?;
+    }
+    sync_directory(path.parent().unwrap())?;
+    Ok(CopyCancellation::Cancelled)
+}
+
+pub(crate) fn requeue_cancelled_items(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    target: super::PlaylistId,
+    id: uuid::Uuid,
+) -> io::Result<uuid::Uuid> {
+    let path = paths.collection_dir(collection).join("inbox").join(format!("{id}.items-cancelled"));
+    let request: ItemRequest = serde_json::from_slice(&fs::read(path)?)?;
+    if request.version != 1 || request.target != target || request.entries.is_empty() {
+        return Err(io::Error::other("Invalid cancelled item copy"));
+    }
+    enqueue_items(paths, collection, target, request.entries)
+}
+
+pub(crate) fn read_item_copy_result(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    target: super::PlaylistId,
+    id: uuid::Uuid,
+) -> io::Result<ItemCopyResult> {
+    let path = paths.collection_dir(collection).join("inbox").join(format!("{id}.items-result"));
+    let result: ItemCopyResult = serde_json::from_slice(&fs::read(path)?)?;
+    if result.version != 1
+        || result.request != id
+        || result.destination != collection
+        || result.playlist != target
+        || result.revision == 0
+        || result.entries.is_empty()
+    {
+        return Err(io::Error::other("Invalid item copy result"));
+    }
+    Ok(result)
 }
 
 /// The owner supplies eligible slots and receives the committed manifest before
@@ -152,6 +417,15 @@ pub(crate) fn import_items(
     let mut count = 0;
     for path in requests {
         let bytes = fs::read(&path)?;
+        let cancelled = path.with_extension("items-cancelled");
+        if cancelled.try_exists()? {
+            if fs::read(&cancelled)? != bytes {
+                return Err(io::Error::other("Item request conflicts with cancellation"));
+            }
+            fs::remove_file(&path)?;
+            sync_directory(&inbox)?;
+            continue;
+        }
         let receipt = path.with_extension("items-done");
         if receipt.try_exists()? {
             if fs::read(&receipt)? != bytes {
@@ -162,6 +436,11 @@ pub(crate) fn import_items(
             continue;
         }
         let Ok(request) = serde_json::from_slice::<ItemRequest>(&bytes) else { continue };
+        let Some(request_id) =
+            path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| uuid::Uuid::parse_str(stem).ok())
+        else {
+            continue;
+        };
         let mut check = PlaylistManifest::new("Inbox items".into());
         check.entries = request.entries.clone();
         if request.version != 1
@@ -183,16 +462,26 @@ pub(crate) fn import_items(
         let existing: std::collections::HashMap<_, _> = loaded.manifest.entries.iter().map(|e| (e.id, e)).collect();
         let present = request.entries.iter().filter(|e| existing.contains_key(&e.id)).count();
         if present == 0 {
-            loaded.manifest.entries.extend(request.entries);
+            loaded.manifest.entries.extend(request.entries.iter().cloned());
             store.save(&mut loaded)?;
         } else if present != request.entries.len()
             || request.entries.iter().any(|e| existing.get(&e.id).copied() != Some(e))
         {
             return Err(io::Error::other("Item import conflicts with existing entries"));
         }
+        // Notify the owner of the durable change even if writing the receipt
+        // fails, so a retry does not operate on a stale in-memory slot.
+        let result = persist_item_copy_result(
+            &path.with_extension("items-result"),
+            request_id,
+            collection.id,
+            &loaded.manifest,
+            &request.entries,
+        );
+        committed(loaded);
+        result?;
         fs::rename(&path, &receipt)?;
         sync_directory(&inbox)?;
-        committed(loaded);
         count += 1;
     }
     Ok(count)
@@ -301,4 +590,54 @@ pub(super) fn protect_cache_request(
         protection.playlists.insert(manifest.id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_copy_cancellation_prevents_reimport() {
+        let root = std::env::temp_dir().join(format!("mavplayer-copy-cancel-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut collection = CollectionManifest::new("Destination".into());
+        let manifest = PlaylistManifest::new("Music".into());
+        let id = manifest.id;
+        assert_eq!(cancel_pending_copy(&paths, &collection, id).unwrap(), CopyCancellation::Missing);
+        enqueue(&paths, collection.id, &manifest).unwrap();
+        assert_eq!(cancel_pending_copy(&paths, &collection, id).unwrap(), CopyCancellation::Cancelled);
+        assert_eq!(cancel_pending_copy(&paths, &collection, id).unwrap(), CopyCancellation::Cancelled);
+        // Simulate publication of the identical request after cancellation.
+        enqueue(&paths, collection.id, &manifest).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        assert!(collection.playlist_order.is_empty());
+        assert!(!paths.playlist_manifest(collection.id, id).exists());
+        let inbox = paths.collection_dir(collection.id).join("inbox");
+        assert!(inbox.join(format!("{id}.copy-cancelled")).exists());
+        // A copy already committed or acknowledged cannot be cancelled.
+        let other = PlaylistManifest::new("Other".into());
+        enqueue(&paths, collection.id, &other).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        assert_eq!(cancel_pending_copy(&paths, &collection, other.id).unwrap(), CopyCancellation::ImportStarted);
+        assert_eq!(collection.playlist_order, vec![other.id]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_result_is_immutable_and_records_committed_name() {
+        let root = std::env::temp_dir().join(format!("mavplayer-copy-result-{}", uuid::Uuid::new_v4()));
+        let path = root.join("request.copy-result");
+        let destination = CollectionId::new();
+        let mut manifest = PlaylistManifest::new("Music 2".into());
+        manifest.revision = 1;
+        persist_copy_result(&path, destination, &manifest).unwrap();
+        persist_copy_result(&path, destination, &manifest).unwrap();
+        let result: CopyResult = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(result.destination, destination);
+        assert_eq!(result.manifest, manifest);
+        manifest.name = "Music 3".into();
+        assert!(persist_copy_result(&path, destination, &manifest).is_err());
+        assert_eq!(serde_json::from_slice::<CopyResult>(&fs::read(&path).unwrap()).unwrap(), result);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
