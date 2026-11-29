@@ -528,7 +528,135 @@ fn expired_history_boundary(
     }
 }
 
+fn reconcile_draft_history(
+    undo: &mut std::collections::VecDeque<ReorderCommand>,
+    redo: &mut Vec<ReorderCommand>,
+    current: &[(u64, collections::PlaylistItemId)],
+    record: Option<&collections::trash::TrashRecord>,
+) -> HistoryBoundary {
+    let is_draft = |c: &ReorderCommand| !c.addition && !c.restoration && !c.removed.is_empty() && c.deletion.is_none();
+    let count = undo.iter().filter(|c| is_draft(c)).count();
+    if count == 0 && !redo.iter().any(is_draft) {
+        return HistoryBoundary::default();
+    }
+    let matched = record.and_then(|record| {
+        if count == 0 || !redo.is_empty() {
+            return None;
+        }
+        let commands: Vec<_> = undo.iter().skip(undo.len() - count).collect();
+        if !commands.iter().all(|c| is_draft(c)) {
+            return None;
+        }
+        let collections::trash::TrashContent::Items { before, removed } = &record.content else {
+            return None;
+        };
+        let ids: std::collections::HashMap<_, _> = current
+            .iter()
+            .copied()
+            .chain(commands.iter().flat_map(|c| c.removed.iter().map(|item| (item.id, item.persistent_id))))
+            .collect();
+        if !commands.first()?.before.iter().map(|id| ids.get(id).copied()).eq(before.entries.iter().map(|e| Some(e.id)))
+            || !commands.last()?.after.iter().copied().eq(current.iter().map(|(id, _)| *id))
+            || commands.windows(2).any(|pair| pair[0].after != pair[1].before)
+        {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        for command in commands {
+            let runtime: HashSet<_> = command.removed.iter().map(|item| item.id).collect();
+            if !command.before.iter().filter(|id| !runtime.contains(id)).copied().eq(command.after.iter().copied()) {
+                return None;
+            }
+            for item in &command.removed {
+                if !seen.insert(item.persistent_id)
+                    || !removed.contains(&item.persistent_id)
+                    || !before.entries.iter().any(|e| {
+                        e.id == item.persistent_id
+                            && e.source == item.source
+                            && e.custom_title == item.custom_title
+                            && e.thumbnail_selection == item.thumbnail_selection
+                    })
+                {
+                    return None;
+                }
+            }
+        }
+        if seen.len() != removed.len() {
+            return None;
+        }
+        Some(record.id)
+    });
+    if let Some(id) = matched {
+        for command in undo.iter_mut().rev().take(count) {
+            command.deletion = Some(id);
+        }
+        HistoryBoundary::default()
+    } else {
+        let boundary = HistoryBoundary {
+            undo: undo.back().map(|command| command.sequence),
+            redo: redo.last().map(|command| command.sequence),
+        };
+        *undo = Default::default();
+        *redo = Vec::new();
+        boundary
+    }
+}
+
 impl ParkedPlaylistHistory {
+    pub(crate) fn reconcile_saved_draft_deletion(
+        &mut self,
+        record: Option<&collections::trash::TrashRecord>,
+    ) -> HistoryBoundary {
+        let boundary = reconcile_draft_history(&mut self.undo, &mut self.redo, &self.ids, record);
+        self.draft_deleted = None;
+        boundary
+    }
+
+    /// Append a name-only edit without constructing a live playlist or remapping its runtime IDs.
+    pub(crate) fn with_recorded_rename(
+        history: Option<&Self>,
+        ids: &[collections::PlaylistItemId],
+        draft_context: Option<&[collections::PlaylistItemId]>,
+        change: PlaylistRenameHistory,
+    ) -> Option<(Self, u64)> {
+        let mut next = match history {
+            Some(history) => {
+                if !history.ids.iter().map(|(_, id)| *id).eq(ids.iter().copied())
+                    || !history.matches_draft_context(draft_context)
+                {
+                    return None;
+                }
+                history.clone()
+            }
+            None => Self {
+                ids: ids.iter().enumerate().map(|(i, id)| (i as u64 + 1, *id)).collect(),
+                draft_deleted: None,
+                undo: Default::default(),
+                redo: Vec::new(),
+            },
+        };
+        let order: Vec<_> = next.ids.iter().map(|(id, _)| *id).collect();
+        let sequence = next_history_sequence();
+        next.undo.push_back(ReorderCommand {
+            sequence,
+            addition: false,
+            rename: Some(change),
+            title: None,
+            whole_restore: None,
+            inactive_restore: None,
+            before: order.clone(),
+            after: order,
+            removed: Vec::new(),
+            deletion: None,
+            restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
+        });
+        next.clear_redo_history();
+        Some((next, sequence))
+    }
+
     pub(crate) fn clear_redo_history(&mut self) {
         self.redo = Vec::new();
         if !self.undo.iter().any(|c| !c.addition && !c.restoration && !c.removed.is_empty() && c.deletion.is_none()) {
@@ -1328,83 +1456,13 @@ impl Playlist {
         &mut self,
         record: Option<&collections::trash::TrashRecord>,
     ) -> HistoryBoundary {
-        let is_draft =
-            |c: &ReorderCommand| !c.addition && !c.restoration && !c.removed.is_empty() && c.deletion.is_none();
-        let count = self.undo_order.iter().filter(|c| is_draft(c)).count();
-        if count == 0 && !self.redo_order.iter().any(is_draft) {
-            return HistoryBoundary::default();
-        }
-        let matched = record.and_then(|record| {
-            if count == 0 || !self.redo_order.is_empty() {
-                return None;
-            }
-            let commands: Vec<_> = self.undo_order.iter().skip(self.undo_order.len() - count).collect();
-            if !commands.iter().all(|c| is_draft(c)) {
-                return None;
-            }
-            let collections::trash::TrashContent::Items { before, removed } = &record.content else {
-                return None;
-            };
-            let ids: std::collections::HashMap<_, _> = self
-                .items
-                .iter()
-                .chain(commands.iter().flat_map(|c| c.removed.iter()))
-                .map(|item| (item.id, item.persistent_id))
-                .collect();
-            if !commands
-                .first()?
-                .before
-                .iter()
-                .map(|id| ids.get(id).copied())
-                .eq(before.entries.iter().map(|e| Some(e.id)))
-                || !commands.last()?.after.iter().copied().eq(self.items.iter().map(|item| item.id))
-                || commands.windows(2).any(|pair| pair[0].after != pair[1].before)
-            {
-                return None;
-            }
-            let mut seen = HashSet::new();
-            for command in commands {
-                let runtime: HashSet<_> = command.removed.iter().map(|item| item.id).collect();
-                if !command.before.iter().filter(|id| !runtime.contains(id)).copied().eq(command.after.iter().copied())
-                {
-                    return None;
-                }
-                for item in &command.removed {
-                    if !seen.insert(item.persistent_id)
-                        || !removed.contains(&item.persistent_id)
-                        || !before.entries.iter().any(|e| {
-                            e.id == item.persistent_id
-                                && e.source == item.source
-                                && e.custom_title == item.custom_title
-                                && e.thumbnail_selection == item.thumbnail_selection
-                        })
-                    {
-                        return None;
-                    }
-                }
-            }
-            if seen.len() != removed.len() {
-                return None;
-            }
-            Some(record.id)
-        });
-        if let Some(id) = matched {
-            for command in self.undo_order.iter_mut().rev().take(count) {
-                command.deletion = Some(id);
-            }
-            HistoryBoundary::default()
-        } else {
-            let boundary = HistoryBoundary {
-                undo: self.undo_order.back().map(|command| command.sequence),
-                redo: self.redo_order.last().map(|command| command.sequence),
-            };
-            self.clear_draft_delete_history();
-            boundary
-        }
+        let current: Vec<_> = self.items.iter().map(|item| (item.id, item.persistent_id)).collect();
+        reconcile_draft_history(&mut self.undo_order, &mut self.redo_order, &current, record)
     }
 
     // Saving can consolidate draft deletions into a new Trash record. Keep
     // durable commands intact unless a draft deletion makes the chain unsafe.
+    #[cfg(test)]
     pub(crate) fn clear_draft_delete_history(&mut self) {
         if self.undo_order.iter().chain(self.redo_order.iter()).any(|command| {
             !command.addition && !command.restoration && !command.removed.is_empty() && command.deletion.is_none()

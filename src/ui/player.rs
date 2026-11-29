@@ -1417,6 +1417,20 @@ impl PlayerView {
             } else {
                 Ok(())
             };
+            if moves.finished > 0 {
+                let removed: Vec<_> = self
+                    .parked_playlist_history
+                    .iter()
+                    .filter(|(id, ..)| self.playlist_library.playlist_index(*id).is_none())
+                    .map(|(id, ..)| *id)
+                    .collect();
+                for id in removed {
+                    self.invalidate_parked_playlist_history(id);
+                }
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+            }
             if !moves.active_added.is_empty() {
                 self.append_inbox_items(std::mem::take(&mut moves.active_added), cx);
                 changed = true;
@@ -1610,7 +1624,7 @@ impl PlayerView {
                 _ => None,
             });
             // Do not hold the playback-state mutex while walking the playlist.
-            let paths: std::collections::HashSet<&Path> = self
+            let mut paths: std::collections::HashSet<&Path> = self
                 .playlist
                 .items
                 .iter()
@@ -1619,6 +1633,22 @@ impl PlayerView {
                     _ => None,
                 })
                 .collect();
+            // Explicit generation also targets inactive working playlists.
+            for index in 0..self.playlist_library.slots.len() {
+                if index == self.playlist_library.active {
+                    continue;
+                }
+                if let Some(snapshot) = self
+                    .playlist_library
+                    .playlist_id_at(index)
+                    .and_then(|id| self.playlist_library.playlist_browse_snapshot(id))
+                {
+                    paths.extend(snapshot.sources.iter().filter_map(|source| match source {
+                        MediaSource::File(path) => Some(path.as_path()),
+                        _ => None,
+                    }));
+                }
+            }
             let keep = |path: &Path| current.as_deref() == Some(path) || paths.contains(path);
             waveform_changed =
                 self.playlist_previews.retain_generation(keep) | self.thumbnails.waveform.retain_generation(keep);
@@ -1734,6 +1764,63 @@ impl PlayerView {
                 self.playlist_previews.generate_missing(path, selected_stream);
             } else {
                 self.playlist_previews.regenerate(path, selected_stream);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Queue source-cache generation without activating the target workspace.
+    pub(super) fn generate_inactive_playlist_assets(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        waveform: bool,
+        single: bool,
+        missing_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection {
+            return;
+        }
+        if self.playlist_library.active_playlist_id() == Some(id) {
+            if waveform {
+                self.generate_playlist_waveforms(None, missing_only, cx);
+            } else if single {
+                self.generate_playlist_representatives(None, cx);
+            } else {
+                self.generate_playlist_items(None, missing_only, cx);
+            }
+            return;
+        }
+        if (waveform && !self.settings.timeline_waveform)
+            || (!waveform && !single && !self.settings.timeline_thumbnails)
+        {
+            return;
+        }
+        let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(id) else {
+            return;
+        };
+        let cfg = self.engine_config();
+        let jobs: Vec<_> = snapshot
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let MediaSource::File(path) = source else { return None };
+                let cached = engine::probe::cached_playlist(source, &cfg);
+                let stream = cached.as_ref().and_then(|p| if waveform { p.audio_stream } else { p.video_stream });
+                if cached.as_ref().is_some_and(|p| p.duration > 0.0) && stream.is_none() {
+                    return None;
+                }
+                Some((path.clone(), stream))
+            })
+            .collect();
+        for (path, stream) in jobs {
+            if waveform {
+                self.thumbnails.waveform.enqueue(path, stream, &self.settings, !missing_only);
+            } else if single {
+                self.playlist_previews.generate_representative(path, stream);
+            } else {
+                self.playlist_previews.generate_missing(path, stream);
             }
         }
         cx.notify();
@@ -3717,6 +3804,40 @@ impl PlayerView {
         cx.notify();
     }
 
+    pub(super) fn save_inactive_playlist_workspace(
+        &mut self,
+        id: playlist::collections::PlaylistId,
+        autosave: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.playlist_library.playlist_index(id) else { return };
+        if self.playlist_library.active_playlist_id() == Some(id)
+            || autosave == Some(self.playlist_library.slots[index].autosave)
+        {
+            return;
+        }
+        match self.playlist_library.save_inactive_workspace(id, autosave) {
+            Ok(record) => {
+                if autosave != Some(false) {
+                    let mut boundary = playlist::HistoryBoundary::default();
+                    if let Some((_, _, _, history)) =
+                        self.parked_playlist_history.iter_mut().find(|(owner, ..)| *owner == id)
+                    {
+                        boundary = history.reconcile_saved_draft_deletion(record.as_ref());
+                    }
+                    self.apply_history_boundary(boundary);
+                }
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                if autosave.is_none() {
+                    self.osd("Playlist state saved", cx);
+                }
+            }
+            Err(err) => self.osd(format!("Could not save playlist state - {err}"), cx),
+        }
+        cx.notify();
+    }
+
     pub(super) fn save_playlist_workspace(&mut self, cx: &mut Context<Self>) {
         if !self.playlist_library.writable {
             self.osd("Playlist state is not writable in this window", cx);
@@ -4117,6 +4238,145 @@ impl PlayerView {
         cx.notify();
     }
 
+    pub(super) fn transfer_inactive_playlist(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        source: playlist::collections::PlaylistId,
+        destination: playlist::collections::CollectionId,
+        moving: bool,
+        queued: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection
+            || collection == Some(destination)
+            || self.playlist_library.active_playlist_id() == Some(source)
+        {
+            self.osd("Could not transfer playlist - the source selection changed", cx);
+            return;
+        }
+        let Some(index) = self.playlist_library.playlist_index(source) else {
+            self.osd("Could not transfer playlist - it no longer exists", cx);
+            return;
+        };
+        let name = self.playlist_library.slots[index].name.clone();
+        let autosave = self.playlist_library.slots[index].autosave;
+        let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(source).cloned() else { return };
+        if moving {
+            match PlaylistLibrary::open_for_switch(destination) {
+                Ok(mut target) => match self.playlist_library.move_inactive_playlist_to(source, &mut target) {
+                    Ok(name) => {
+                        self.invalidate_parked_playlist_history(source);
+                        self.enforce_history_budget();
+                        self.collection_panel.invalidate_media_previews();
+                        self.playlist_previews.invalidate_read_cache();
+                        self.osd(format!("Moved playlist '{name}'"), cx);
+                    }
+                    Err(err) => self.osd(format!("Could not move playlist '{name}' - {err}"), cx),
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    match self.playlist_library.queue_inactive_playlist_move(source, destination) {
+                        Ok(()) => self.osd(format!("Move requested for playlist '{name}'. The original will remain until the destination confirms the move."), cx),
+                        Err(err) => self.osd(format!("Could not request move of playlist '{name}' - {err}"), cx),
+                    }
+                }
+                Err(err) => self.osd(format!("Could not move playlist '{name}' - {err}"), cx),
+            }
+        } else {
+            let result = if queued {
+                PlaylistLibrary::queue_playlist_copy(
+                    &crate::settings::config_dir(),
+                    destination,
+                    &name,
+                    autosave,
+                    snapshot.clone(),
+                )
+            } else {
+                PlaylistLibrary::open_for_switch(destination).and_then(|mut target| {
+                    target.copy_playlist(&name, autosave, snapshot.clone())?;
+                    let id = target
+                        .playlist_id_at(target.slots.len() - 1)
+                        .ok_or_else(|| std::io::Error::other("Copied playlist is unavailable"))?;
+                    let ids = target
+                        .playlist_browse_snapshot(id)
+                        .ok_or_else(|| std::io::Error::other("Copied playlist is unavailable"))?
+                        .ids
+                        .clone();
+                    Ok((id, ids))
+                })
+            };
+            match result {
+                Ok((id, ids)) => {
+                    self.copy_inactive_thumbnail_records(source, id, &snapshot, &ids, cx);
+                    self.osd(
+                        if queued {
+                            format!("Playlist '{name}' queued for copying")
+                        } else {
+                            format!("Copied playlist '{name}'")
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => self.osd(format!("Could not copy playlist '{name}' - {err}"), cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn copy_inactive_thumbnail_records(
+        &self,
+        source: playlist::collections::PlaylistId,
+        destination: playlist::collections::PlaylistId,
+        snapshot: &playlist::session::Snapshot,
+        ids: &[playlist::collections::PlaylistItemId],
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<_> = snapshot
+            .ids
+            .iter()
+            .zip(ids)
+            .zip(&snapshot.sources)
+            .filter_map(|((&old, &new), media)| match media {
+                MediaSource::File(path) => Some((old, new, path.clone())),
+                _ => None,
+            })
+            .collect();
+        let directory = self.settings.thumbnail_cache_dir();
+        let executor = cx.background_executor().clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut delays = CACHE_TRANSFER_RETRY_MS.into_iter();
+            loop {
+                match playlist::collections::thumbnail_cache::transfer_mapped_entries(
+                    &directory,
+                    source,
+                    destination,
+                    &items,
+                ) {
+                    Ok(count) => break count,
+                    Err(err) => {
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && let Some(delay) = delays.next()
+                        {
+                            executor.timer(Duration::from_millis(delay)).await;
+                            continue;
+                        }
+                        log::debug!("Could not copy playlist thumbnail records: {err}");
+                        break 0;
+                    }
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if task.await > 0 {
+                let _ = this.update(cx, |v, cx| {
+                    v.collection_panel.invalidate_media_previews();
+                    v.playlist_previews.invalidate_read_cache();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn copy_playlist_to_collection(
         &mut self,
         id: crate::playlist::collections::CollectionId,
@@ -4226,6 +4486,40 @@ impl PlayerView {
         }
     }
 
+    pub(super) fn delete_inactive_playlist_workspace(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection {
+            self.close_dialog(window, cx);
+            self.osd("Could not delete playlist - the collection changed", cx);
+            return;
+        }
+        let name = self.playlist_library.playlist_browse_name(id).unwrap_or("Unavailable playlist").to_owned();
+        match self.playlist_library.delete_inactive(id) {
+            Ok(true) => {
+                self.invalidate_parked_playlist_history(id);
+                self.enforce_history_budget();
+                if self.collection_panel.selected == Some(id) {
+                    self.collection_panel.selected = self.playlist_library.active_playlist_id();
+                }
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                self.close_dialog(window, cx);
+                self.osd(format!("Playlist '{name}' moved to Recycle Bin"), cx);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.close_dialog(window, cx);
+                self.osd(format!("Could not delete playlist '{name}' - {err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn name_playlist_workspace(
         &mut self,
         name: String,
@@ -4260,6 +4554,33 @@ impl PlayerView {
             self.park_active_playlist_history();
             self.playlist_library.create(name);
             self.restore_playlist_workspace_with_target(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn rename_inactive_playlist_workspace(
+        &mut self,
+        id: playlist::collections::PlaylistId,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parked = self
+            .parked_playlist_history
+            .iter()
+            .find(|(owner, ..)| *owner == id)
+            .map(|(_, name, snapshot, history)| (name.as_str(), snapshot, history));
+        match self.playlist_library.rename_inactive_recorded(id, name, parked) {
+            Ok(Some((name, snapshot, history))) => {
+                self.parked_playlist_history.retain(|(owner, ..)| *owner != id);
+                self.parked_playlist_history.push_back((id, name, snapshot, history));
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                self.close_dialog(window, cx);
+            }
+            Ok(None) => self.close_dialog(window, cx),
+            Err(err) => self.osd(format!("Could not rename playlist - {err}"), cx),
         }
         cx.notify();
     }
@@ -4303,6 +4624,83 @@ impl PlayerView {
             Err(err) => self.osd(format!("Could not save playlists: {err}"), cx),
         }
         cx.notify();
+    }
+
+    pub(super) fn duplicate_inactive_playlist_workspace(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        source: playlist::collections::PlaylistId,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection {
+            self.osd("Could not duplicate playlist - the collection changed", cx);
+            return;
+        }
+        let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(source).cloned() else {
+            self.osd("Could not duplicate playlist - it no longer exists", cx);
+            return;
+        };
+        let source_name = self.playlist_library.playlist_browse_name(source).unwrap_or_default().to_owned();
+        match self.playlist_library.duplicate_inactive(source, name) {
+            Ok(destination) => {
+                let ids = self
+                    .playlist_library
+                    .playlist_browse_snapshot(destination)
+                    .map(|target| target.ids.clone())
+                    .unwrap_or_default();
+                self.copy_inactive_thumbnail_records(source, destination, &snapshot, &ids, cx);
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                self.close_dialog(window, cx);
+                self.osd(format!("Playlist '{source_name}' duplicated as '{name}'"), cx);
+            }
+            Err(err) => self.osd(format!("Could not duplicate playlist '{source_name}' - {err}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn export_inactive_playlist(&mut self, id: playlist::collections::PlaylistId, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(id).cloned() else {
+            self.osd("Could not export playlist - it no longer exists", cx);
+            return;
+        };
+        if snapshot.sources.is_empty() {
+            self.osd("The playlist is empty", cx);
+            return;
+        }
+        let dir = self.settings.last_dir.clone().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u"));
+        let cfg = self.engine_config();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let output = path.clone();
+                let result = executor
+                    .spawn(async move {
+                        let mut exported = Playlist::new(RepeatMode::Off, false);
+                        exported.add(snapshot.sources);
+                        for (i, item) in exported.items.iter_mut().enumerate() {
+                            item.custom_title = snapshot.custom_titles.get(&i).cloned();
+                            if let Some(metadata) = engine::probe::cached_playlist(&item.source, &cfg) {
+                                item.title = metadata.title;
+                                item.artist = metadata.artist;
+                                item.duration = (metadata.duration.is_finite() && metadata.duration > 0.0)
+                                    .then_some(metadata.duration);
+                            }
+                        }
+                        exported.save_m3u(&output)
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| match result {
+                    Ok(()) => v.osd(format!("Playlist exported: {}", path.display()), cx),
+                    Err(err) => v.osd(format!("Could not export playlist - {err}"), cx),
+                });
+            }
+        })
+        .detach();
     }
 
     fn invalidate_parked_playlist_history(&mut self, playlist: playlist::collections::PlaylistId) {
@@ -4494,6 +4892,22 @@ impl PlayerView {
         } else {
             self.apply_history_boundary(boundary);
         }
+    }
+
+    /// Explicit artwork is not a content-history command. Refresh only that
+    /// field, leaving the other snapshot checks intact.
+    pub(super) fn refresh_parked_playlist_artwork(
+        &mut self,
+        id: playlist::collections::PlaylistId,
+        previous: Option<playlist::collections::artwork::PlaylistArtwork>,
+    ) {
+        let Some(current) = self.playlist_library.playlist_browse_snapshot(id) else { return };
+        if let Some((_, _, snapshot, _)) = self.parked_playlist_history.iter_mut().find(|(owner, ..)| *owner == id) {
+            if snapshot.artwork == previous {
+                snapshot.artwork = current.artwork.clone();
+            }
+        }
+        self.enforce_history_budget();
     }
 
     fn resume_active_playlist_history(&mut self) {
@@ -4968,6 +5382,129 @@ impl PlayerView {
             return;
         }
         self.enqueue_at(at, sources, window, cx);
+    }
+
+    pub(super) fn clear_inactive_playlist_contents(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection || self.playlist_library.active_playlist_id() == Some(id)
+        {
+            self.osd("Could not clear playlist - the playlist or collection changed", cx);
+            return;
+        }
+        let name = self.playlist_library.playlist_browse_name(id).unwrap_or("Unavailable playlist").to_owned();
+        let parked = self
+            .parked_playlist_history
+            .iter()
+            .find(|(owner, ..)| *owner == id)
+            .map(|(_, name, snapshot, history)| (name.as_str(), snapshot, history));
+        match self.playlist_library.clear_inactive_recorded(id, parked) {
+            Ok(Some((name, snapshot, history))) => {
+                self.parked_playlist_history.retain(|(owner, ..)| *owner != id);
+                self.parked_playlist_history.push_back((id, name.clone(), snapshot, history));
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                self.osd(format!("Cleared playlist '{name}'"), cx);
+            }
+            Ok(None) => {}
+            Err(err) => self.osd(format!("Could not clear playlist '{name}' - {err}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prompt_inactive_playlist_add(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        dirs_mode: bool,
+        playlists_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection || !self.playlist_library.writable {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !dirs_mode,
+            directories: dirs_mode,
+            multiple: true,
+            prompt: Some(
+                if playlists_only {
+                    "Import playlist from file"
+                } else if dirs_mode {
+                    "Add folder"
+                } else {
+                    "Add files"
+                }
+                .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if playlists_only {
+                    paths.retain(|p| {
+                        p.extension().is_some_and(|e| {
+                            playlist::PLAYLIST_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+                        })
+                    });
+                }
+                let sources = executor
+                    .spawn(async move {
+                        playlist::expand_playlist_paths(&paths)
+                            .into_iter()
+                            .map(|source| match source {
+                                MediaSource::File(path) if path.is_relative() => {
+                                    MediaSource::File(std::path::absolute(&path).unwrap_or(path))
+                                }
+                                source => source,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.playlist_library.collection_id() != collection
+                        || v.playlist_library.active_playlist_id() == Some(id)
+                    {
+                        v.osd("Could not add files - the playlist or collection changed", cx);
+                        return;
+                    }
+                    if sources.is_empty() {
+                        v.osd("No supported media files", cx);
+                        return;
+                    }
+                    let count = sources.len();
+                    let name = v.playlist_library.playlist_browse_name(id).unwrap_or("Unavailable playlist").to_owned();
+                    let parked = v
+                        .parked_playlist_history
+                        .iter()
+                        .find(|(owner, ..)| *owner == id)
+                        .map(|(_, name, snapshot, history)| (name.as_str(), snapshot, history));
+                    match v.playlist_library.add_inactive_recorded(id, sources, parked) {
+                        Ok(Some((name, snapshot, history))) => {
+                            v.parked_playlist_history.retain(|(owner, ..)| *owner != id);
+                            v.parked_playlist_history.push_back((id, name.clone(), snapshot, history));
+                            v.enforce_history_budget();
+                            v.collection_panel.invalidate_media_previews();
+                            v.playlist_previews.invalidate_read_cache();
+                            v.osd(format!("Added {count} item(s) to playlist '{name}'"), cx);
+                        }
+                        Ok(None) => {}
+                        Err(err) => v.osd(format!("Could not add files to playlist '{name}' - {err}"), cx),
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |v, cx| v.osd(format!("File dialog failed: {err}"), cx));
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     pub(super) fn prompt_playlist_add(&mut self, dirs_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -5521,7 +6058,7 @@ impl PlayerView {
             self.end_drag(window, cx);
         }
         self.modal_drag_origin = None;
-        if !(self.dialog == Some(Dialog::NamePlaylist(true))
+        if !(matches!(self.dialog, Some(Dialog::NamePlaylist(true) | Dialog::RenameInactivePlaylist(_)))
             && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some()))
         {
             self.close_menu(cx);

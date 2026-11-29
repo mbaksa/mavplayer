@@ -684,6 +684,16 @@ pub(crate) fn transfer_restored_entries(
     destination: PlaylistId,
     items: &[(PlaylistItemId, PathBuf)],
 ) -> io::Result<usize> {
+    let mapped: Vec<_> = items.iter().map(|(id, path)| (*id, *id, path.clone())).collect();
+    transfer_mapped_entries(directory, source, destination, &mapped)
+}
+
+pub(crate) fn transfer_mapped_entries(
+    directory: &Path,
+    source: PlaylistId,
+    destination: PlaylistId,
+    items: &[(PlaylistItemId, PlaylistItemId, PathBuf)],
+) -> io::Result<usize> {
     if source == destination || items.is_empty() {
         return Ok(0);
     }
@@ -694,9 +704,9 @@ pub(crate) fn transfer_restored_entries(
     };
     let entries: Vec<_> = items
         .iter()
-        .filter_map(|(id, path)| {
+        .filter_map(|(id, destination, path)| {
             let selection = pack.browse_selection(*id, path)?;
-            Some(TransferEntry { source: *id, destination: *id, selection })
+            Some(TransferEntry { source: *id, destination: *destination, selection })
         })
         .collect();
     // Keep the source stable while the transfer opens its own browse handle.

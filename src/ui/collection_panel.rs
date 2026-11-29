@@ -568,6 +568,134 @@ impl PlayerView {
         ];
         if active {
             items.extend(self.playlist_panel_menu(cx));
+        } else {
+            let collection = self.playlist_library.collection_id();
+            items.push(MenuItem::Header("PLAYLIST".into()));
+            items.push(
+                MenuItem::action("Duplicate playlist…", move |this, w, cx| {
+                    this.show_dialog(super::dialogs::Dialog::DuplicateInactivePlaylist(collection, id), w, cx);
+                })
+                .enabled(self.playlist_library.writable),
+            );
+            items.push(self.recycle_bin_menu_item());
+            items.push(
+                MenuItem::action("New playlist…", |this, w, cx| {
+                    this.show_dialog(super::dialogs::Dialog::NamePlaylist(false), w, cx);
+                })
+                .enabled(self.playlist_library.writable),
+            );
+            items.push(
+                MenuItem::action("Delete playlist…", move |this, w, cx| {
+                    this.show_dialog(super::dialogs::Dialog::DeleteInactivePlaylist(collection, id), w, cx);
+                })
+                .icon(Icon::Delete)
+                .enabled(collection.is_some() && self.playlist_library.can_delete()),
+            );
+            items.push(MenuItem::Header("TRANSFER".into()));
+            items.push(MenuItem::action("Copy playlist to collection…", move |this, w, cx| {
+                this.open_copy_playlist(
+                    super::menu::CopyChoice::InactivePlaylistTransfer(collection, id, false, false),
+                    w,
+                    cx,
+                );
+            }));
+            items.push(
+                MenuItem::action("Move playlist to collection…", move |this, w, cx| {
+                    this.open_copy_playlist(
+                        super::menu::CopyChoice::InactivePlaylistTransfer(collection, id, true, false),
+                        w,
+                        cx,
+                    );
+                })
+                .enabled(
+                    self.playlist_library.writable && collection.is_some() && self.playlist_library.slots.len() > 1,
+                ),
+            );
+            items.push(MenuItem::action("Queue playlist copy…", move |this, w, cx| {
+                this.open_copy_playlist(
+                    super::menu::CopyChoice::InactivePlaylistTransfer(collection, id, false, true),
+                    w,
+                    cx,
+                );
+            }));
+            items.push(MenuItem::Header("SAVE".into()));
+            items.push(
+                MenuItem::action("Save current playlist state", move |this, _, cx| {
+                    this.save_inactive_playlist_workspace(id, None, cx);
+                })
+                .icon(Icon::Save)
+                .enabled(self.playlist_library.writable),
+            );
+        }
+        if !active {
+            items.push(MenuItem::Header("CONTENTS".into()));
+            let collection = self.playlist_library.collection_id();
+            for (label, dirs_mode, playlists_only) in
+                [("Add files", false, false), ("Add folder", true, false), ("Import playlist from file", false, true)]
+            {
+                items.push(
+                    MenuItem::action(label, move |this, w, cx| {
+                        this.prompt_inactive_playlist_add(collection, id, dirs_mode, playlists_only, w, cx);
+                    })
+                    .enabled(self.playlist_library.writable && collection.is_some()),
+                );
+            }
+            items.push(
+                MenuItem::action("Export playlist (M3U)", move |this, _, cx| {
+                    this.export_inactive_playlist(id, cx);
+                })
+                .icon(Icon::Export)
+                .enabled(
+                    self.playlist_library
+                        .playlist_browse_snapshot(id)
+                        .is_some_and(|snapshot| !snapshot.sources.is_empty()),
+                ),
+            );
+            items.push(
+                MenuItem::action("Clear playlist", move |this, _, cx| {
+                    this.clear_inactive_playlist_contents(collection, id, cx);
+                })
+                .icon(Icon::Clear)
+                .enabled(
+                    self.playlist_library.writable
+                        && collection.is_some()
+                        && self
+                            .playlist_library
+                            .playlist_browse_snapshot(id)
+                            .is_some_and(|snapshot| !snapshot.sources.is_empty()),
+                ),
+            );
+        }
+        if !active {
+            let collection = self.playlist_library.collection_id();
+            let has_files = self.playlist_library.playlist_browse_snapshot(id).is_some_and(|snapshot| {
+                snapshot.sources.iter().any(|source| matches!(source, crate::engine::MediaSource::File(_)))
+            });
+            items.push(MenuItem::Header("GENERATE".into()));
+            items.push(
+                MenuItem::action("Generate missing playlist thumbnails", move |this, _, cx| {
+                    this.generate_inactive_playlist_assets(collection, id, false, true, true, cx);
+                })
+                .enabled(has_files),
+            );
+            items.push(
+                MenuItem::action("Generate missing filmstrip thumbnails", move |this, _, cx| {
+                    this.generate_inactive_playlist_assets(collection, id, false, false, true, cx);
+                })
+                .enabled(has_files && self.settings.timeline_thumbnails),
+            );
+            items.push(
+                MenuItem::action("Generate missing waveforms", move |this, _, cx| {
+                    this.generate_inactive_playlist_assets(collection, id, true, false, true, cx);
+                })
+                .enabled(has_files && self.settings.timeline_waveform),
+            );
+            items.push(
+                MenuItem::action("Regenerate audio waveforms", move |this, _, cx| {
+                    this.generate_inactive_playlist_assets(collection, id, true, false, false, cx);
+                })
+                .enabled(has_files && self.settings.timeline_waveform),
+            );
         }
         self.open_playlist_management(id, items, window.mouse_position(), active, cx);
     }

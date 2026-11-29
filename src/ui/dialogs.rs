@@ -27,13 +27,16 @@ pub enum Dialog {
     MediaInfo,
     OpenUrl,
     NamePlaylist(bool),
+    RenameInactivePlaylist(playlist::collections::PlaylistId),
     NewCollection,
     PromoteCollection,
     RenameCollection,
     DeleteCollection,
     EditPlaylistItemTitle(u64),
     DuplicatePlaylist,
+    DuplicateInactivePlaylist(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
     DeletePlaylist,
+    DeleteInactivePlaylist(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
     RecycleBin,
     OpenDisc,
     JumpTo,
@@ -82,7 +85,7 @@ impl PlayerView {
             self.modal_offset = (0.0, 0.0);
         }
         self.modal_drag_origin = None;
-        if !(d == Dialog::NamePlaylist(true)
+        if !(matches!(d, Dialog::NamePlaylist(true) | Dialog::RenameInactivePlaylist(_))
             && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some()))
         {
             self.menu = None;
@@ -138,6 +141,19 @@ impl PlayerView {
                 } else {
                     self.playlist_library.suggested_name("Playlist")
                 };
+                input.update(cx, |i, cx| i.set_text(name, cx));
+                window.focus(&input.focus_handle(cx));
+            }
+            Dialog::RenameInactivePlaylist(id) => {
+                let name = self.playlist_library.playlist_browse_name(id).unwrap_or_default().to_owned();
+                let input = self.input("playlist_name", "Playlist name", window, cx);
+                input.update(cx, |i, cx| i.set_text(name, cx));
+                window.focus(&input.focus_handle(cx));
+            }
+            Dialog::DuplicateInactivePlaylist(_, id) => {
+                let name = self.playlist_library.playlist_browse_name(id).unwrap_or_default();
+                let name = self.playlist_library.suggested_name(&format!("{name} copy"));
+                let input = self.input("playlist_name", "Playlist name", window, cx);
                 input.update(cx, |i, cx| i.set_text(name, cx));
                 window.focus(&input.focus_handle(cx));
             }
@@ -269,6 +285,10 @@ impl PlayerView {
             "playlist_name" => {
                 if let Some(Dialog::NamePlaylist(rename)) = self.dialog {
                     self.name_playlist_workspace(text.trim().to_owned(), rename, window, cx);
+                } else if let Some(Dialog::RenameInactivePlaylist(id)) = self.dialog {
+                    self.rename_inactive_playlist_workspace(id, text.trim(), window, cx);
+                } else if let Some(Dialog::DuplicateInactivePlaylist(collection, id)) = self.dialog {
+                    self.duplicate_inactive_playlist_workspace(collection, id, text.trim(), window, cx);
                 } else if self.dialog == Some(Dialog::DuplicatePlaylist) {
                     self.duplicate_playlist_workspace(text.trim().to_owned(), window, cx);
                 }
@@ -619,7 +639,7 @@ impl PlayerView {
                 ),
         )
         .with_priority(
-            if self.dialog == Some(Dialog::NamePlaylist(true))
+            if matches!(self.dialog, Some(Dialog::NamePlaylist(true) | Dialog::RenameInactivePlaylist(_)))
                 && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some())
             {
                 15
@@ -2447,7 +2467,8 @@ impl PlayerView {
                     cx,
                 )
             }
-            Dialog::NamePlaylist(rename) => {
+            Dialog::NamePlaylist(_) | Dialog::RenameInactivePlaylist(_) => {
+                let rename = d != Dialog::NamePlaylist(false);
                 let body = div().p_4().child(self.input_box("playlist_name")).into_any_element();
                 let footer = self
                     .text_button(
@@ -2460,7 +2481,7 @@ impl PlayerView {
                     .into_any_element();
                 self.modal(if rename { "Rename playlist" } else { "New playlist" }, 380., body, Some(footer), cx)
             }
-            Dialog::DuplicatePlaylist => {
+            Dialog::DuplicatePlaylist | Dialog::DuplicateInactivePlaylist(..) => {
                 let body = div().p_4().child(self.input_box("playlist_name")).into_any_element();
                 let footer = self
                     .text_button(
@@ -2521,6 +2542,34 @@ impl PlayerView {
                         "Delete",
                         true,
                         |this, _, w, cx| this.delete_playlist_workspace(w, cx),
+                        cx,
+                    ))
+                    .into_any_element();
+                self.modal("Delete playlist", 420., body, Some(footer), cx)
+            }
+            Dialog::DeleteInactivePlaylist(collection, id) => {
+                let body = div()
+                    .p_4()
+                    .child(format!(
+                        "Delete the saved playlist ‘{}’? This does not delete any media files.",
+                        self.playlist_library.playlist_browse_name(id).unwrap_or("Unavailable playlist")
+                    ))
+                    .into_any_element();
+                let footer = div()
+                    .flex()
+                    .gap_2()
+                    .child(self.text_button(
+                        "playlist-delete-cancel",
+                        "Cancel",
+                        false,
+                        |this, _, w, cx| this.close_dialog(w, cx),
+                        cx,
+                    ))
+                    .child(self.text_button(
+                        "playlist-delete-confirm",
+                        "Delete",
+                        true,
+                        move |this, _, w, cx| this.delete_inactive_playlist_workspace(collection, id, w, cx),
                         cx,
                     ))
                     .into_any_element();

@@ -105,6 +105,7 @@ pub(super) enum CopyChoice {
     Playlist,
     MovePlaylist,
     QueuePlaylist,
+    InactivePlaylistTransfer(Option<CollectionId>, PlaylistId, bool, bool),
     QueueItems(Vec<u64>),
     QueueMoveItems(Vec<u64>),
     RestoreCollection {
@@ -1017,6 +1018,11 @@ impl PlayerView {
                 }
                 CopyChoice::Items(ids) => self.copy_playlist_items_to(index, &ids, cx),
                 CopyChoice::MoveItems(ids) => self.move_playlist_items_to(index, &ids, window, cx),
+                CopyChoice::InactivePlaylistTransfer(source_collection, source, moving, queued) => {
+                    if let Some(Some(destination)) = collection {
+                        self.transfer_inactive_playlist(source_collection, source, destination, moving, queued, cx);
+                    }
+                }
                 CopyChoice::MovePlaylist => {
                     if let Some(Some(id)) = collection {
                         self.move_playlist_to_collection(id, window, cx);

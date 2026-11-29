@@ -354,7 +354,11 @@ impl PlayerView {
         };
         let keep_open = matches!(
             label.as_ref(),
-            "Reset thumbnail" | "Set as playlist thumbnail" | "Thumbnail from file…" | "Clear thumbnail"
+            "Reset thumbnail"
+                | "Set as playlist thumbnail"
+                | "Thumbnail from file…"
+                | "Clear thumbnail"
+                | "Save current playlist state"
         );
         let run = match item {
             MenuItem::Action { run, .. } => Some(run.clone()),
@@ -430,39 +434,54 @@ impl PlayerView {
             .into_any_element()
     }
 
-    fn begin_playlist_artwork(&mut self, cx: &mut Context<Self>) -> Option<(PlaylistId, u64)> {
+    fn begin_playlist_artwork(
+        &mut self,
+        id: PlaylistId,
+        cx: &mut Context<Self>,
+    ) -> Option<(PlaylistId, u64, Option<crate::playlist::collections::CollectionId>)> {
+        let Some(name) = self.playlist_library.playlist_browse_name(id) else { return None };
         if !self.playlist_library.writable {
             self.osd(
-                format!(
-                    "Could not change the thumbnail for \"{}\" - this playlist is open for viewing only.",
-                    self.playlist_library.name()
-                ),
+                format!("Could not change the thumbnail for \"{name}\" - this playlist is open for viewing only."),
                 cx,
             );
             return None;
         }
-        let id = self.playlist_library.active_playlist_id()?;
         self.playlist_artwork_request = self.playlist_artwork_request.wrapping_add(1);
-        Some((id, self.playlist_artwork_request))
+        Some((id, self.playlist_artwork_request, self.playlist_library.collection_id()))
     }
 
     fn finish_playlist_artwork(
         &mut self,
         id: PlaylistId,
         request: u64,
+        collection: Option<crate::playlist::collections::CollectionId>,
         result: anyhow::Result<Option<PlaylistArtwork>>,
         cx: &mut Context<Self>,
     ) {
-        // A slow file dialog or decode must never edit a different playlist,
-        // or overwrite a more recent selection/clear action.
-        if self.playlist_library.active_playlist_id() != Some(id) || self.playlist_artwork_request != request {
+        // Never redirect a late picker/decode to the active playlist, or to a
+        // same-ID playlist in another collection. Newer requests win.
+        if self.playlist_library.collection_id() != collection
+            || self.playlist_artwork_request != request
+            || self.playlist_library.playlist_index(id).is_none()
+        {
             return;
         }
-        let name = self.playlist_library.name().to_owned();
-        match result.and_then(|artwork| self.playlist_library.set_artwork(artwork).map_err(anyhow::Error::from)) {
+        let name = self.playlist_library.playlist_browse_name(id).unwrap().to_owned();
+        let previous_artwork = self.playlist_library.playlist_browse_snapshot(id).and_then(|s| s.artwork.clone());
+        match result
+            .and_then(|artwork| self.playlist_library.set_playlist_artwork(id, artwork).map_err(anyhow::Error::from))
+        {
             Ok(()) => {
+                self.refresh_parked_playlist_artwork(id, previous_artwork);
                 self.playlist_artwork_preview.clear();
-                let action = if self.playlist_library.snapshot().artwork.is_some() { "updated" } else { "cleared" };
+                self.collection_panel.invalidate_media_previews();
+                let action = if self.playlist_library.playlist_browse_snapshot(id).is_some_and(|s| s.artwork.is_some())
+                {
+                    "updated"
+                } else {
+                    "cleared"
+                };
                 self.osd(format!("Playlist thumbnail {action}: \"{name}\""), cx);
             }
             Err(err) => self.osd(format!("Could not change the thumbnail for \"{name}\" - {err}"), cx),
@@ -470,18 +489,24 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn load_playlist_artwork_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+    fn load_playlist_artwork_file(
+        &mut self,
+        id: PlaylistId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, request, collection)) = self.begin_playlist_artwork(id, cx) else { return };
         let task = cx.background_executor().spawn(async move { PlaylistArtwork::from_file(&path).map(Some) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, result, cx));
+            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, collection, result, cx));
         })
         .detach();
     }
 
-    fn prompt_playlist_artwork_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+    fn prompt_playlist_artwork_file(&mut self, id: PlaylistId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, request, collection)) = self.begin_playlist_artwork(id, cx) else { return };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -497,13 +522,14 @@ impl PlayerView {
                 Ok(Err(err)) => Err(anyhow::anyhow!("File dialog failed: {err}")),
                 _ => return,
             };
-            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, result, cx));
+            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, collection, result, cx));
         })
         .detach();
     }
 
     fn set_playlist_artwork_from_preview(&mut self, preview: &Preview, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
+        let Some(id) = self.playlist_library.active_playlist_id() else { return };
+        let Some((id, request, collection)) = self.begin_playlist_artwork(id, cx) else { return };
         let Some(sample) = preview.sample() else {
             self.osd("Could not set the playlist thumbnail - the picture is no longer available.", cx);
             return;
@@ -511,7 +537,7 @@ impl PlayerView {
         let task = cx.background_executor().spawn(async move { PlaylistArtwork::from_bgra(sample.image).map(Some) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, result, cx));
+            let _ = this.update_in(cx, |v, _, cx| v.finish_playlist_artwork(id, request, collection, result, cx));
         })
         .detach();
     }
@@ -524,14 +550,14 @@ impl PlayerView {
         }
     }
 
-    fn clear_playlist_artwork(&mut self, cx: &mut Context<Self>) {
-        let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
-        self.finish_playlist_artwork(id, request, Ok(None), cx);
+    fn clear_playlist_artwork(&mut self, id: PlaylistId, cx: &mut Context<Self>) {
+        let Some((id, request, collection)) = self.begin_playlist_artwork(id, cx) else { return };
+        self.finish_playlist_artwork(id, request, collection, Ok(None), cx);
     }
 
-    fn playlist_artwork_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn playlist_artwork_panel(&self, id: PlaylistId, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let artwork = self.playlist_library.snapshot().artwork.as_ref();
+        let artwork = self.playlist_library.playlist_browse_snapshot(id).and_then(|s| s.artwork.as_ref());
         let preview = self.playlist_artwork_preview.get(artwork);
         let has_preview = preview.is_some();
         let writable = self.playlist_library.writable;
@@ -564,11 +590,11 @@ impl PlayerView {
                 )
             })
             .tooltip(tooltip("Drop a JPEG or PNG image here to set the playlist thumbnail.", t))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 this.dropping = false;
                 this.pl_drop = None;
                 if paths.paths().len() == 1 {
-                    this.load_playlist_artwork_file(paths.paths()[0].clone(), window, cx);
+                    this.load_playlist_artwork_file(id, paths.paths()[0].clone(), window, cx);
                 } else {
                     this.osd("Choose one image for the playlist thumbnail.", cx);
                 }
@@ -576,10 +602,11 @@ impl PlayerView {
                 cx.notify();
             }))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(t.hover));
-        let choose = MenuItem::action("Thumbnail from file…", |this, w, cx| this.prompt_playlist_artwork_file(w, cx))
-            .icon(Icon::OpenFile)
-            .enabled(writable);
-        let clear = MenuItem::action("Clear thumbnail", |this, _, cx| this.clear_playlist_artwork(cx))
+        let choose =
+            MenuItem::action("Thumbnail from file…", move |this, w, cx| this.prompt_playlist_artwork_file(id, w, cx))
+                .icon(Icon::OpenFile)
+                .enabled(writable);
+        let clear = MenuItem::action("Clear thumbnail", move |this, _, cx| this.clear_playlist_artwork(id, cx))
             .icon(Icon::Clear)
             .enabled(writable && artwork.is_some());
         div().flex().items_center().gap_2().child(target).child(
@@ -808,24 +835,29 @@ impl PlayerView {
                 } else {
                     self.playlist_library.playlist_browse_snapshot(id).map_or(0, |snapshot| snapshot.sources.len())
                 };
-                let editable = menu.playlist_properties && self.playlist_library.writable;
+                let editable = self.playlist_library.writable;
+                let rename_editable = self.playlist_library.writable;
                 let rename = div()
                     .id("management-rename")
                     .flex_none()
                     .px_1()
                     .rounded(px(4.))
                     .text_size(px(17.))
-                    .text_color(if editable { t.text } else { t.text_disabled })
+                    .text_color(if rename_editable { t.text } else { t.text_disabled })
                     .child("✎")
                     .tooltip(tooltip(
-                        if editable { "Rename playlist" } else { "Activate this playlist to rename it." },
+                        if rename_editable { "Rename playlist" } else { "This playlist is open for viewing only." },
                         t,
                     ))
-                    .when(editable, |d| {
+                    .when(rename_editable, |d| {
                         d.cursor_pointer().hover(|s| s.bg(t.hover)).on_click(cx.listener(move |this, _, w, cx| {
-                            if this.playlist_library.active_playlist_id() == Some(id) && this.playlist_library.writable
-                            {
-                                this.show_dialog(super::dialogs::Dialog::NamePlaylist(true), w, cx);
+                            if this.playlist_library.writable && this.playlist_library.playlist_index(id).is_some() {
+                                let dialog = if this.playlist_library.active_playlist_id() == Some(id) {
+                                    super::dialogs::Dialog::NamePlaylist(true)
+                                } else {
+                                    super::dialogs::Dialog::RenameInactivePlaylist(id)
+                                };
+                                this.show_dialog(dialog, w, cx);
                             }
                         }))
                     });
@@ -835,15 +867,16 @@ impl PlayerView {
                         "Autosave",
                         slot.autosave,
                         editable,
-                        if menu.playlist_properties {
-                            "Automatically save changes to this playlist."
-                        } else {
-                            "Activate this playlist to change Autosave."
-                        },
+                        "Automatically save changes to this playlist. Enabling Autosave also saves pending edits.",
                         move |this, _, _, cx| {
-                            if this.playlist_library.active_playlist_id() == Some(id) && this.playlist_library.writable
-                            {
+                            if !this.playlist_library.writable {
+                                return;
+                            }
+                            if this.playlist_library.active_playlist_id() == Some(id) {
                                 this.toggle_playlist_autosave(cx);
+                            } else if let Some(index) = this.playlist_library.playlist_index(id) {
+                                let enabled = !this.playlist_library.slots[index].autosave;
+                                this.save_inactive_playlist_workspace(id, Some(enabled), cx);
                             }
                         },
                         cx,
@@ -871,13 +904,15 @@ impl PlayerView {
                         div()
                             .text_size(px(11.))
                             .text_color(t.text_dim)
-                            .child("Activate this playlist to edit its properties and contents."),
+                            .child("Playback continues in the active playlist while you manage this playlist."),
                     );
                 }
             }
         }
-        if menu.playlist_properties && management_valid {
-            body = body.child(self.playlist_artwork_panel(cx));
+        if management_valid {
+            if let Some(id) = management_target {
+                body = body.child(self.playlist_artwork_panel(id, cx));
+            }
         }
         if menu.collection_settings {
             body = body
