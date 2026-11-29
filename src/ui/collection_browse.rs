@@ -843,7 +843,7 @@ impl PlayerView {
             .on_drop(cx.listener(move |this, _: &ExternalPaths, _, cx| {
                 this.dropping = false;
                 let name = this.playlist_library.playlist_browse_name(playlist).unwrap_or("this playlist");
-                this.osd(format!("Could not add files to \"{name}\" — activate the playlist first"), cx);
+                this.osd(format!("Could not add files to \"{name}\" - activate the playlist first"), cx);
                 cx.stop_propagation();
                 cx.notify();
             }))

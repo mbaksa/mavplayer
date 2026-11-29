@@ -10,7 +10,7 @@
 use super::actions::*;
 use super::dialogs::Dialog;
 use super::menu::MenuItem as M;
-use super::player::{ASPECTS, HistoryScope, PlayerView, SPEEDS};
+use super::player::{ASPECTS, PlayerView, SPEEDS};
 use super::widgets::format_time;
 use crate::engine::{self, Anime4KMode, DvdCommand, DvdDomain, DvdMenu, MediaSource, Rotation, TrackKind, Upscaler};
 use crate::icons::Icon;
@@ -32,39 +32,26 @@ fn act<A: Action + Clone>(label: &str, a: A) -> M {
 }
 
 impl PlayerView {
-    /// Shared explicit-scope commands for panel menus and the future main menu.
-    pub(super) fn history_menu_items(&self, scope: HistoryScope, cx: &App) -> Vec<M> {
+    /// Every menu offers the same chronological history as the keyboard.
+    pub(super) fn history_menu_items(&self, cx: &App) -> Vec<M> {
         let collection = self.playlist_library.collection_id();
-        let playlist = self.playlist_library.active_playlist_id();
         [false, true]
             .into_iter()
             .map(|redo| {
-                let label = match scope {
-                    HistoryScope::Playlist => self.playlist.history_action_label(redo, |id| {
-                        self.playlist_library.playlist_browse_name(id).map(str::to_owned)
-                    }),
-                    HistoryScope::Collection => self.playlist_library.collection_history_action_label(redo),
-                }
-                .unwrap_or_else(|| if redo { "Redo".into() } else { "Undo".into() });
+                let sequence = self.global_history_sequence(redo);
+                let label =
+                    self.global_history_label(redo).unwrap_or_else(|| if redo { "Redo".into() } else { "Undo".into() });
                 let item = M::action(label, move |this, w, cx| {
                     if this.playlist_library.collection_id() != collection
-                        || (scope == HistoryScope::Playlist && this.playlist_library.active_playlist_id() != playlist)
+                        || this.global_history_sequence(redo) != sequence
                     {
-                        this.osd("The playlist or collection has changed. Open the menu again.", cx);
+                        this.osd("History has changed. Open the menu again.", cx);
                         return;
                     }
-                    // Return keyboard focus to the same visible panel after a menu command.
-                    match scope {
-                        HistoryScope::Playlist if this.playlist_shown() => w.focus(&this.playlist_focus),
-                        HistoryScope::Collection if this.collection_panel.open && this.playlist_region_shown() => {
-                            w.focus(&this.collection_panel.focus);
-                        }
-                        _ => {}
-                    }
-                    this.replay_history(scope, redo, w, cx);
+                    this.replay_global_history(redo, w, cx);
                 })
                 .icon(if redo { Icon::Redo } else { Icon::Undo })
-                .enabled(self.history_availability(scope, redo, cx).is_ok());
+                .enabled(self.global_history_availability(redo, cx).is_ok());
                 if redo { item.shortcut_of(&PlaylistRedoReorder) } else { item.shortcut_of(&PlaylistUndoReorder) }
             })
             .collect()
@@ -298,10 +285,7 @@ impl PlayerView {
     }
 
     fn menu_management(&self, cx: &App) -> Vec<M> {
-        let mut items = vec![M::Header("PLAYLIST HISTORY".into())];
-        items.extend(self.history_menu_items(HistoryScope::Playlist, cx));
-        items.push(M::Header("COLLECTION HISTORY".into()));
-        items.extend(self.history_menu_items(HistoryScope::Collection, cx));
+        let mut items = self.history_menu_items(cx);
         items.extend([M::Separator, self.recycle_bin_menu_item(), self.transfers_menu_item()]);
         items
     }

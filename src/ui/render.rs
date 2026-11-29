@@ -12,7 +12,7 @@ use super::keymap;
 use super::menu::MenuItem as M;
 use super::menus::MENUBAR;
 use super::picture::{Chrome, picture_rect};
-use super::player::{Aspect, Drag, HistoryScope, PlayerView, SliderFn};
+use super::player::{Aspect, Drag, PlayerView, SliderFn};
 use super::theme::{Theme, overlay_theme};
 use super::widgets::{format_speed, format_time, frac_to_speed, icon, speed_to_frac, tooltip};
 use crate::engine::{MediaSource, Status, SubContent, TrackKind};
@@ -477,7 +477,7 @@ impl PlayerView {
                 self.player
                     .with_state(|s| s.media.as_ref().map(|m| m.title.clone().unwrap_or_else(|| m.source_name.clone())))
             })
-            .map(|n| format!("{n} — MavPlayer"))
+            .map(|n| format!("{n} - MavPlayer"))
             .unwrap_or_else(|| "MavPlayer".into())
             .into();
         let btn = |id: &'static str, i: Icon, close: bool| {
@@ -935,7 +935,7 @@ impl PlayerView {
                                     .into_iter()
                                     .flatten()
                                     .collect::<Vec<_>>()
-                                    .join(" — ")
+                                    .join(" - ")
                             })
                             .filter(|s| !s.is_empty());
                         self.status_screen(Icon::Audio, &title.unwrap_or_default(), sub)
@@ -3098,7 +3098,7 @@ impl PlayerView {
     }
 
     pub(super) fn transfers_menu_item(&self) -> M {
-        M::action("Inbox & Outbox…", |this, w, cx| this.open_collection_transfers(w, cx))
+        M::submenu("Transactions", self.collection_transactions_menu())
             .enabled(self.playlist_library.collection_id().is_some())
     }
 
@@ -3148,7 +3148,7 @@ impl PlayerView {
             items.splice(
                 1..1,
                 std::iter::once(M::Header("PLAYLIST HISTORY".into()))
-                    .chain(self.history_menu_items(HistoryScope::Collection, cx))
+                    .chain(self.history_menu_items(cx))
                     .chain(std::iter::once(M::Header("COLLECTION".into()))),
             );
         }
@@ -3179,43 +3179,44 @@ impl PlayerView {
         self.collection_management_menu(cx, false)
     }
 
-    /// Request summaries are read only when this dedicated overview is opened.
-    fn open_collection_transfers(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// A snapshot of pending cross-collection operations, displayed as a normal
+    /// submenu. Reopening Management refreshes the snapshot.
+    fn collection_transactions_menu(&self) -> Vec<M> {
         let collection = self.playlist_library.collection_id();
         if collection.is_none() {
-            self.osd("Transfers are only available for permanent collections.", cx);
-            return;
+            return Vec::new();
         }
         let mut items = vec![M::Header(self.playlist_library.collection_label().to_owned().into())];
-        items.push(M::action("Refresh transfers", |this, w, cx| this.open_collection_transfers(w, cx)));
+        let mut copies = Vec::new();
+        let mut moves = Vec::new();
+        let mut restores = Vec::new();
+        let mut copy_count = 0;
+        let mut move_count = 0;
+        let mut restore_count = 0;
+        let mut read_failed = false;
         match self.playlist_library.inbox_pending_summary() {
             Ok(requests) => {
-                items.push(M::Header(format!("INCOMING COPIES — {} pending", requests.len()).into()));
-                if requests.is_empty() {
-                    items.push(M::Header("No pending requests".into()));
-                }
+                copy_count = requests.len();
                 for (label, status) in requests {
-                    items.push(M::Header(label.into()));
-                    items.push(M::Header(status.into()));
+                    copies.push(M::submenu(label, vec![M::Header(status.into())]));
                 }
             }
             Err(err) => {
                 log::warn!("Could not inspect inbox: {err}");
-                items.push(M::Header("INCOMING COPIES".into()));
-                items.push(M::Header("Could not read pending copy requests".into()));
+                read_failed = true;
+                copies.push(M::Header("Could not read pending copy requests".into()));
             }
         }
-        for (inbound, heading) in [(true, "INCOMING MOVES"), (false, "OUTGOING MOVES")] {
+        for (inbound, heading) in [(true, "Incoming"), (false, "Outgoing")] {
             match self.playlist_library.move_pending_summary(inbound) {
                 Ok(requests) => {
-                    items.push(M::Header(format!("{heading} — {} pending", requests.len()).into()));
+                    move_count += requests.len();
                     for (label, status, id, can_cancel) in requests {
-                        items.push(M::Header(label.into()));
-                        items.push(M::Header(status.into()));
+                        let mut details = vec![M::Header(status.into())];
                         if can_cancel {
-                            items.push(M::action(if inbound { "Reject move" } else { "Request cancellation" }, move |this, w, cx| {
+                            details.push(M::action(if inbound { "Reject move" } else { "Request cancellation" }, move |this, _, cx| {
                                 if this.playlist_library.collection_id() != collection {
-                                    this.osd("The collection has changed. Open transfers again.", cx);
+                                    this.osd("The collection has changed. Open Transactions again.", cx);
                                     return;
                                 }
                                 match this.playlist_library.cancel_pending_move(inbound, id) {
@@ -3223,36 +3224,33 @@ impl PlayerView {
                                     Ok(false) => this.osd("Could not cancel this move because it is no longer waiting to be imported.", cx),
                                     Err(err) => {
                                         log::warn!("Could not cancel move {id}: {err}");
-                                        this.osd("Could not record the cancellation. The move may still finish; refresh transfers to check its status.", cx);
+                                        this.osd("Could not record the cancellation. The move may still finish; reopen Transactions to check its status.", cx);
                                     }
                                 }
-                                this.open_collection_transfers(w, cx);
+                                // The menu closes after an action. Reopen Transactions to see the updated status.
                             }));
                         }
+                        moves.push(M::submenu(label, details));
                     }
                 }
                 Err(err) => {
-                    log::warn!("Could not inspect {heading}: {err}");
-                    items.push(M::Header(heading.into()));
-                    items.push(M::Header("Could not read pending move requests".into()));
+                    log::warn!("Could not inspect {heading} move requests: {err}");
+                    read_failed = true;
+                    moves.push(M::Header(format!("Could not read {heading} move requests").into()));
                 }
             }
         }
         match self.playlist_library.restore_request_summary() {
             Ok(requests) => {
-                for (inbound, heading) in [(true, "INCOMING RESTORES"), (false, "OUTGOING RESTORES")] {
-                    items.push(M::Header(
-                        format!("{heading} — {} pending", requests.iter().filter(|row| row.inbound == inbound).count())
-                            .into(),
-                    ));
+                restore_count = requests.len();
+                for inbound in [true, false] {
                     for row in requests.iter().filter(|row| row.inbound == inbound) {
-                        items.push(M::Header(row.label.clone().into()));
-                        items.push(M::Header(row.status.clone().into()));
+                        let mut details = vec![M::Header(row.status.clone().into())];
                         if row.can_cancel {
                             let operation = row.operation;
-                            items.push(M::action(if inbound { "Reject restoration" } else { "Request cancellation" }, move |this, w, cx| {
+                            details.push(M::action(if inbound { "Reject restoration" } else { "Request cancellation" }, move |this, _, cx| {
                                 if this.playlist_library.collection_id() != collection {
-                                    this.osd("The collection has changed. Open transfers again.", cx);
+                                    this.osd("The collection has changed. Open Transactions again.", cx);
                                     return;
                                 }
                                 match this.playlist_library.cancel_pending_restore(inbound, operation) {
@@ -3260,25 +3258,39 @@ impl PlayerView {
                                     Ok(false) => this.osd("This restoration can no longer be cancelled or rejected.", cx),
                                     Err(err) => {
                                         log::warn!("Could not cancel restoration {operation}: {err}");
-                                        this.osd("Could not record the cancellation. Refresh transfers to check its status.", cx);
+                                        this.osd("Could not record the cancellation. Reopen Transactions to check its status.", cx);
                                     }
                                 }
-                                this.open_collection_transfers(w, cx);
+                                // The menu closes after an action. Reopen Transactions to see the updated status.
                             }));
                         }
+                        restores.push(M::submenu(row.label.clone(), details));
                     }
                 }
             }
             Err(err) => {
                 log::warn!("Could not inspect restoration requests: {err}");
-                items.push(M::Header("RESTORATION REQUESTS".into()));
-                items.push(M::Header("Could not read pending restoration requests".into()));
+                read_failed = true;
+                restores.push(M::Header("Could not read pending restoration requests".into()));
             }
         }
-        self.open_menu(items, window.mouse_position(), None, cx);
-        if let Some(menu) = self.menu.as_mut() {
-            menu.min_width = px(400.);
+        let total = copy_count + move_count + restore_count;
+        if read_failed {
+            items.push(M::Header("Some transactions could not be read".into()));
+        } else if total == 0 {
+            items.push(M::Header("No pending transactions".into()));
+        } else {
+            items.push(M::Header(format!("{total} pending transactions").into()));
         }
+        for (name, count, entries) in
+            [("Copies", copy_count, copies), ("Moves", move_count, moves), ("Restores", restore_count, restores)]
+        {
+            if !entries.is_empty() {
+                let label = if read_failed { name.to_owned() } else { format!("{name} ({count})") };
+                items.push(M::submenu(label, entries));
+            }
+        }
+        items
     }
 
     pub(super) fn playlist_panel_menu(&self, cx: &App) -> Vec<M> {
@@ -3391,7 +3403,7 @@ impl PlayerView {
             items.splice(
                 0..0,
                 std::iter::once(M::Header("HISTORY".into()))
-                    .chain(self.history_menu_items(HistoryScope::Playlist, cx))
+                    .chain(self.history_menu_items(cx))
                     .chain([M::Header("PLAYLIST".into()), self.recycle_bin_menu_item()]),
             );
         }
@@ -3539,7 +3551,7 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) {
         if !self.playlist_library.writable {
-            self.osd("Could not set thumbnail — this playlist is open for viewing only.", cx);
+            self.osd("Could not set thumbnail - this playlist is open for viewing only.", cx);
             return;
         }
         let Some(selection) = crate::playlist::collections::ThumbnailSelection::frame(key.stream, preview.time) else {
@@ -3648,7 +3660,7 @@ impl PlayerView {
             .enabled(self.playlist_library.writable),
         ];
         v.push(M::Header("HISTORY".into()));
-        v.extend(self.history_menu_items(HistoryScope::Playlist, cx));
+        v.extend(self.history_menu_items(cx));
         let copy = ids.clone();
         v.push(M::Header("TRANSFER".into()));
         v.push(

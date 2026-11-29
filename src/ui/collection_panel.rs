@@ -481,18 +481,19 @@ impl PlayerView {
             Ok(false) => {}
             Err(err) => {
                 log::warn!("Could not reorder playlist {id}: {err}");
-                self.osd(format!("Could not change the order of \"{name}\" — {err}."), cx);
+                self.osd(format!("Could not change the order of \"{name}\" - {err}."), cx);
             }
         }
         cx.notify();
     }
 
     pub(super) fn replay_collection_order(&mut self, redo: bool, cx: &mut Context<Self>) {
-        if !self.collection_can_reorder(cx) {
-            self.osd("Unlock playlist order and use unfiltered manual sorting to change the order", cx);
+        if self.settings.collection_order_locked {
+            self.osd("Unlock playlist order to undo or redo reordering", cx);
             return;
         }
         let action_label = self.playlist_library.collection_history_action_label(redo);
+        let sequence = self.playlist_library.collection_history_sequence(redo);
         match self.playlist_library.replay_collection_order(redo) {
             Ok(Some(_)) => {
                 self.enforce_history_budget();
@@ -501,7 +502,10 @@ impl PlayerView {
                 self.collection_panel.clear_order_drag();
                 self.collection_panel.headers = self.playlist_library.playlist_summary_headers(false);
                 if let Some(selected) = self.collection_panel.selected
-                    && let Some(index) = self.playlist_library.playlist_index(selected)
+                    && let Some(index) = self
+                        .collection_indices(cx)
+                        .iter()
+                        .position(|&i| self.collection_panel.headers[i].id == selected)
                 {
                     self.collection_panel.scroll.scroll_to_item(index, gpui::ScrollStrategy::Bottom);
                 }
@@ -514,7 +518,11 @@ impl PlayerView {
                 cx,
             ),
             Err(err) => {
-                self.osd(format!("Could not {} collection order — {err}", if redo { "redo" } else { "undo" }), cx)
+                // A failed write keeps its command; an incompatible order discards the branch.
+                if sequence.is_some() && self.playlist_library.collection_history_sequence(redo).is_none() {
+                    self.apply_history_boundary(crate::playlist::HistoryBoundary::lost_branch(sequence, redo));
+                }
+                self.osd(format!("Could not {} collection order - {err}", if redo { "redo" } else { "undo" }), cx)
             }
         }
         cx.notify();
@@ -555,7 +563,7 @@ impl PlayerView {
             .enabled(enabled && index < last),
         ];
         items.push(MenuItem::Separator);
-        items.extend(self.history_menu_items(super::player::HistoryScope::Collection, cx));
+        items.extend(self.history_menu_items(cx));
         self.open_menu(items, window.mouse_position(), None, cx);
     }
 
@@ -1362,7 +1370,9 @@ impl PlayerView {
                                     }
                                     this.collection_panel.selected = Some(id);
                                     window.focus(&this.collection_panel.focus);
-                                    if ev.click_count() >= 2 {
+                                    if (this.settings.collection_activate_on_single_click && ev.click_count() == 1)
+                                        || (!this.settings.collection_activate_on_single_click && ev.click_count() >= 2)
+                                    {
                                         this.activate_collection_playlist(id, window, cx);
                                     }
                                     cx.stop_propagation();

@@ -24,7 +24,7 @@ static ALLOC: mem::Alloc = mem::Alloc;
 use std::path::PathBuf;
 
 const HELP: &str = "\
-MavPlayer — play video, music, streams, DVDs and audio CDs
+MavPlayer - play video, music, streams, DVDs and audio CDs
 
 USAGE:
     mavplayer [OPTIONS] [FILE | FOLDER | URL | dvd://[TITLE][/DEVICE] | cdda://[TRACK][/DEVICE]] ...
@@ -69,7 +69,7 @@ struct Args {
 
 fn workspace_access_or_exit() -> std::fs::File {
     playlist::collections::maintenance_lock::workspace_access(&settings::config_dir()).unwrap_or_else(|err| {
-        eprintln!("mavplayer: Could not open configuration — {err}");
+        eprintln!("mavplayer: Could not open configuration - {err}");
         std::process::exit(1);
     })
 }

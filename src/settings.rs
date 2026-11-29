@@ -75,6 +75,33 @@ pub enum OpenMode {
     Append,
 }
 
+/// Whether to open the saved item when entering a playlist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistEntryPlayback {
+    None,
+    #[default]
+    Paused,
+    Playing,
+}
+
+impl PlaylistEntryPlayback {
+    pub fn paused(self) -> Option<bool> {
+        match self {
+            Self::None => None,
+            Self::Paused => Some(true),
+            Self::Playing => Some(false),
+        }
+    }
+
+    pub fn choices() -> Vec<(String, Self)> {
+        vec![
+            ("Do not open any media".into(), Self::None),
+            ("Open last played item (paused)".into(), Self::Paused),
+            ("Resume playback of last played item".into(), Self::Playing),
+        ]
+    }
+}
+
 /// What playback does while the progress bar is held down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeekDragMode {
@@ -326,6 +353,7 @@ pub struct Settings {
     pub collection_panel_width: f32,
     pub collection_panel_replace: bool,
     pub collection_close_on_activate: bool,
+    pub collection_activate_on_single_click: bool,
     pub trash_retention_days: u32,
     pub collection_panel_thumbnails: PlaylistThumbnails,
     pub collection_order_locked: bool,
@@ -348,6 +376,8 @@ pub struct Settings {
     pub auto_play_next: bool,
     /// Files you open start paused (moving on to the next item never does).
     pub start_paused: bool,
+    pub playlist_entry_playback: PlaylistEntryPlayback,
+    pub startup_playlist_playback: PlaylistEntryPlayback,
     pub open_mode: OpenMode,
     pub when_running: RunningMode,
     /// Closing the window leaves MavPlayer running with a system tray icon,
@@ -468,6 +498,7 @@ impl Default for Settings {
             collection_panel_width: 280.,
             collection_panel_replace: false,
             collection_close_on_activate: false,
+            collection_activate_on_single_click: false,
             trash_retention_days: 0,
             collection_panel_thumbnails: PlaylistThumbnails::StaticInline,
             collection_order_locked: false,
@@ -482,6 +513,8 @@ impl Default for Settings {
             resume_playback: true,
             auto_play_next: true,
             start_paused: false,
+            playlist_entry_playback: PlaylistEntryPlayback::Paused,
+            startup_playlist_playback: PlaylistEntryPlayback::Paused,
             open_mode: OpenMode::Replace,
             when_running: RunningMode::NewWindow,
             keep_in_tray: false,
@@ -893,11 +926,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playlist_entry_playback_preferences_roundtrip() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.playlist_entry_playback, PlaylistEntryPlayback::Paused);
+        assert_eq!(settings.startup_playlist_playback, PlaylistEntryPlayback::Paused);
+        assert_eq!(PlaylistEntryPlayback::None.paused(), None);
+        assert_eq!(PlaylistEntryPlayback::Paused.paused(), Some(true));
+        assert_eq!(PlaylistEntryPlayback::Playing.paused(), Some(false));
+        settings.playlist_entry_playback = PlaylistEntryPlayback::None;
+        settings.startup_playlist_playback = PlaylistEntryPlayback::Playing;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.playlist_entry_playback, PlaylistEntryPlayback::None);
+        assert_eq!(restored.startup_playlist_playback, PlaylistEntryPlayback::Playing);
+    }
+
+    #[test]
     fn collection_panel_preferences_roundtrip() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.collection_panel_width, 280.);
         assert!(!settings.collection_panel_replace);
         assert!(!settings.collection_close_on_activate);
+        assert!(!settings.collection_activate_on_single_click);
         assert_eq!(settings.collection_panel_thumbnails, PlaylistThumbnails::StaticInline);
         settings.collection_panel_thumbnails = PlaylistThumbnails::None;
         assert!(!settings.collection_order_locked);
@@ -908,10 +957,12 @@ mod tests {
         settings.collection_panel_width = 350.;
         settings.collection_panel_replace = true;
         settings.collection_close_on_activate = true;
+        settings.collection_activate_on_single_click = true;
         let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.collection_panel_width, 350.);
         assert!(restored.collection_panel_replace);
         assert!(restored.collection_close_on_activate);
+        assert!(restored.collection_activate_on_single_click);
         assert_eq!(restored.collection_panel_thumbnails, PlaylistThumbnails::None);
         assert!(restored.collection_order_locked);
         assert_eq!(restored.collection_playlist_sort, CollectionPlaylistSort::Duration);

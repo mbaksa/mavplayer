@@ -12,8 +12,8 @@ use crate::fuzzy::{SearchField, SearchQuery};
 use crate::icons::Icon;
 use crate::playlist;
 use crate::settings::{
-    BUNDLED_SUB_FONT_FAMILY, BarControl, DEFAULT_SUB_FONT_FAMILY, IconTheme, OpenMode, RunningMode, ScrollAction,
-    SeekDragMode, SubPosition, SubStyle, ThemeMode,
+    BUNDLED_SUB_FONT_FAMILY, BarControl, DEFAULT_SUB_FONT_FAMILY, IconTheme, OpenMode, PlaylistEntryPlayback,
+    RunningMode, ScrollAction, SeekDragMode, SubPosition, SubStyle, ThemeMode,
 };
 use gpui::{
     AnyElement, ClickEvent, Context, Focusable, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Resource,
@@ -224,11 +224,13 @@ impl PlayerView {
         self.close_dialog(window, cx);
         if menus {
             self.save_current_position();
+            self.invalidate_untracked_playlist_edit();
             self.playlist.clear();
             self.playlist.add(vec![engine::MediaSource::Dvd { path, title: 0, angle: 1 }]);
             self.play_index(0, window, cx);
             return;
         }
+        self.invalidate_untracked_playlist_edit();
         self.playlist.clear();
         match self.dvd_titles.as_ref().filter(|(p, _)| *p == path).and_then(|(_, t)| disc::main_title(t)) {
             Some(n) => self.play_dvd_title(path, n, window, cx),
@@ -2612,7 +2614,7 @@ impl PlayerView {
                     )
                     .into_any_element();
                 self.modal(
-                    &format!("{BUNDLED_SUB_FONT_FAMILY} — SIL Open Font License 1.1"),
+                    &format!("{BUNDLED_SUB_FONT_FAMILY} - SIL Open Font License 1.1"),
                     650.,
                     body.into_any_element(),
                     Some(back),
@@ -3364,6 +3366,28 @@ impl PlayerView {
                         s.start_paused,
                         |t, _| t.settings.start_paused = !t.settings.start_paused,
                         cx,
+                    ))
+                    .child(self.row(
+                        "When switching playlists",
+                        Some("Applies when entering a playlist without explicitly choosing an item."),
+                        self.choice(
+                            "playlist-entry-playback",
+                            PlaylistEntryPlayback::choices(),
+                            s.playlist_entry_playback,
+                            |t, v, _| t.settings.playlist_entry_playback = v,
+                            cx,
+                        ),
+                    ))
+                    .child(self.row(
+                        "On application startup",
+                        Some("Applies when restoring the previous playlist without opening files explicitly."),
+                        self.choice(
+                            "startup-playlist-playback",
+                            PlaylistEntryPlayback::choices(),
+                            s.startup_playlist_playback,
+                            |t, v, _| t.settings.startup_playlist_playback = v,
+                            cx,
+                        ),
                     ))
                     .child(self.toggle_row(
                         "autonext",
@@ -4563,6 +4587,7 @@ impl PlayerView {
                             })
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.close_dialog(w, cx);
+                                this.invalidate_untracked_playlist_edit();
                                 this.playlist.clear();
                                 this.play_dvd_title(p.clone(), n, w, cx);
                             })),
@@ -4647,6 +4672,7 @@ impl PlayerView {
                     move |this, _, w, cx| {
                         this.close_dialog(w, cx);
                         this.save_current_position();
+                        this.invalidate_untracked_playlist_edit();
                         this.playlist.clear();
                         let sources = files.iter().map(|f| engine::MediaSource::File(f.clone())).collect();
                         this.open_sources(sources, w, cx);

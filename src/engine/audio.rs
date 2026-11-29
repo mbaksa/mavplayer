@@ -559,7 +559,7 @@ pub fn open_output(
     let link = OutputLink::new(Feed { ctx: ctx.clone(), stop, token: 0 }, cfg, media_channels);
     if STUCK_OPENS.load(Ordering::Acquire) > 0 {
         log::warn!("an earlier audio device open still hangs; playing without sound");
-        ctx.emit(PlayerEvent::Warning("The audio device isn't responding — playing without sound".into()));
+        ctx.emit(PlayerEvent::Warning("The audio device isn't responding - playing without sound".into()));
         let fmt = silent_format(mode, media_channels);
         let (f2, l2) = (fmt.clone(), link.clone());
         let sink = std::thread::Builder::new().name("audio-null".into()).spawn(move || null_sink(&l2, f2))?;
@@ -641,7 +641,7 @@ pub fn open_output(
             Err(e) => {
                 // No usable device: keep playing in real time without sound.
                 log::warn!("audio output unavailable: {e:#}");
-                link.current().emit(PlayerEvent::Warning("No audio device available — playing without sound".into()));
+                link.current().emit(PlayerEvent::Warning("No audio device available - playing without sound".into()));
                 let fmt = silent_format(mode, media_channels);
                 let _ = tx.send(fmt.clone());
                 null_sink(&link, fmt);
@@ -655,7 +655,7 @@ pub fn open_output(
             // own if the device ever answers) and play silently instead.
             STUCK_OPENS.fetch_add(1, Ordering::AcqRel);
             log::warn!("audio device did not open within {DEVICE_OPEN_TIMEOUT:?}; playing without sound");
-            ctx.emit(PlayerEvent::Warning("The audio device isn't responding — playing without sound".into()));
+            ctx.emit(PlayerEvent::Warning("The audio device isn't responding - playing without sound".into()));
             let fmt = silent_format(mode, media_channels);
             let (f2, l2) = (fmt.clone(), link.clone());
             let sink = std::thread::Builder::new().name("audio-null".into()).spawn(move || null_sink(&l2, f2))?;

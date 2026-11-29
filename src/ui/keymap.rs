@@ -121,6 +121,10 @@ commands! {
         ExportPlaylist, "Export playlist…", [];
         ShowMediaInfo, "Media information", ["i", "secondary-i"];
     ]
+    "Management" => [
+        PlaylistUndoReorder, "Undo", ["secondary-z"];
+        PlaylistRedoReorder, "Redo", ["secondary-y", "secondary-shift-z"];
+    ]
     "Window" => [
         TogglePlaylist, "Show / hide playlist", ["secondary-l"];
         PlaylistFilter, "Filter playlist", ["f3"];
@@ -186,11 +190,14 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, Vec<String>>) {
         });
         for k in &keys {
             bindings.push((c.bind)(k, if c.global { None } else { Some(CTX) }));
-            // Browsing another playlist is read-only. Keep playback and window
-            // controls, but don't route Save/Open/Export to the hidden active list.
+            // Browsing another playlist is read-only. Keep playback, window
+            // and chronological history controls, but don't route Save/Open/Export
+            // to the hidden active list.
             if !c.global
-                && (matches!(c.group, "Playback" | "Seeking" | "Audio" | "Subtitles" | "Video" | "Window")
-                    || c.id == "ShowMediaInfo")
+                && (matches!(
+                    c.group,
+                    "Playback" | "Seeking" | "Audio" | "Subtitles" | "Video" | "Window" | "Management"
+                ) || c.id == "ShowMediaInfo")
             {
                 bindings.push((c.bind)(k, Some("BrowsingPlaylist")));
             }
@@ -232,10 +239,6 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, Vec<String>>) {
         KeyBinding::new("delete", PlaylistDelete, playlist),
         KeyBinding::new("enter", PlaylistPlay, playlist),
         KeyBinding::new("secondary-a", PlaylistSelectAll, playlist),
-        KeyBinding::new("secondary-z", PlaylistUndoReorder, playlist),
-        KeyBinding::new("secondary-shift-z", PlaylistRedoReorder, playlist),
-        KeyBinding::new("secondary-z", PlaylistUndoReorder, Some("CollectionBrowser")),
-        KeyBinding::new("secondary-shift-z", PlaylistRedoReorder, Some("CollectionBrowser")),
     ]);
     // A DVD menu's buttons take the arrow keys and Enter (after the rest,
     // so they win over seeking and volume while it shows).

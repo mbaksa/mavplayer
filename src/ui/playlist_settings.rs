@@ -423,7 +423,7 @@ impl PlayerView {
         if !self.playlist_library.writable {
             self.osd(
                 format!(
-                    "Could not change the thumbnail for \"{}\" — this playlist is open for viewing only.",
+                    "Could not change the thumbnail for \"{}\" - this playlist is open for viewing only.",
                     self.playlist_library.name()
                 ),
                 cx,
@@ -454,7 +454,7 @@ impl PlayerView {
                 let action = if self.playlist_library.snapshot().artwork.is_some() { "updated" } else { "cleared" };
                 self.osd(format!("Playlist thumbnail {action}: \"{name}\""), cx);
             }
-            Err(err) => self.osd(format!("Could not change the thumbnail for \"{name}\" — {err}"), cx),
+            Err(err) => self.osd(format!("Could not change the thumbnail for \"{name}\" - {err}"), cx),
         }
         cx.notify();
     }
@@ -494,7 +494,7 @@ impl PlayerView {
     fn set_playlist_artwork_from_preview(&mut self, preview: &Preview, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, request)) = self.begin_playlist_artwork(cx) else { return };
         let Some(sample) = preview.sample() else {
-            self.osd("Could not set the playlist thumbnail — the picture is no longer available.", cx);
+            self.osd("Could not set the playlist thumbnail - the picture is no longer available.", cx);
             return;
         };
         let task = cx.background_executor().spawn(async move { PlaylistArtwork::from_bgra(sample.image).map(Some) });
@@ -509,7 +509,7 @@ impl PlayerView {
         if let Some((_, preview)) = self.playlist_panel_scrub_preview(id) {
             self.set_playlist_artwork_from_preview(&preview, window, cx);
         } else {
-            self.osd("Could not set the playlist thumbnail — wait until the video preview is available.", cx);
+            self.osd("Could not set the playlist thumbnail - wait until the video preview is available.", cx);
         }
     }
 
@@ -726,11 +726,25 @@ impl PlayerView {
                 .child(self.collection_order_controls(cx))
                 .child(heading("BEHAVIOR", t))
                 .child(self.timeline_panel_toggle(
+                    "collection-activate-on-single-click",
+                    "Activate playlist on single click",
+                    self.settings.collection_activate_on_single_click,
+                    true,
+                    "Activate a playlist on a single click instead of a double-click. Enter still activates it.",
+                    |this, _, _, cx| {
+                        this.settings.collection_activate_on_single_click =
+                            !this.settings.collection_activate_on_single_click;
+                        this.settings.save();
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(self.timeline_panel_toggle(
                     "collection-close-on-activate",
                     "Close panel after activating a playlist",
                     self.settings.collection_close_on_activate,
                     true,
-                    "Close the collection panel on double-click or Enter. In replacement mode it always closes.",
+                    "Close the collection panel when activating a playlist. In replacement mode it always closes.",
                     |this, _, _, cx| {
                         this.settings.collection_close_on_activate = !this.settings.collection_close_on_activate;
                         this.settings.save();

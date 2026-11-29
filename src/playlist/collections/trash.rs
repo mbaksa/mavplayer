@@ -1164,13 +1164,13 @@ pub(crate) fn queued_restore_summaries(
             return Err(io::Error::other("Restoration has conflicting confirmation and rejection records"));
         }
         let (status, can_cancel) = if let Some(rejection) = rejection {
-            (if rejection.cancelled { "Cancelled — awaiting cleanup" } else { "Rejected — awaiting cleanup" }, false)
+            (if rejection.cancelled { "Cancelled - awaiting cleanup" } else { "Rejected - awaiting cleanup" }, false)
         } else if ack.is_some() || receipt.as_ref().is_some_and(|receipt| receipt.committed) {
-            ("Restored — awaiting confirmation cleanup", false)
+            ("Restored - awaiting confirmation cleanup", false)
         } else if receipt.is_some() {
-            ("Restoration started — reopen the destination if interrupted", false)
+            ("Restoration started - reopen the destination if interrupted", false)
         } else if request.cancellation_requested(paths)? {
-            ("Cancellation requested — awaiting destination", false)
+            ("Cancellation requested - awaiting destination", false)
         } else if !inbound && !request.inbox_path(paths).try_exists()? {
             ("Waiting to deliver restoration request", true)
         } else {
