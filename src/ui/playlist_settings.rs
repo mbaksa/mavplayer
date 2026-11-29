@@ -1,6 +1,6 @@
 //! Compact playlist control panels, using the timeline settings visual style.
 
-use super::menu::{MenuItem, OpenMenu};
+use super::menu::{MenuItem, OpenMenu, PanelMenuAnchor};
 use super::player::PlayerView;
 use super::theme::Theme;
 use super::thumbnails::Preview;
@@ -157,6 +157,9 @@ fn mode_tooltip(mode: P) -> SharedString {
 
 fn action_tooltip(label: &str) -> SharedString {
     let description = match label {
+        "Queue playlist copy…" => {
+            "Copy this playlist to another collection when it can process the request, without removing the original. Check progress in Management > Transactions."
+        }
         "Save current playlist state" => "Save the current contents and state of the playlist for later use.",
         "Import playlist from file…" => "Import entries from an M3U, M3U8 or PLS file into the current playlist.",
         "Copy file path" | "Copy file paths" => "Copy the selected media paths or URLs to the clipboard.",
@@ -378,7 +381,7 @@ impl PlayerView {
             .id(SharedString::from(format!("playlist-panel-action-{index}")))
             .flex_1()
             .min_w_0()
-            .min_h(px(30.))
+            .min_h(if self.menu.as_ref().is_some_and(|m| m.playlist_management.is_some()) { px(26.) } else { px(30.) })
             .flex()
             .items_center()
             .gap_1()
@@ -400,6 +403,14 @@ impl PlayerView {
             .when(enabled, |d| {
                 d.cursor_pointer().hover(|s| s.bg(t.hover)).on_click(cx.listener(
                     move |this, ev: &gpui::ClickEvent, window, cx| {
+                        if let Some(menu) = this.menu.as_ref()
+                            && let Some(id) = menu.playlist_management
+                            && (this.playlist_library.playlist_index(id).is_none()
+                                || (this.playlist_library.active_playlist_id() == Some(id)) != menu.playlist_properties)
+                        {
+                            this.close_menu(cx);
+                            return;
+                        }
                         if let Some(run) = &run {
                             this.playlist_previews.pointer = Some(ev.position());
                             if !keep_open {
@@ -526,8 +537,8 @@ impl PlayerView {
         let writable = self.playlist_library.writable;
         let target = div()
             .id("playlist-artwork-drop")
-            .w(px(144.))
-            .h(px(81.))
+            .w(px(112.))
+            .h(px(63.))
             .flex_none()
             .flex()
             .items_center()
@@ -536,7 +547,7 @@ impl PlayerView {
             .border_1()
             .border_color(t.border)
             .bg(t.surface_alt)
-            .when_some(preview, |d, p| d.child(p.element(140., 77.)))
+            .when_some(preview, |d, p| d.child(p.element(108., 59.)))
             .when(!has_preview, |d| {
                 d.child(
                     div()
@@ -578,7 +589,6 @@ impl PlayerView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_size(px(13.)).child(self.playlist_library.name().to_owned()))
                 .child(self.playlist_action_button(10000, &choose, cx))
                 .child(self.playlist_action_button(10001, &clear, cx)),
         )
@@ -588,12 +598,63 @@ impl PlayerView {
         let bounds = self.playlist_bounds.get();
         let width = px(420.).min((window.viewport_size().width - px(8.)).max(px(100.)));
         let pos = point((bounds.left() - width - px(4.)).max(px(4.)), bounds.top().max(px(4.)));
-        let items = self.playlist_panel_menu(cx);
-        self.open_menu(items, pos, None, cx);
+        self.open_menu(Vec::new(), pos, None, cx);
         if let Some(menu) = self.menu.as_mut() {
             menu.playlist_context = true;
             menu.playlist_settings = true;
+            menu.panel_anchor = Some(PanelMenuAnchor::Playlist);
             menu.min_width = px(420.);
+        }
+    }
+
+    pub(super) fn open_playlist_properties(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let bounds = self.playlist_bounds.get();
+        let width = px(380.).min((window.viewport_size().width - px(8.)).max(px(100.)));
+        let pos = point((bounds.left() - width - px(4.)).max(px(4.)), bounds.top().max(px(4.)));
+        self.open_playlist_actions(pos, cx);
+    }
+
+    pub(super) fn open_playlist_actions(&mut self, pos: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let items = self.playlist_panel_menu(cx);
+        if let Some(id) = self.playlist_library.active_playlist_id() {
+            self.open_playlist_management(id, items, pos, true, cx);
+        } else {
+            self.open_menu(items, pos, None, cx);
+        }
+    }
+
+    pub(super) fn open_playlist_management(
+        &mut self,
+        id: PlaylistId,
+        items: Vec<MenuItem>,
+        pos: gpui::Point<gpui::Pixels>,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = items;
+        items.retain(|item| !matches!(item, MenuItem::Action { label, .. } if label.as_ref() == "Rename playlist…"));
+        let width = px(380.);
+        let mut pos = pos;
+        let mut anchor = None;
+        if self.playlist_region_shown() {
+            let bounds = if self.collection_panel.open {
+                self.collection_panel.region_bounds.get()
+            } else {
+                self.playlist_bounds.get()
+            };
+            if bounds.size.width > px(0.) {
+                anchor = Some(PanelMenuAnchor::Region);
+                pos.x = (bounds.left() - width - px(4.)).max(px(4.));
+                pos.y = bounds.top().max(px(4.));
+            }
+        }
+        self.open_menu(items, pos, None, cx);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.playlist_context = true;
+            menu.playlist_management = Some(id);
+            menu.panel_anchor = anchor;
+            menu.playlist_properties = active;
+            menu.min_width = width;
         }
     }
 
@@ -605,12 +666,34 @@ impl PlayerView {
         };
         let width = px(400.).min((window.viewport_size().width - px(8.)).max(px(100.)));
         let pos = point((bounds.left() - width - px(4.)).max(px(4.)), bounds.top().max(px(4.)));
-        let items = self.collection_panel_menu(cx);
-        self.open_menu(items, pos, None, cx);
+        self.open_menu(Vec::new(), pos, None, cx);
         if let Some(menu) = self.menu.as_mut() {
             menu.playlist_context = true;
             menu.collection_settings = true;
+            menu.panel_anchor = Some(PanelMenuAnchor::Region);
             menu.min_width = px(400.);
+        }
+    }
+
+    pub(super) fn open_collection_actions(&mut self, pos: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        self.stop_playlist_pan();
+        self.collection_panel.clear_scrub();
+        let items = self.collection_panel_menu(cx);
+        let playlist = self.playlist_bounds.get();
+        let (anchor, bounds) = if self.playlist_shown() && playlist.contains(&pos) {
+            (PanelMenuAnchor::Playlist, playlist)
+        } else if self.collection_panel.open {
+            (PanelMenuAnchor::Region, self.collection_panel.region_bounds.get())
+        } else {
+            (PanelMenuAnchor::Playlist, playlist)
+        };
+        self.open_menu(items, pos, None, cx);
+        if bounds.size.width > px(0.)
+            && self.playlist_region_shown()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            menu.panel_anchor = Some(anchor);
+            menu.panel_offset = Some(point(pos.x - bounds.left(), pos.y - bounds.top()));
         }
     }
 
@@ -631,17 +714,21 @@ impl PlayerView {
             items.insert(index + 1, reset);
         }
         let viewport = window.viewport_size();
-        let mut width = menu.min_width.min((viewport.width - px(8.)).max(px(100.)));
-        if !menu.playlist_settings && !menu.collection_settings {
+        let mut width = self.panel_menu_width(menu, window);
+        if !menu.playlist_settings && !menu.collection_settings && menu.playlist_management.is_none() {
             let left_space = self.playlist_bounds.get().left() - px(8.);
-            if left_space >= px(180.) {
+            if left_space >= px(280.) {
                 width = width.min(left_space);
             }
         }
         let columns = if width >= px(300.) { 2 } else { 1 };
-        let mut pos = menu.pos;
-        let mut max_h = (viewport.height - px(8.)).clamp(px(100.), px(680.));
-        if !menu.playlist_settings && !menu.collection_settings {
+        let mut pos = self.panel_menu_position(menu, window);
+        let mut max_h = if menu.playlist_management.is_some() {
+            (viewport.height - px(8.)).max(px(1.))
+        } else {
+            (viewport.height - px(8.)).clamp(px(100.), px(680.))
+        };
+        if !menu.playlist_settings && !menu.collection_settings && menu.playlist_management.is_none() {
             // Keep the item panel above the controls, including fullscreen visualizations.
             let playlist = self.playlist_bounds.get();
             let controls = self.control_bounds.get();
@@ -684,13 +771,9 @@ impl PlayerView {
         }
         let scroll = menu.scroll(0);
         let mut body = div().flex().flex_col().gap_1().p_2();
-        if menu.playlist_settings {
-            body = body
-                .child(heading("PLAYLIST THUMBNAIL", t))
-                .child(self.playlist_artwork_panel(cx))
-                .child(heading("THUMBNAIL DISPLAY", t))
-                .child(self.playlist_mode_cards(P::ALL.len(), cx))
-                .child(self.timeline_panel_toggle(
+        if menu.playlist_settings && !menu.playlist_properties {
+            body = body.child(heading("THUMBNAIL DISPLAY", t)).child(self.playlist_mode_cards(P::ALL.len(), cx)).child(
+                self.timeline_panel_toggle(
                     "playlist-panel-autohide",
                     if self.in_fullscreen { "Autohide playlist in fullscreen" } else { "Autohide playlist in window" },
                     self.playlist_autohide(),
@@ -701,22 +784,100 @@ impl PlayerView {
                         this.apply_settings(cx);
                     },
                     cx,
-                ));
+                ),
+            );
         }
-        if menu.playlist_settings {
-            body = body
-                .child(heading("ITEM ORDER", t))
-                .child(self.playlist_order_controls(cx))
-                .child(heading("AUTOSAVE", t))
-                .child(self.timeline_panel_toggle(
-                    "playlist-panel-autosave",
-                    "Auto save playlist",
-                    self.playlist_library.autosave(),
-                    self.playlist_library.writable,
-                    "Automatically save changes to this playlist.",
-                    |this, _, _, cx| this.toggle_playlist_autosave(cx),
-                    cx,
-                ));
+        if menu.playlist_settings && !menu.playlist_properties {
+            body = body.child(heading("ITEM ORDER", t)).child(self.playlist_order_controls(cx));
+        }
+        let management_target = menu.playlist_management;
+        let management_valid = management_target.is_none_or(|id| {
+            self.playlist_library.playlist_index(id).is_some()
+                && (self.playlist_library.active_playlist_id() == Some(id)) == menu.playlist_properties
+        });
+        if !management_valid {
+            items.clear();
+            body = body.child("Playlist selection has changed. Close and reopen this panel.");
+        }
+        if let Some(id) = management_target.filter(|_| management_valid) {
+            if let Some(index) = self.playlist_library.playlist_index(id) {
+                let slot = &self.playlist_library.slots[index];
+                let summary = self.collection_panel.browse_summary(id);
+                let count = if menu.playlist_properties {
+                    self.playlist.items.len()
+                } else {
+                    self.playlist_library.playlist_browse_snapshot(id).map_or(0, |snapshot| snapshot.sources.len())
+                };
+                let editable = menu.playlist_properties && self.playlist_library.writable;
+                let rename = div()
+                    .id("management-rename")
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(4.))
+                    .text_size(px(17.))
+                    .text_color(if editable { t.text } else { t.text_disabled })
+                    .child("✎")
+                    .tooltip(tooltip(
+                        if editable { "Rename playlist" } else { "Activate this playlist to rename it." },
+                        t,
+                    ))
+                    .when(editable, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(t.hover)).on_click(cx.listener(move |this, _, w, cx| {
+                            if this.playlist_library.active_playlist_id() == Some(id) && this.playlist_library.writable
+                            {
+                                this.show_dialog(super::dialogs::Dialog::NamePlaylist(true), w, cx);
+                            }
+                        }))
+                    });
+                let autosave = self
+                    .timeline_panel_toggle(
+                        "management-autosave",
+                        "Autosave",
+                        slot.autosave,
+                        editable,
+                        if menu.playlist_properties {
+                            "Automatically save changes to this playlist."
+                        } else {
+                            "Activate this playlist to change Autosave."
+                        },
+                        move |this, _, _, cx| {
+                            if this.playlist_library.active_playlist_id() == Some(id) && this.playlist_library.writable
+                            {
+                                this.toggle_playlist_autosave(cx);
+                            }
+                        },
+                        cx,
+                    )
+                    .flex_none()
+                    .w(px(120.))
+                    .p(px(0.));
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().min_w_0().text_size(px(15.)).truncate().child(slot.name.clone()))
+                            .child(rename)
+                            .child(div().flex_1())
+                            .child(autosave),
+                    )
+                    .child(div().text_size(px(11.)).text_color(t.text_dim).child(format!(
+                        "{count} items{}",
+                        summary.map_or(String::new(), |s| format!(" · {}", s.duration_label()))
+                    )));
+                if !menu.playlist_properties {
+                    body = body.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_dim)
+                            .child("Activate this playlist to edit its properties and contents."),
+                    );
+                }
+            }
+        }
+        if menu.playlist_properties && management_valid {
+            body = body.child(self.playlist_artwork_panel(cx));
         }
         if menu.collection_settings {
             body = body
@@ -724,6 +885,16 @@ impl PlayerView {
                 .child(self.collection_mode_cards(P::ALL.len(), cx))
                 .child(heading("PLAYLIST ORDER", t))
                 .child(self.collection_order_controls(cx))
+                .child(heading("LAYOUT", t))
+                .child(self.timeline_panel_toggle(
+                    "collection-panel-replace-media",
+                    "Replace the media playlist panel",
+                    self.settings.collection_panel_replace,
+                    true,
+                    "Use the same panel space for playlists and media items.",
+                    |this, _, w, cx| this.set_collection_panel_replace(!this.settings.collection_panel_replace, w, cx),
+                    cx,
+                ))
                 .child(heading("BEHAVIOR", t))
                 .child(self.timeline_panel_toggle(
                     "collection-activate-on-single-click",
@@ -833,7 +1004,9 @@ impl PlayerView {
             match &items[i] {
                 MenuItem::Header(label) => {
                     section = label.as_ref();
-                    body = body.child(div().mt_1().h(px(1.)).bg(t.border)).child(heading(label.clone(), t));
+                    body = body
+                        .when(menu.playlist_management.is_none(), |d| d.child(div().mt_1().h(px(1.)).bg(t.border)))
+                        .child(heading(label.clone(), t));
                     i += 1;
                 }
                 MenuItem::Separator => {
@@ -851,7 +1024,7 @@ impl PlayerView {
                         for index in start..i {
                             let item = &items[index];
                             let is_audio = matches!(item, MenuItem::Action { label, .. } if label.contains("waveform"));
-                            let button = self.playlist_action_button(index, item, cx);
+                            let button = div().flex_none().flex().child(self.playlist_action_button(index, item, cx));
                             if is_audio {
                                 audio = audio.child(button);
                             } else {
@@ -893,7 +1066,7 @@ impl PlayerView {
             .py_1()
             .border_b_1()
             .border_color(t.border)
-            .when(menu.playlist_settings || menu.collection_settings, |d| {
+            .when(menu.playlist_settings || menu.collection_settings || menu.playlist_management.is_some(), |d| {
                 d.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -909,9 +1082,13 @@ impl PlayerView {
                 )
             })
             .child(if menu.collection_settings {
-                "Collection settings"
+                "Collection panel settings"
+            } else if menu.playlist_management.is_some() {
+                "Playlist management"
+            } else if menu.playlist_properties {
+                "Playlist properties"
             } else if menu.playlist_settings {
-                "Playlist settings"
+                "Playlist panel settings"
             } else {
                 "Playlist item actions"
             })

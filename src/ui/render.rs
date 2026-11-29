@@ -2040,7 +2040,7 @@ impl PlayerView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.open_collection_settings(window, cx);
+                    this.open_collection_actions(window.mouse_position(), cx);
                     cx.stop_propagation();
                 }),
             )
@@ -2161,7 +2161,7 @@ impl PlayerView {
             .child(self.icon_button(
                 "pl-settings",
                 Icon::Settings,
-                "Playlist settings",
+                "Playlist panel settings",
                 t,
                 |this, _, w, cx| this.open_playlist_settings(w, cx),
                 cx,
@@ -3054,8 +3054,8 @@ impl PlayerView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.open_playlist_settings(window, cx);
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.open_playlist_actions(ev.position, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -3176,7 +3176,10 @@ impl PlayerView {
     }
 
     pub(super) fn collection_panel_menu(&self, cx: &App) -> Vec<M> {
-        self.collection_management_menu(cx, false)
+        let mut items = self.collection_management_menu(cx, true);
+        items.extend([M::Separator, self.transfers_menu_item(), self.recycle_bin_menu_item(), M::Separator]);
+        items.extend(self.history_menu_items(cx));
+        items
     }
 
     /// A snapshot of pending cross-collection operations, displayed as a normal
@@ -3294,7 +3297,31 @@ impl PlayerView {
     }
 
     pub(super) fn playlist_panel_menu(&self, cx: &App) -> Vec<M> {
-        self.playlist_commands_menu(cx, false)
+        let mut items = self.playlist_commands_menu(cx, false);
+        if let Some(index) =
+            items.iter().position(|item| matches!(item, M::Header(label) if label.as_ref() == "PLAYLIST"))
+        {
+            items.drain(..index);
+        }
+        items.retain(|item| {
+            !matches!(item, M::Action { label, .. } if matches!(label.as_ref(),
+            "Playlist management…" | "Rename playlist…" | "Import playlist from file…"))
+        });
+        // Present the playlist commands in two compact rows, rather than menu order.
+        let mut ordered = vec![M::Header("PLAYLIST".into())];
+        for name in ["Duplicate playlist…", "Recycle Bin…", "New playlist…", "Delete playlist…"] {
+            if let Some(index) =
+                items.iter().position(|item| matches!(item, M::Action { label, .. } if label.as_ref() == name))
+            {
+                ordered.push(items.remove(index));
+            }
+        }
+        if matches!(items.first(), Some(M::Header(label)) if label.as_ref() == "PLAYLIST") {
+            items.remove(0);
+        }
+        ordered.append(&mut items);
+        let items = ordered;
+        items
     }
 
     pub(super) fn playlist_commands_menu(&self, cx: &App, compact: bool) -> Vec<M> {
@@ -3305,6 +3332,7 @@ impl PlayerView {
                     && (it.audio_stream.is_some() || !it.probed || it.duration.is_none())
             });
         let mut items = vec![
+            M::action("Playlist management…", |this, w, cx| this.open_playlist_properties(w, cx)).icon(Icon::Settings),
             M::action("Rename playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::NamePlaylist(true), w, cx)
             })
@@ -3314,7 +3342,7 @@ impl PlayerView {
             })
             .icon(Icon::Delete)
             .enabled(self.playlist_library.can_delete()),
-            M::action("Duplicate playlist as…", |this, w, cx| {
+            M::action("Duplicate playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::DuplicatePlaylist, w, cx)
             })
             .enabled(self.playlist_library.writable),
@@ -3331,7 +3359,7 @@ impl PlayerView {
                 this.open_copy_playlist(super::menu::CopyChoice::MovePlaylist, w, cx)
             })
             .enabled(self.playlist_library.can_delete() && self.playlist_library.collection_id().is_some()),
-            M::action("Send playlist to collection inbox…", |this, w, cx| {
+            M::action("Queue playlist copy…", |this, w, cx| {
                 this.open_copy_playlist(super::menu::CopyChoice::QueuePlaylist, w, cx)
             }),
         ];

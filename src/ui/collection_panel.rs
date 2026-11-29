@@ -528,7 +528,7 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn open_collection_playlist_order_menu(&mut self, id: PlaylistId, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_collection_playlist_actions(&mut self, id: PlaylistId, window: &mut Window, cx: &mut Context<Self>) {
         use super::menu::MenuItem;
         let Some(index) = self.playlist_library.playlist_index(id) else {
             return;
@@ -539,7 +539,11 @@ impl PlayerView {
         self.collection_panel.clear_scrub();
         self.collection_panel.selected = Some(id);
         window.focus(&self.collection_panel.focus);
+        let active = self.playlist_library.active_playlist_id() == Some(id);
         let mut items = vec![
+            MenuItem::action("Activate playlist", move |this, w, cx| this.activate_collection_playlist(id, w, cx))
+                .enabled(!active),
+            MenuItem::Header("ORDER IN COLLECTION".into()),
             MenuItem::action("Move up", move |this, _, cx| {
                 if let Some(i) = this.playlist_library.playlist_index(id) {
                     this.reorder_collection_playlist(id, i.saturating_sub(1), cx);
@@ -562,9 +566,10 @@ impl PlayerView {
             })
             .enabled(enabled && index < last),
         ];
-        items.push(MenuItem::Separator);
-        items.extend(self.history_menu_items(cx));
-        self.open_menu(items, window.mouse_position(), None, cx);
+        if active {
+            items.extend(self.playlist_panel_menu(cx));
+        }
+        self.open_playlist_management(id, items, window.mouse_position(), active, cx);
     }
 
     pub(super) fn set_collection_panel_replace(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1360,7 +1365,7 @@ impl PlayerView {
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                        this.open_collection_playlist_order_menu(id, window, cx);
+                                        this.open_collection_playlist_actions(id, window, cx);
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -1466,7 +1471,7 @@ impl PlayerView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.open_collection_settings(window, cx);
+                    this.open_collection_actions(window.mouse_position(), cx);
                     cx.stop_propagation();
                 }),
             )
@@ -1514,7 +1519,7 @@ impl PlayerView {
         let settings = self.icon_button(
             "collection-panel-settings",
             Icon::Settings,
-            "Collection settings",
+            "Collection panel settings",
             t,
             |this, _, w, cx| {
                 this.stop_playlist_pan();
@@ -1637,7 +1642,12 @@ impl PlayerView {
                     .child(if durations_pending {
                         format!("{count} playlists · Calculating durations…")
                     } else {
-                        format!("{count} playlist{} · Double-click to activate", if count == 1 { "" } else { "s" })
+                        let activation = if self.settings.collection_activate_on_single_click {
+                            "Click to activate"
+                        } else {
+                            "Double-click to activate"
+                        };
+                        format!("{count} playlist{} · {activation}", if count == 1 { "" } else { "s" })
                     }),
             )
             .child(

@@ -140,6 +140,12 @@ pub(super) enum CopyChoice {
     ),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PanelMenuAnchor {
+    Playlist,
+    Region,
+}
+
 pub struct OpenMenu {
     pub(super) timeline_settings: bool,
     pub(super) playlist_switch: Option<super::search_combo::SearchCombo>,
@@ -148,9 +154,14 @@ pub struct OpenMenu {
     pub(super) copy_choice: Option<CopyChoice>,
     pub(super) playlist_context: bool,
     pub(super) playlist_settings: bool,
+    pub(super) playlist_properties: bool,
+    pub(super) playlist_management: Option<PlaylistId>,
     pub(super) collection_settings: bool,
     pub(super) playlist_item: Option<u64>,
     pub(super) panel_drag: Option<(Point<Pixels>, Pixels)>,
+    pub(super) panel_anchor: Option<PanelMenuAnchor>,
+    // None places the panel directly beside its anchor; an offset preserves a manual drag or context click.
+    pub(super) panel_offset: Option<Point<Pixels>>,
     pub items: Vec<MenuItem>,
     pub pos: Point<Pixels>,
     /// Which submenu is open at each nesting level.
@@ -199,9 +210,13 @@ impl PlayerView {
             copy_choice: None,
             playlist_context: false,
             playlist_settings: false,
+            playlist_properties: false,
+            playlist_management: None,
             collection_settings: false,
             playlist_item: None,
             panel_drag: None,
+            panel_anchor: None,
+            panel_offset: None,
             items,
             pos,
             open_path: vec![],
@@ -230,6 +245,48 @@ impl PlayerView {
         }
     }
 
+    pub(super) fn panel_menu_origin(&self, anchor: PanelMenuAnchor, window: &Window) -> Option<Point<Pixels>> {
+        if !self.playlist_region_shown() {
+            return None;
+        }
+        let viewport = f32::from(window.viewport_size().width);
+        let region = self.collection_panel.open && matches!(anchor, PanelMenuAnchor::Region);
+        let bounds = if region { self.collection_panel.region_bounds.get() } else { self.playlist_bounds.get() };
+        if bounds.size.width <= px(0.) {
+            return None;
+        }
+        // Use the current viewport, not the bounds from the previous layout, for horizontal placement.
+        let width = if region {
+            self.collection_region_width(viewport)
+        } else {
+            let reserve = if self.collection_panel.open && !self.collection_panel.replace_media { 240. } else { 120. };
+            self.settings.playlist_width.clamp(120., (viewport - reserve).max(120.))
+        };
+        Some(point(px(viewport - width), bounds.top()))
+    }
+
+    pub(super) fn panel_menu_width(&self, menu: &OpenMenu, window: &Window) -> Pixels {
+        let mut width = menu.min_width.min((window.viewport_size().width - px(8.)).max(px(100.)));
+        if menu.playlist_management.is_some()
+            && let Some(origin) = menu.panel_anchor.and_then(|anchor| self.panel_menu_origin(anchor, window))
+            && origin.x - px(8.) >= px(280.)
+        {
+            width = width.min(origin.x - px(8.));
+        }
+        width
+    }
+
+    pub(super) fn panel_menu_position(&self, menu: &OpenMenu, window: &Window) -> Point<Pixels> {
+        let Some(origin) = menu.panel_anchor.and_then(|anchor| self.panel_menu_origin(anchor, window)) else {
+            return menu.pos;
+        };
+        if let Some(offset) = menu.panel_offset {
+            point(origin.x + offset.x, origin.y + offset.y)
+        } else {
+            point((origin.x - self.panel_menu_width(menu, window) - px(4.)).max(px(4.)), origin.y.max(px(4.)))
+        }
+    }
+
     pub fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let theme = self.theme;
@@ -243,7 +300,8 @@ impl PlayerView {
         } else {
             available_h
         };
-        let open_left = menu.pos.x + px(MENU_W * 2.0) > win_w;
+        let menu_pos = self.panel_menu_position(menu, window);
+        let open_left = menu_pos.x + px(MENU_W * 2.0) > win_w;
         // The backdrop takes every click and hover outside the menu, so
         // nothing behind it reacts. A menu-bar menu leaves the menu bar
         // uncovered: hovering another title there switches menus.
@@ -262,6 +320,7 @@ impl PlayerView {
                             m.playlist_context
                                 && !m.playlist_settings
                                 && !m.collection_settings
+                                && m.playlist_management.is_none()
                                 && m.collection_choices.is_none()
                         }) && let Some((id, _)) = this.playlist_item_at(ev.position)
                         {
@@ -287,16 +346,13 @@ impl PlayerView {
                     MouseButton::Right,
                     cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                         this.playlist_previews.pointer = Some(ev.position);
-                        if this.menu.as_ref().is_some_and(|m| m.playlist_context && m.collection_choices.is_none())
-                            && this.playlist_shown()
+                        if this.menu.as_ref().is_some_and(|m| {
+                            m.playlist_context && m.playlist_management.is_none() && m.collection_choices.is_none()
+                        }) && this.playlist_shown()
                             && this.playlist_bounds.get().contains(&ev.position)
                         {
                             if this.collection_header_contains(ev.position) {
-                                if this.menu.as_ref().is_some_and(|m| m.collection_settings) {
-                                    this.close_menu(cx);
-                                } else {
-                                    this.open_collection_settings(window, cx);
-                                }
+                                this.open_collection_actions(ev.position, cx);
                             } else if let Some((id, _)) = this.playlist_item_at(ev.position) {
                                 if this.menu.as_ref().and_then(|m| m.playlist_item) == Some(id) {
                                     this.close_menu(cx);
@@ -306,7 +362,7 @@ impl PlayerView {
                             } else if this.menu.as_ref().is_some_and(|m| m.playlist_settings) {
                                 this.close_menu(cx);
                             } else {
-                                this.open_playlist_settings(window, cx);
+                                this.open_playlist_actions(ev.position, cx);
                             }
                         } else {
                             this.close_menu(cx);
@@ -391,20 +447,29 @@ impl PlayerView {
                 .child(self.timeline_settings_panel(menu, window, cx));
             return Some(deferred(layer).with_priority(10).into_any_element());
         }
-        if menu.playlist_settings || menu.collection_settings {
+        if menu.playlist_settings || menu.collection_settings || menu.playlist_management.is_some() {
             layer = layer
                 .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                    let origin = this
+                        .menu
+                        .as_ref()
+                        .and_then(|menu| menu.panel_anchor)
+                        .and_then(|anchor| this.panel_menu_origin(anchor, window));
+                    let width = this.menu.as_ref().map(|menu| this.panel_menu_width(menu, window));
                     if let Some(menu) = this.menu.as_mut()
                         && let Some((offset, height)) = menu.panel_drag
                     {
                         if ev.pressed_button == Some(MouseButton::Left) {
                             let viewport = window.viewport_size();
-                            let width = menu.min_width.min((viewport.width - px(8.)).max(px(100.)));
+                            let width = width.unwrap_or(menu.min_width);
                             menu.pos = point(
                                 (ev.position.x - offset.x).clamp(px(4.), (viewport.width - width - px(4.)).max(px(4.))),
                                 (ev.position.y - offset.y)
                                     .clamp(px(4.), (viewport.height - height - px(4.)).max(px(4.))),
                             );
+                            if let Some(origin) = origin {
+                                menu.panel_offset = Some(point(menu.pos.x - origin.x, menu.pos.y - origin.y));
+                            }
                         } else {
                             menu.panel_drag = None;
                         }
@@ -433,7 +498,7 @@ impl PlayerView {
                 items = children;
                 level += 1;
             }
-            let width = menu.min_width.min((win_w - px(8.)).max(px(100.)));
+            let width = self.panel_menu_width(menu, window);
             let panel = self.menu_panel(
                 items,
                 level,
@@ -444,10 +509,10 @@ impl PlayerView {
                 &menu.anchors,
                 cx,
             );
-            layer = layer.child(anchored().position(menu.pos).snap_to_window_with_margin(px(4.)).child(panel));
+            layer = layer.child(anchored().position(menu_pos).snap_to_window_with_margin(px(4.)).child(panel));
             return Some(deferred(layer).with_priority(10).into_any_element());
         }
-        layer = layer.child(anchored().position(menu.pos).snap_to_window_with_margin(px(4.)).child(self.menu_panel(
+        layer = layer.child(anchored().position(menu_pos).snap_to_window_with_margin(px(4.)).child(self.menu_panel(
             &menu.items,
             0,
             &menu.open_path,

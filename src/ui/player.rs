@@ -2710,7 +2710,7 @@ impl PlayerView {
         }
         self.retired
             .extend(self.collection_panel.take_retired_artwork_images().into_iter().map(|id| (id, RETIRE_AFTER)));
-        if !self.menu.as_ref().is_some_and(|menu| menu.playlist_settings) {
+        if !self.menu.as_ref().is_some_and(|menu| menu.playlist_properties) {
             self.playlist_artwork_preview.clear();
         }
         self.retired
@@ -4110,7 +4110,7 @@ impl PlayerView {
                     ids.into_iter().enumerate(),
                     cx,
                 );
-                self.osd("Playlist copy queued in the destination collection inbox", cx);
+                self.osd("Playlist copy queued for the destination collection", cx);
             }
             Err(err) => self.osd(format!("Could not queue playlist copy: {err}"), cx),
         }
@@ -5521,7 +5521,11 @@ impl PlayerView {
             self.end_drag(window, cx);
         }
         self.modal_drag_origin = None;
-        self.close_menu(cx);
+        if !(self.dialog == Some(Dialog::NamePlaylist(true))
+            && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some()))
+        {
+            self.close_menu(cx);
+        }
 
         if let Some(Dialog::Integrate) = self.dialog {
             let _ = std::fs::create_dir_all(crate::settings::config_dir());
@@ -6287,7 +6291,6 @@ impl PlayerView {
                 if this.menu.is_some() && this.dialog.is_none() && !this.editing_volume {
                     this.close_menu(cx);
                 } else {
-                    this.close_menu(cx);
                     this.close_dialog(w, cx);
                 }
             },

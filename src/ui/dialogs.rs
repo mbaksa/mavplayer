@@ -82,7 +82,11 @@ impl PlayerView {
             self.modal_offset = (0.0, 0.0);
         }
         self.modal_drag_origin = None;
-        self.menu = None;
+        if !(d == Dialog::NamePlaylist(true)
+            && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some()))
+        {
+            self.menu = None;
+        }
         self.dialog = Some(d);
         // Every dialog (and settings tab) opens scrolled to the top.
         self.modal_scroll.set_offset(gpui::Point::default());
@@ -614,7 +618,15 @@ impl PlayerView {
                         }),
                 ),
         )
-        .with_priority(5)
+        .with_priority(
+            if self.dialog == Some(Dialog::NamePlaylist(true))
+                && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some())
+            {
+                15
+            } else {
+                5
+            },
+        )
         .into_any_element()
     }
 
@@ -2459,7 +2471,7 @@ impl PlayerView {
                         cx,
                     )
                     .into_any_element();
-                self.modal("Duplicate playlist as…", 380., body, Some(footer), cx)
+                self.modal("Duplicate playlist", 380., body, Some(footer), cx)
             }
             Dialog::DeleteCollection => {
                 let body = div().p_4().child(format!(

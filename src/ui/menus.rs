@@ -328,7 +328,8 @@ impl PlayerView {
                 .enabled(self.playlist_library.writable),
         );
         items.push(
-            M::action("Playlist Settings…", |this, w, cx| this.open_playlist_settings(w, cx)).icon(Icon::Settings),
+            M::action("Playlist Panel Settings…", |this, w, cx| this.open_playlist_settings(w, cx))
+                .icon(Icon::Settings),
         );
         items
     }
