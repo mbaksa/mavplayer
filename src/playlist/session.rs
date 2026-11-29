@@ -207,6 +207,38 @@ pub(crate) struct RestoreProgress {
     pub notice: Option<String>,
 }
 
+/// Lightweight display data; request snapshots remain on disk.
+pub(crate) struct RestoreRequestRow {
+    pub operation: uuid::Uuid,
+    pub deletion: uuid::Uuid,
+    pub inbound: bool,
+    pub label: String,
+    pub status: String,
+    pub can_cancel: bool,
+}
+
+/// Distinguish the owner lock from unrelated WouldBlock I/O failures.
+#[derive(Debug)]
+struct CollectionAlreadyOpen {
+    id: CollectionId,
+    name: String,
+}
+
+impl std::fmt::Display for CollectionAlreadyOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Collection \"{}\" is already open in another window.", self.name)
+    }
+}
+
+impl std::error::Error for CollectionAlreadyOpen {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RestoreOutcome {
+    Playlist,
+    Items(usize),
+    Queued(uuid::Uuid),
+}
+
 pub(crate) struct Library {
     storage: Option<CollectionStorage>,
     collection_label: String,
@@ -328,10 +360,7 @@ impl Library {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
                     let name = Self::read_collection(&paths, id)?.name;
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("Collection \"{name}\" is already open in another window."),
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, CollectionAlreadyOpen { id, name }));
                 }
                 Err(std::fs::TryLockError::Error(err)) => return Err(err),
             }
@@ -1204,11 +1233,46 @@ impl Library {
         Ok(selected.len())
     }
 
+    /// Try a direct restore first; only an occupied destination owner lock
+    /// permits automatic queuing. Never queue after a failed transaction.
+    pub(crate) fn trash_restore_to_collection_auto(
+        &mut self,
+        config: &Path,
+        deletion: uuid::Uuid,
+        destination: CollectionId,
+        target: super::collections::trash::QueuedRestoreTarget,
+    ) -> io::Result<RestoreOutcome> {
+        use super::collections::trash::QueuedRestoreTarget;
+        let direct = match &target {
+            QueuedRestoreTarget::Playlist { name } => self
+                .trash_restore_playlist_to_collection(config, deletion, destination, name.as_deref())
+                .map(|_| RestoreOutcome::Playlist),
+            QueuedRestoreTarget::Items { playlist, selected } => self
+                .trash_restore_items_to_collection(config, deletion, Some(selected), destination, *playlist)
+                .map(RestoreOutcome::Items),
+        };
+        match direct {
+            Err(err)
+                if err
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>())
+                    .is_some_and(|busy| busy.id == destination) =>
+            {
+                let result = self.trash_enqueue_restore(config, deletion, destination, target);
+                // Publication may fail after the outbox is written.
+                self.retry_transfers(true);
+                result.map(RestoreOutcome::Queued).map_err(|err| {
+                    io::Error::other(format!("Could not finish submitting restoration: {err}. Check Outgoing restoration requests before retrying."))
+                })
+            }
+            other => other,
+        }
+    }
+
     /// Queue a restoration without taking the destination owner lock. The
     /// request is only a durable intent; the source deletion stays in Trash.
     /// A later owner-side processor will validate the live destination and
     /// acknowledge the durable restoration before source cleanup.
-    #[allow(dead_code)] // Owner-side processing and UI follow separately.
     pub(crate) fn trash_enqueue_restore(
         &self,
         config: &Path,
@@ -1295,7 +1359,6 @@ impl Library {
 
     /// Restore into a different permanent collection, opened exclusively for
     /// this operation. The source remains active and its drafts are untouched.
-    #[allow(dead_code)] // UI integration follows in the next subphase.
     pub(crate) fn trash_restore_items_to_collection(
         &mut self,
         config: &Path,
@@ -1365,7 +1428,6 @@ impl Library {
 
     /// Restore a deleted whole playlist into a different, currently closed
     /// permanent collection. Neither collection's active playback is changed.
-    #[allow(dead_code)] // UI integration follows in a later subphase.
     pub(crate) fn trash_restore_playlist_to_collection(
         &mut self,
         config: &Path,
@@ -1400,7 +1462,8 @@ impl Library {
             return Err(io::Error::other("The destination collection cannot be edited"));
         }
         let target_collection = &target_storage.collection;
-        if target_collection.playlist_order.contains(&before.id) || target.slots.iter().any(|slot| slot.id == before.id) {
+        if target_collection.playlist_order.contains(&before.id) || target.slots.iter().any(|slot| slot.id == before.id)
+        {
             return Err(io::Error::other("The destination already contains this playlist"));
         }
         let requested_name = name.unwrap_or(&before.name).trim();
@@ -1437,7 +1500,8 @@ impl Library {
         // membership, not old orphaned JSON/M3U8 pairs.
         let (paths, index, _index_lock) = Self::open_index(config, false)?;
         for id in index.collection_order {
-            if id != storage.collection.id && id != destination
+            if id != storage.collection.id
+                && id != destination
                 && Self::read_collection(&paths, id)?.playlist_order.contains(&before.id)
             {
                 return Err(io::Error::other("This playlist is already present in another collection"));
@@ -2011,7 +2075,9 @@ impl Library {
     /// Housekeeping is separate from applying destination writes so a failed
     /// acknowledgement cannot prevent a committed playlist reaching the UI.
     pub(crate) fn poll_restore_confirmations(&self, progress: &mut RestoreProgress) -> io::Result<()> {
-        if !self.writable || self.temporary { return Ok(()); }
+        if !self.writable || self.temporary {
+            return Ok(());
+        }
         let Some(storage) = &self.storage else { return Ok(()) };
         let trash = super::collections::trash::TrashStore::new(&storage.paths, storage.collection.id);
         let outgoing = trash.recover_queued_outgoing(&storage.paths, true);
@@ -2022,9 +2088,14 @@ impl Library {
                 progress.cancelled += completion.cancelled;
                 progress.rejected += completion.rejected;
             }
-            Err(err) => { progress.retry = true; return Err(err); }
+            Err(err) => {
+                progress.retry = true;
+                return Err(err);
+            }
         }
-        if incoming.is_err() { progress.retry = true; }
+        if incoming.is_err() {
+            progress.retry = true;
+        }
         incoming
     }
 
@@ -2051,7 +2122,8 @@ impl Library {
             return Ok(());
         }
         let disk = Self::read_collection(&storage.paths, storage.collection.id)?;
-        if disk != storage.collection || !disk.playlist_order.iter().copied().eq(self.slots.iter().map(|slot| slot.id)) {
+        if disk != storage.collection || !disk.playlist_order.iter().copied().eq(self.slots.iter().map(|slot| slot.id))
+        {
             self.writable = false;
             return Err(io::Error::other("Collection changed on disk; reopen it before restoring"));
         }
@@ -2074,12 +2146,16 @@ impl Library {
                 QueuedRestoreTarget::Items { playlist, selected } => (*playlist, selected.clone(), false),
             };
             let selected: std::collections::HashSet<_> = selected.into_iter().collect();
-            if live.ids.iter().any(|id| selected.contains(id)) || self.slots.iter().any(|slot| {
-                slot.saved.ids.iter().chain(&slot.snapshot().ids).any(|id| selected.contains(id))
-            }) {
+            if live.ids.iter().any(|id| selected.contains(id))
+                || self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.saved.ids.iter().chain(&slot.snapshot().ids).any(|id| selected.contains(id)))
+            {
                 progress.notice = Some(format!(
                     "Could not restore \"{}\" because some of its items already exist in collection \"{}\" or its unsaved changes.",
-                    request.record.playlist().name, storage.collection.name
+                    request.record.playlist().name,
+                    storage.collection.name
                 ));
                 continue;
             }
@@ -2099,7 +2175,8 @@ impl Library {
                 }
                 let loaded = PlaylistStore::new(&storage.paths, storage.collection.id, playlist).load();
                 if !loaded.as_ref().is_ok_and(|loaded| {
-                    !loaded.externally_edited && slot.stored.as_ref().is_some_and(|stored| stored.same_disk_version(loaded))
+                    !loaded.externally_edited
+                        && slot.stored.as_ref().is_some_and(|stored| stored.same_disk_version(loaded))
                 }) {
                     progress.notice = Some(format!(
                         "Could not restore items into \"{}\" because the playlist changed on disk. Reopen this collection.",
@@ -2114,21 +2191,26 @@ impl Library {
                 Err(err) => {
                     // A persisted destination intent means writes may already
                     // have reached disk. Never let stale slots overwrite them.
-                    if !matches!(request.inbox_path(&storage.paths).with_extension("restore-receipt").try_exists(), Ok(false)) {
+                    if !matches!(
+                        request.inbox_path(&storage.paths).with_extension("restore-receipt").try_exists(),
+                        Ok(false)
+                    ) {
                         self.writable = false;
                         return Err(err);
                     }
                     log::warn!("Could not apply restoration request {}: {err}", request.operation);
                     progress.notice = Some(format!(
                         "Could not restore \"{}\" into \"{}\" because the saved data could not be verified or conflicts with existing data. The deleted data has been kept.",
-                        request.record.playlist().name, storage.collection.name
+                        request.record.playlist().name,
+                        storage.collection.name
                     ));
                     continue;
                 }
             };
             if let Some(index) = slot_index {
                 let slot = &mut self.slots[index];
-                let appended: Vec<_> = loaded.manifest.entries.iter().filter(|entry| selected.contains(&entry.id)).cloned().collect();
+                let appended: Vec<_> =
+                    loaded.manifest.entries.iter().filter(|entry| selected.contains(&entry.id)).cloned().collect();
                 if index == self.active {
                     live.append_entries(&appended);
                     slot.draft = Some(live.clone());
@@ -2573,10 +2655,75 @@ impl Library {
         Ok(rows)
     }
 
+    /// Read transfer status only on opening/refreshing Recycle Bin or on a
+    /// transfer notification. Never read all these manifests from render().
+    pub(crate) fn restore_request_summary(&self) -> io::Result<Vec<RestoreRequestRow>> {
+        use super::collections::trash::{self, QueuedRestoreTarget};
+        let Some(storage) = &self.storage else { return Ok(Vec::new()) };
+        if self.temporary {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        for inbound in [true, false] {
+            for row in trash::queued_restore_summaries(&storage.paths, storage.collection.id, inbound)? {
+                let request = row.request;
+                let peer = if inbound { request.record.collection } else { request.destination };
+                let peer_name = Self::read_collection(&storage.paths, peer)
+                    .map(|collection| collection.name)
+                    .unwrap_or_else(|_| format!("Unavailable collection ({peer})"));
+                let source_name = &request.record.playlist().name;
+                let mut status = row.status.to_owned();
+                let target = match &request.target {
+                    QueuedRestoreTarget::Playlist { name } => {
+                        let name = name.as_deref().unwrap_or(source_name);
+                        if inbound
+                            && row.can_cancel
+                            && self.slots.iter().any(|slot| {
+                                slot.name.eq_ignore_ascii_case(name) || slot.id == request.record.playlist().id
+                            })
+                        {
+                            status = format!("Playlist name or identity already in use: {name}");
+                        }
+                        format!("Playlist: {name}")
+                    }
+                    QueuedRestoreTarget::Items { playlist, selected } => {
+                        let name = if inbound {
+                            let slot = self.slots.iter().find(|slot| slot.id == *playlist);
+                            if row.can_cancel {
+                                if slot.is_none() {
+                                    status = "Destination playlist is no longer available".into();
+                                } else if self.dirty || slot.is_some_and(|slot| slot.dirty) {
+                                    status = "Waiting for destination changes to be saved".into();
+                                }
+                            }
+                            slot.map(|slot| slot.name.clone())
+                        } else {
+                            fs::read(storage.paths.playlist_manifest(request.destination, *playlist))
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice::<PlaylistManifest>(&bytes).ok())
+                                .filter(|manifest| manifest.id == *playlist && manifest.validate().is_ok())
+                                .map(|manifest| manifest.name)
+                        }
+                        .unwrap_or_else(|| format!("Unavailable playlist ({playlist})"));
+                        format!("{} item(s) from {source_name} → {name}", selected.len())
+                    }
+                };
+                rows.push(RestoreRequestRow {
+                    operation: request.operation,
+                    deletion: request.record.id,
+                    inbound,
+                    label: format!("{target} — {} {peer_name}", if inbound { "from" } else { "to" }),
+                    status,
+                    can_cancel: self.writable && row.can_cancel,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
     /// Request cancellation from the source, or reject from the destination.
     /// A successful outgoing call means the request was delivered, not that
     /// cancellation won the race against the destination's write intent.
-    #[allow(dead_code)] // Recycle Bin and transfer UI follow in 2b.4.
     pub(crate) fn cancel_pending_restore(&mut self, inbound: bool, operation: uuid::Uuid) -> io::Result<bool> {
         use super::collections::trash::{self, TrashStore};
         if !self.writable || self.temporary {
@@ -2588,15 +2735,16 @@ impl Library {
         let Some(storage) = self.storage.as_ref() else { return Ok(false) };
         let result = if inbound {
             let request = trash::pending_queued_requests(&storage.paths, storage.collection.id)?
-                .into_iter().find(|request| request.operation == operation);
+                .into_iter()
+                .find(|request| request.operation == operation);
             match request {
                 Some(request) => trash::reject_queued_restore(&storage.paths, &request)?,
                 None => false,
             }
         } else {
             let index_path = storage.paths.index();
-            let config = index_path.parent().and_then(|p| p.parent())
-                .ok_or_else(|| io::Error::other("Missing library root"))?;
+            let config =
+                index_path.parent().and_then(|p| p.parent()).ok_or_else(|| io::Error::other("Missing library root"))?;
             let (paths, index, _lock) = Self::open_index(config, false)?;
             TrashStore::new(&paths, storage.collection.id).cancel_queued_restore(&paths, &index, operation)?
         };
@@ -4071,7 +4219,32 @@ mod tests {
         assert!(source.trash_restore_items_to_collection(&root, deletion, None, destination, playlist).is_err());
         assert_eq!(source.trash_records().unwrap().len(), 1);
         drop(target);
-        assert_eq!(source.trash_restore_items_to_collection(&root, deletion, None, destination, playlist).unwrap(), 1);
+        // An invalid destination is a real error, not a reason to queue.
+        assert!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    deletion,
+                    destination,
+                    crate::playlist::collections::trash::QueuedRestoreTarget::Items {
+                        playlist: PlaylistId::new(),
+                        selected: vec![item]
+                    }
+                )
+                .is_err()
+        );
+        assert!(source.restore_request_summary().unwrap().is_empty());
+        assert_eq!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    deletion,
+                    destination,
+                    crate::playlist::collections::trash::QueuedRestoreTarget::Items { playlist, selected: vec![item] }
+                )
+                .unwrap(),
+            RestoreOutcome::Items(1)
+        );
         assert!(source.trash_records().unwrap().is_empty());
         let target = Library::open_selected(&root, Some(destination), false).unwrap();
         assert_eq!(target.snapshot().ids, vec![item]);
@@ -4220,9 +4393,16 @@ mod tests {
         let trash = TrashStore::new(&paths, source_id);
         assert!(trash.expired_ids(u64::MAX, 1).unwrap().is_empty());
         assert_eq!(source.trash_enqueue_restore(&root, record.id, destination, kind.clone()).unwrap(), operation);
-        assert!(source.trash_enqueue_restore(
-            &root, record.id, destination, QueuedRestoreTarget::Playlist { name: Some("Other".into()) },
-        ).is_err());
+        assert!(
+            source
+                .trash_enqueue_restore(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Playlist { name: Some("Other".into()) },
+                )
+                .is_err()
+        );
         // Simulate interruption after the durable source write, before inbox
         // publication. Retry after reopening must preserve the operation ID.
         fs::remove_file(&inbox).unwrap();
@@ -4298,8 +4478,17 @@ mod tests {
         let active = target.active_playlist_id();
         let draft = snapshot("unsaved.mp4", 2.0);
         target.capture(draft.clone(), false, false);
-        let operation = source.trash_enqueue_restore(&root, record.id, destination,
-            QueuedRestoreTarget::Playlist { name: Some("Restored".into()) }).unwrap();
+        let RestoreOutcome::Queued(operation) = source
+            .trash_restore_to_collection_auto(
+                &root,
+                record.id,
+                destination,
+                QueuedRestoreTarget::Playlist { name: Some("Restored".into()) },
+            )
+            .unwrap()
+        else {
+            panic!("An open destination must queue the restoration")
+        };
         let paths = CollectionPaths::new(&root);
         let outbox = paths.collection_dir(source_id).join("outbox").join(format!("{}.restore-request", record.id));
         let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&outbox).unwrap()).unwrap();
@@ -4317,10 +4506,25 @@ mod tests {
         assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
         assert!(source.trash_purge(record.id).is_err());
         assert!(request.inbox_path(&paths).with_extension("restore-receipt").is_file());
+        for rows in [source.restore_request_summary().unwrap(), target.restore_request_summary().unwrap()] {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].operation, operation);
+            assert!(!rows[0].can_cancel);
+            assert!(rows[0].status.starts_with("Restored"));
+        }
         assert!(!source.cancel_pending_restore(false, operation).unwrap());
         assert!(!target.cancel_pending_restore(true, operation).unwrap());
-        assert_eq!(source.trash_enqueue_restore(&root, record.id, destination,
-            QueuedRestoreTarget::Playlist { name: Some("Restored".into()) }).unwrap(), operation);
+        assert_eq!(
+            source
+                .trash_enqueue_restore(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Playlist { name: Some("Restored".into()) }
+                )
+                .unwrap(),
+            operation
+        );
         let mut loaded = PlaylistStore::new(&paths, destination, deleted).load().unwrap();
         loaded.manifest.name = "Edited later".into();
         PlaylistStore::new(&paths, destination, deleted).save(&mut loaded).unwrap();
@@ -4342,6 +4546,8 @@ mod tests {
         target.poll_restore_confirmations(&mut repeated).unwrap();
         assert!(!request.inbox_path(&paths).exists());
         assert!(!request.inbox_path(&paths).with_extension("restore-receipt").exists());
+        assert!(source.restore_request_summary().unwrap().is_empty());
+        assert!(target.restore_request_summary().unwrap().is_empty());
         source.poll_restore_confirmations(&mut source_progress).unwrap();
         assert_eq!(source_progress.finished, 1);
         assert_eq!(target.slots[1].name, "Edited later");
@@ -4375,8 +4581,17 @@ mod tests {
         draft.ids.push(PlaylistItemId::new());
         draft.position = Some(8.0);
         target.capture(draft.clone(), false, false);
-        source.trash_enqueue_restore(&root, record.id, destination,
-            QueuedRestoreTarget::Items { playlist, selected: selected.clone() }).unwrap();
+        assert!(matches!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Items { playlist, selected: selected.clone() },
+                )
+                .unwrap(),
+            RestoreOutcome::Queued(_)
+        ));
         let mut progress = RestoreProgress::default();
         target.poll_queued_restores(&draft, &mut progress).unwrap();
         assert_eq!(progress.received, 1);
@@ -4421,12 +4636,25 @@ mod tests {
         let paths = CollectionPaths::new(&root);
         let kind = QueuedRestoreTarget::Playlist { name: None };
         let operation = source.trash_enqueue_restore(&root, record.id, destination, kind.clone()).unwrap();
+        let outgoing = source.restore_request_summary().unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].operation, operation);
+        assert_eq!(outgoing[0].deletion, record.id);
+        assert!(!outgoing[0].inbound && outgoing[0].can_cancel);
+        assert!(outgoing[0].label.contains("Destination"));
+        let incoming = target.restore_request_summary().unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert!(incoming[0].inbound && incoming[0].can_cancel);
         let inbox = paths.collection_dir(destination).join("inbox").join(format!("{operation}.restore-request"));
         // Simulate a crash before initial publication; cancellation must still
         // reach the destination with the original operation ID.
         fs::remove_file(&inbox).unwrap();
+        assert!(source.restore_request_summary().unwrap()[0].status.contains("deliver"));
         assert!(source.cancel_pending_restore(false, operation).unwrap());
         assert!(inbox.exists());
+        let outgoing = source.restore_request_summary().unwrap();
+        assert!(!outgoing[0].can_cancel);
+        assert!(outgoing[0].status.contains("Cancellation requested"));
         assert!(source.cancel_pending_restore(false, operation).unwrap());
         let live = target.snapshot().clone();
         let mut progress = RestoreProgress::default();
@@ -4445,6 +4673,8 @@ mod tests {
         assert!(!inbox.with_extension("restore-cancel").exists());
         assert!(!source.cancel_pending_restore(false, operation).unwrap());
         assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert!(source.restore_request_summary().unwrap().is_empty());
+        assert!(target.restore_request_summary().unwrap().is_empty());
         // Retry the same deletion with a fresh operation, then reject at the destination.
         let next = source.trash_enqueue_restore(&root, record.id, destination, kind).unwrap();
         assert_ne!(operation, next);
@@ -4471,8 +4701,14 @@ mod tests {
         let record = source.trash_records().unwrap().remove(0);
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
-        let operation = source.trash_enqueue_restore(&root, record.id, destination,
-            QueuedRestoreTarget::Playlist { name: Some("default playlist".into()) }).unwrap();
+        let operation = source
+            .trash_enqueue_restore(
+                &root,
+                record.id,
+                destination,
+                QueuedRestoreTarget::Playlist { name: Some("default playlist".into()) },
+            )
+            .unwrap();
         let paths = CollectionPaths::new(&root);
         let inbox = paths.collection_dir(destination).join("inbox").join(format!("{operation}.restore-request"));
         let live = target.snapshot().clone();
@@ -4484,6 +4720,10 @@ mod tests {
         assert_eq!(target.slots.len(), 1);
         assert!(inbox.is_file());
         assert!(!inbox.with_extension("restore-receipt").exists());
+        let incoming = target.restore_request_summary().unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert!(incoming[0].can_cancel);
+        assert!(incoming[0].status.contains("already in use"));
         assert_eq!(source.trash_records().unwrap(), vec![record]);
         drop(target);
         drop(source);
@@ -4508,8 +4748,17 @@ mod tests {
         assert_eq!(source.trash_records().unwrap().len(), 1);
         drop(opened);
         assert_eq!(
-            source.trash_restore_playlist_to_collection(&root, record.id, destination, Some("Restored")).unwrap(),
-            deleted
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    crate::playlist::collections::trash::QueuedRestoreTarget::Playlist {
+                        name: Some("Restored".into())
+                    }
+                )
+                .unwrap(),
+            RestoreOutcome::Playlist
         );
         assert!(source.trash_records().unwrap().is_empty());
         assert!(source.trash_restore_playlist_to_collection(&root, record.id, destination, None).is_err());

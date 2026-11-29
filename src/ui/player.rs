@@ -31,6 +31,84 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// A deleted playlist is selectable as one object, never as individual items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TrashSelection {
+    Playlist,
+    Items(Vec<playlist::collections::PlaylistItemId>),
+}
+
+impl TrashSelection {
+    pub(super) fn count(&self) -> usize {
+        match self {
+            Self::Playlist => 1,
+            Self::Items(ids) => ids.len(),
+        }
+    }
+
+    pub(super) fn intersection_count(&self, visible: &Self) -> usize {
+        match (self, visible) {
+            (Self::Playlist, Self::Playlist) => 1,
+            (Self::Items(selected), Self::Items(ids)) => {
+                let selected: std::collections::HashSet<_> = selected.iter().copied().collect();
+                ids.iter().filter(|id| selected.contains(*id)).count()
+            }
+            _ => 0,
+        }
+    }
+
+    pub(super) fn merge(&mut self, visible: &Self) {
+        match (self, visible) {
+            (Self::Items(selected), Self::Items(ids)) => {
+                let mut known: std::collections::HashSet<_> = selected.iter().copied().collect();
+                selected.extend(ids.iter().copied().filter(|id| known.insert(*id)));
+            }
+            (current, visible) => *current = visible.clone(),
+        }
+    }
+
+    pub(super) fn remove_visible(&mut self, visible: &Self) -> bool {
+        match (self, visible) {
+            (Self::Playlist, Self::Playlist) => true,
+            (Self::Items(selected), Self::Items(ids)) => {
+                let visible: std::collections::HashSet<_> = ids.iter().copied().collect();
+                selected.retain(|id| !visible.contains(id));
+                selected.is_empty()
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) type TrashBatch = Vec<(uuid::Uuid, TrashSelection)>;
+
+#[derive(Clone, Debug)]
+pub(super) enum TrashBatchTarget {
+    Original,
+    Playlist(playlist::collections::PlaylistId),
+    Collection {
+        id: playlist::collections::CollectionId,
+        name: String,
+    },
+    CollectionPlaylist {
+        collection: playlist::collections::CollectionId,
+        collection_name: String,
+        playlist: playlist::collections::PlaylistId,
+        playlist_name: String,
+    },
+}
+
+/// Restore destination, retained across refreshes only while a name conflict
+/// needs user input. A picker never switches the live collection.
+#[derive(Clone)]
+pub(super) struct TrashRestoreDestination {
+    pub deletion: uuid::Uuid,
+    pub selected: Option<Vec<playlist::collections::PlaylistItemId>>,
+    pub collection: playlist::collections::CollectionId,
+    pub collection_name: String,
+    pub playlist: Option<(playlist::collections::PlaylistId, String)>,
+}
+
 /// Called with a slider's new value (0..1).
 pub type SliderFn = Rc<dyn Fn(&mut PlayerView, f32, &mut Window, &mut Context<PlayerView>)>;
 
@@ -185,7 +263,12 @@ pub struct PlayerView {
     pub menu: Option<OpenMenu>,
     pub media_keys: Option<super::media_keys::MediaKeys>,
     pub dialog: Option<Dialog>,
+    pub(super) trash_selection: HashMap<uuid::Uuid, TrashSelection>,
+    pub(super) trash_previews: super::trash_previews::TrashPreviews,
     pub(super) trash_records: Vec<playlist::collections::trash::TrashRecord>,
+    pub(super) trash_destination: Option<TrashRestoreDestination>,
+    pub(super) trash_requests: Vec<playlist::session::RestoreRequestRow>,
+    pub(super) trash_request_error: Option<String>,
     pub(super) trash_message: Option<String>,
     pub(super) trash_purge_confirmation: Option<uuid::Uuid>,
     /// Offset from the centered position of the current modal (logical pixels).
@@ -504,6 +587,19 @@ impl PlayerView {
                 return;
             }
             let Some(me) = me.upgrade() else { return };
+            if ev.keystroke.key == "a"
+                && ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.alt
+                && !ev.keystroke.modifiers.shift
+                && !ev.keystroke.modifiers.platform
+                && me.read(cx).dialog == Some(Dialog::RecycleBin)
+                && me.read(cx).menu.is_none()
+                && !me.read(cx).inputs.values().any(|input| input.focus_handle(cx).is_focused(window))
+            {
+                cx.stop_propagation();
+                me.update(cx, |v, cx| v.trash_select_all_visible(cx));
+                return;
+            }
             if ev.keystroke.key == "escape"
                 && cx.has_active_drag()
                 && (me.read(cx).playlist_dragging
@@ -668,7 +764,12 @@ impl PlayerView {
             menu: None,
             media_keys,
             dialog: None,
+            trash_selection: HashMap::new(),
+            trash_previews: super::trash_previews::TrashPreviews::default(),
             trash_records: Vec::new(),
+            trash_destination: None,
+            trash_requests: Vec::new(),
+            trash_request_error: None,
             trash_message: None,
             trash_purge_confirmation: None,
             modal_offset: (0.0, 0.0),
@@ -1053,6 +1154,7 @@ impl PlayerView {
                     v.playlist_previews.invalidate_read_cache();
                     v.cache_badges.invalidate_read_cache();
                     v.collection_panel.invalidate_media_previews();
+                    v.trash_previews.clear();
                     v.generation_timeline_pending = true;
                     cx.notify();
                 }
@@ -1064,6 +1166,7 @@ impl PlayerView {
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_playlist_autohide(window, cx);
         self.poll_generation_epoch(window, cx);
+        self.update_trash_previews(window, cx);
         // Do not cancel a running extraction just because another window changed
         // the cache. Refresh the current timeline once its workers are idle.
         let refresh_timeline = self.generation_timeline_pending
@@ -1187,6 +1290,17 @@ impl PlayerView {
                 self.save_playlist_session(false, false);
             }
         }
+        // Recycle Bin can receive confirmations without changing any live
+        // playlist. Defer applying new destination writes and ordinary moves/
+        // copies until it closes, so the user can review or reject requests.
+        if self.dialog == Some(Dialog::RecycleBin)
+            && self.menu.is_none()
+            && self.pl_drop.is_none()
+            && self.playlist_library.transfer_wakeup(self.inbox_poll_at.elapsed() >= Duration::from_secs(2))
+        {
+            self.inbox_poll_at = Instant::now();
+            self.refresh_trash_after_transfer(cx);
+        }
         // A filesystem notification schedules transfer work on this existing
         // tick. Keep selectors and drag operations stable until they close.
         if self.menu.is_none()
@@ -1214,7 +1328,8 @@ impl PlayerView {
             }
             if let Err(err) = self.playlist_library.poll_restore_confirmations(&mut restores) {
                 log::warn!("Collection restoration confirmation failed: {err}");
-                restores.notice = Some("Could not finish confirming a restoration. The request will be retried.".into());
+                restores.notice =
+                    Some("Could not finish confirming a restoration. The request will be retried.".into());
             }
             let mut moves = playlist::session::MoveProgress::default();
             let result = if copied.is_ok() && restored.is_ok() {
@@ -1253,7 +1368,10 @@ impl PlayerView {
             };
             if let Err(err) = restored {
                 log::warn!("Collection restoration failed: {err}");
-                restores.notice = Some("Could not finish restoring deleted data. Reopen this collection to recover the restoration.".into());
+                restores.notice = Some(
+                    "Could not finish restoring deleted data. Reopen this collection to recover the restoration."
+                        .into(),
+                );
                 changed = true;
             }
             if moves.notice.is_none() {
@@ -1264,8 +1382,14 @@ impl PlayerView {
                 moves.notice = Some("Could not finish a collection move because the saved data could not be read, written or verified. Reopen this collection before trying again.".into());
                 changed = true;
             }
-            if copied + restores.received + restores.finished + restores.cancelled + restores.rejected
-                + moves.received + moves.finished > 0
+            if copied
+                + restores.received
+                + restores.finished
+                + restores.cancelled
+                + restores.rejected
+                + moves.received
+                + moves.finished
+                > 0
             {
                 changed = true;
                 if moves.notice.is_none() {
@@ -1972,6 +2096,7 @@ impl PlayerView {
 
     pub fn retire_textures(&mut self, window: &mut Window) {
         self.last_render = Instant::now();
+        self.retired.extend(self.trash_previews.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
         self.retired.extend(self.cache_badges.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
         self.retired
             .extend(self.collection_panel.browse.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
@@ -2084,13 +2209,264 @@ impl PlayerView {
 
     pub(super) fn refresh_trash_records(&mut self, cx: &mut Context<Self>) {
         match self.playlist_library.trash_records() {
-            Ok(records) => self.trash_records = records,
+            Ok(records) => {
+                if self.trash_records != records {
+                    self.trash_previews.clear();
+                }
+                self.trash_records = records;
+            }
             Err(err) => {
+                self.trash_previews.clear();
                 self.trash_records.clear();
                 self.trash_message = Some(format!("Could not read Recycle Bin: {err}"));
             }
         }
+        match self.playlist_library.restore_request_summary() {
+            Ok(rows) => {
+                self.trash_requests = rows;
+                self.trash_request_error = None;
+            }
+            Err(err) => {
+                self.trash_requests.clear();
+                self.trash_request_error = Some(format!("Could not read restoration requests: {err}"));
+            }
+        }
+        let records = &self.trash_records;
+        let requests = &self.trash_requests;
+        let writable = self.playlist_library.writable;
+        self.trash_selection.retain(|deletion, selected| {
+            if !writable || requests.iter().any(|row| !row.inbound && row.deletion == *deletion) {
+                return false;
+            }
+            let Some(record) = records.iter().find(|record| record.id == *deletion) else { return false };
+            use playlist::collections::trash::TrashContent;
+            match (&record.content, selected) {
+                (TrashContent::Playlist { .. }, TrashSelection::Playlist) => true,
+                (TrashContent::Items { removed, .. }, TrashSelection::Items(selected)) => {
+                    let removed: std::collections::HashSet<_> = removed.iter().copied().collect();
+                    selected.retain(|id| removed.contains(id));
+                    !selected.is_empty()
+                }
+                _ => false,
+            }
+        });
+        if self.trash_destination.as_ref().is_some_and(|target| {
+            !self.playlist_library.writable
+                || !self.trash_records.iter().any(|record| {
+                    record.id == target.deletion
+                        && match (&record.content, &target.selected) {
+                            (playlist::collections::trash::TrashContent::Items { removed, .. }, Some(selected)) => {
+                                !selected.is_empty() && selected.iter().all(|id| removed.contains(id))
+                            }
+                            (_, None) => true,
+                            _ => false,
+                        }
+                })
+                || self.trash_requests.iter().any(|row| !row.inbound && row.deletion == target.deletion)
+        }) {
+            self.trash_destination = None;
+        }
         cx.notify();
+    }
+
+    /// Process acknowledgements and cancellation decisions, not destination
+    /// playlist writes. Reuse the transfer watch while this modal is open.
+    pub(super) fn refresh_trash_after_transfer(&mut self, cx: &mut Context<Self>) {
+        let mut progress = playlist::session::RestoreProgress::default();
+        match self.playlist_library.poll_restore_confirmations(&mut progress) {
+            Ok(()) => {
+                let mut messages = Vec::new();
+                if progress.finished > 0 {
+                    messages.push(format!("Completed {} restoration request(s).", progress.finished));
+                }
+                if progress.cancelled > 0 {
+                    messages
+                        .push(format!("Cancelled {} restoration request(s); deleted data kept.", progress.cancelled));
+                }
+                if progress.rejected > 0 {
+                    messages.push(format!("{} restoration request(s) rejected; deleted data kept.", progress.rejected));
+                }
+                if !messages.is_empty() {
+                    self.trash_message = Some(messages.join(" "));
+                }
+            }
+            Err(err) => {
+                log::warn!("Could not confirm restorations while viewing Recycle Bin: {err}");
+                self.trash_message = Some(format!("Could not finish confirming restoration requests: {err}"));
+                progress.retry = true;
+            }
+        }
+        self.playlist_library.retry_transfers(progress.retry);
+        self.refresh_trash_records(cx);
+    }
+
+    pub(super) fn set_trash_destination(
+        &mut self,
+        destination: TrashRestoreDestination,
+        suggested_name: Option<String>,
+        confirm_name: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog != Some(Dialog::RecycleBin) {
+            return;
+        }
+        self.trash_destination = Some(destination);
+        self.trash_purge_confirmation = None;
+        self.trash_message = None;
+        if let Some(name) = suggested_name {
+            let input = self.input("trash_restore_name", "Playlist name", window, cx);
+            let t = self.theme;
+            input.update(cx, |input, cx| {
+                input.set_text(name, cx);
+                input.colors = (t.text, t.text_disabled, t.accent_soft, t.accent);
+            });
+        }
+        if confirm_name {
+            if let Some(input) = self.inputs.get("trash_restore_name") {
+                window.focus(&input.focus_handle(cx));
+            }
+            cx.notify();
+        } else {
+            window.focus(&self.focus);
+            self.restore_trash_to_collection(cx);
+            // Direct actions never leave a second Restore button waiting.
+            // On failure the message remains available and the user may retry.
+            self.trash_destination = None;
+            cx.notify();
+        }
+    }
+
+    /// The backend automatically routes restoration to an occupied collection.
+    pub(super) fn restore_trash_to_collection(&mut self, cx: &mut Context<Self>) {
+        use playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
+        use playlist::session::RestoreOutcome;
+        let Some(target) = self.trash_destination.clone() else { return };
+        if self.dialog != Some(Dialog::RecycleBin) || !self.playlist_library.writable {
+            return;
+        }
+        let Some(record) = self.trash_records.iter().find(|record| record.id == target.deletion) else {
+            self.trash_message = Some("This deletion is no longer available.".into());
+            self.refresh_trash_records(cx);
+            return;
+        };
+        let config = crate::settings::config_dir();
+        let kind = match &record.content {
+            TrashContent::Playlist { .. } => {
+                let name = self.inputs.get("trash_restore_name").map(|input| input.read(cx).text()).unwrap_or_default();
+                let name = name.trim();
+                if name.is_empty() || name.contains(['\r', '\n', '\0']) {
+                    self.trash_message = Some("Enter a valid playlist name before restoring.".into());
+                    cx.notify();
+                    return;
+                }
+                // Catch names already present in the saved destination before
+                // queuing a request. The owner still rechecks live names and
+                // identity conflicts when applying the restoration.
+                match PlaylistLibrary::inbox_playlist_choices(&config, target.collection) {
+                    Ok(choices) if choices.iter().any(|(_, existing)| existing.eq_ignore_ascii_case(name)) => {
+                        self.trash_message = Some(format!(
+                            "A playlist named \"{name}\" already exists in \"{}\". Choose another name.",
+                            target.collection_name,
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.trash_message =
+                            Some(format!("Could not check names in \"{}\": {err}", target.collection_name));
+                        cx.notify();
+                        return;
+                    }
+                }
+                QueuedRestoreTarget::Playlist { name: Some(name.to_owned()) }
+            }
+            TrashContent::Items { removed, .. } => {
+                let Some((playlist, _)) = &target.playlist else { return };
+                let selected = match &target.selected {
+                    Some(selected) if !selected.is_empty() && selected.iter().all(|id| removed.contains(id)) => {
+                        selected.clone()
+                    }
+                    Some(_) => {
+                        self.trash_message =
+                            Some("Some selected deleted items are no longer available. Select them again.".into());
+                        self.refresh_trash_records(cx);
+                        return;
+                    }
+                    None => removed.clone(),
+                };
+                QueuedRestoreTarget::Items { playlist: *playlist, selected }
+            }
+        };
+        let result =
+            self.restore_trash_cross(target.deletion, target.collection, kind.clone()).map(|outcome| match outcome {
+                RestoreOutcome::Queued(_) => format!(
+                    "Restoration request sent to \"{}\". Restoration will be processed automatically.",
+                    target.collection_name
+                ),
+                RestoreOutcome::Playlist => {
+                    let QueuedRestoreTarget::Playlist { name } = &kind else { unreachable!() };
+                    format!(
+                        "Restored playlist \"{}\" to collection \"{}\".",
+                        name.as_deref().unwrap_or(""),
+                        target.collection_name
+                    )
+                }
+                RestoreOutcome::Items(count) => format!(
+                    "Restored {count} item(s) to \"{}\" in collection \"{}\".",
+                    target.playlist.as_ref().map(|(_, name)| name.as_str()).unwrap_or(""),
+                    target.collection_name
+                ),
+            });
+        self.trash_purge_confirmation = None;
+        self.trash_message = Some(match result {
+            Ok(message) => {
+                self.trash_destination = None;
+                message
+            }
+            Err(err) => format!("Could not restore to \"{}\": {err}", target.collection_name),
+        });
+        self.refresh_trash_records(cx);
+    }
+
+    fn restore_trash_cross(
+        &mut self,
+        deletion: uuid::Uuid,
+        collection: playlist::collections::CollectionId,
+        target: playlist::collections::trash::QueuedRestoreTarget,
+    ) -> std::io::Result<playlist::session::RestoreOutcome> {
+        let snapshot = self.playlist_snapshot();
+        self.playlist_library.capture(snapshot, false, false);
+        let result = self.playlist_library.trash_restore_to_collection_auto(
+            &crate::settings::config_dir(),
+            deletion,
+            collection,
+            target,
+        );
+        if result.is_ok() {
+            self.collection_panel.invalidate_media_previews();
+            self.playlist_previews.invalidate_read_cache();
+        }
+        result
+    }
+
+    pub(super) fn cancel_trash_request(&mut self, inbound: bool, operation: uuid::Uuid, cx: &mut Context<Self>) {
+        let label = self
+            .trash_requests
+            .iter()
+            .find(|row| row.operation == operation && row.inbound == inbound)
+            .map(|row| row.label.clone())
+            .unwrap_or_else(|| "restoration request".into());
+        self.trash_message = Some(match self.playlist_library.cancel_pending_restore(inbound, operation) {
+            Ok(true) if inbound => format!("Rejected: {label}. Deleted data is kept in the source collection."),
+            Ok(true) => format!(
+                "Cancellation requested: {label}. The destination will decide whether it can still be cancelled."
+            ),
+            Ok(false) => format!("This restoration can no longer be cancelled or rejected: {label}."),
+            Err(err) => format!("Could not {} {label}: {err}", if inbound { "reject" } else { "cancel" }),
+        });
+        self.refresh_trash_records(cx);
     }
 
     pub(super) fn purge_trash_record(&mut self, deletion: uuid::Uuid, cx: &mut Context<Self>) {
@@ -2137,6 +2513,38 @@ impl PlayerView {
         name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.restore_trash_selection(deletion, item.map(|id| vec![id]), destination, whole_playlist, name, cx);
+    }
+
+    pub(super) fn restore_trash_selection(
+        &mut self,
+        deletion: uuid::Uuid,
+        selection: Option<Vec<playlist::collections::PlaylistItemId>>,
+        destination: Option<playlist::collections::PlaylistId>,
+        whole_playlist: bool,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.restore_trash_selection_inner(deletion, selection, destination, whole_playlist, name, cx);
+        if result.is_ok() {
+            self.probe_playlist(cx);
+        }
+        self.trash_message = Some(result.unwrap_or_else(|err| format!("Could not restore: {err}")));
+        self.refresh_trash_records(cx);
+    }
+
+    fn restore_trash_selection_inner(
+        &mut self,
+        deletion: uuid::Uuid,
+        selection: Option<Vec<playlist::collections::PlaylistItemId>>,
+        destination: Option<playlist::collections::PlaylistId>,
+        whole_playlist: bool,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<String> {
+        if selection.as_ref().is_some_and(|ids| ids.is_empty()) {
+            return Err(std::io::Error::other("No deleted items selected"));
+        }
         self.trash_purge_confirmation = None;
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot, false, false);
@@ -2152,7 +2560,9 @@ impl PlayerView {
             let entries: Vec<_> = before
                 .entries
                 .iter()
-                .filter(|entry| removed.contains(&entry.id) && item.is_none_or(|id| id == entry.id))
+                .filter(|entry| {
+                    removed.contains(&entry.id) && selection.as_ref().is_none_or(|ids| ids.contains(&entry.id))
+                })
                 .filter_map(|entry| match &entry.source {
                     MediaSource::File(path) => Some((entry.id, path.clone())),
                     _ => None,
@@ -2170,12 +2580,7 @@ impl PlayerView {
             self.playlist_library
                 .flush()
                 .and_then(|_| {
-                    let selection = item.map(|id| [id]);
-                    self.playlist_library.trash_restore_selected_items(
-                        deletion,
-                        selection.as_ref().map(|ids| ids.as_slice()),
-                        destination,
-                    )
+                    self.playlist_library.trash_restore_selected_items(deletion, selection.as_deref(), destination)
                 })
                 .map(|count| format!("Restored {count} media item(s)."))
         };
@@ -2197,7 +2602,6 @@ impl PlayerView {
                     item.custom_title = snapshot.custom_titles.get(&index).cloned();
                     item.thumbnail_selection = snapshot.thumbnail_selections.get(&index).copied();
                 }
-                self.probe_playlist(cx);
                 self.collection_panel.invalidate_media_previews();
                 self.playlist_previews.invalidate_read_cache();
                 if let Some((source, target, entries)) = transfer {
@@ -2233,10 +2637,184 @@ impl PlayerView {
                     })
                     .detach();
                 }
-                self.trash_message = Some(message);
+                Ok(message)
             }
-            Err(err) => self.trash_message = Some(format!("Could not restore: {err}")),
+            Err(err) => Err(err),
         }
+    }
+
+    /// Each deletion has its own durable journal. A failed operation must not
+    /// consume the other records or discard the selection of unsuccessful ones.
+    pub(super) fn restore_trash_batch(
+        &mut self,
+        mut batch: TrashBatch,
+        target: TrashBatchTarget,
+        cx: &mut Context<Self>,
+    ) {
+        use playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
+        use playlist::session::RestoreOutcome;
+        if self.dialog != Some(Dialog::RecycleBin) || !self.playlist_library.writable || batch.is_empty() {
+            return;
+        }
+        let valid_target = match &target {
+            TrashBatchTarget::Original => true,
+            TrashBatchTarget::Collection { .. } => {
+                batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Playlist))
+            }
+            _ => batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Items(_))),
+        };
+        if !valid_target {
+            self.trash_message =
+                Some("Select either deleted playlists or media items for a common destination.".into());
+            cx.notify();
+            return;
+        }
+        self.trash_destination = None;
+        self.trash_purge_confirmation = None;
+        // A selected deleted playlist may also be the original destination of
+        // earlier item deletions. Restore playlists first, then their items,
+        // keeping newest-first order within each kind (reverse deletion order).
+        if matches!(&target, TrashBatchTarget::Original) {
+            batch.sort_by_key(|(_, selection)| !matches!(selection, TrashSelection::Playlist));
+        }
+        let destination_label = match &target {
+            TrashBatchTarget::Original => "original destinations".to_owned(),
+            TrashBatchTarget::Playlist(id) => self
+                .playlist_library
+                .playlist_summary_headers(false)
+                .into_iter()
+                .find(|playlist| playlist.id == *id)
+                .map(|playlist| format!("playlist \"{}\"", playlist.name))
+                .unwrap_or_else(|| "the selected playlist".into()),
+            TrashBatchTarget::Collection { name, .. } => format!("collection \"{name}\""),
+            TrashBatchTarget::CollectionPlaylist { collection_name, playlist_name, .. } => {
+                format!("playlist \"{playlist_name}\" in \"{collection_name}\"")
+            }
+        };
+        // For a batch of whole playlists, do not silently rename conflicts.
+        // Reserve names of earlier accepted requests as well as saved names.
+        let mut reserved_names = match &target {
+            TrashBatchTarget::Collection { id, .. } => {
+                match PlaylistLibrary::inbox_playlist_choices(&crate::settings::config_dir(), *id) {
+                    Ok(choices) => choices
+                        .into_iter()
+                        .map(|(_, name)| name.to_ascii_lowercase())
+                        .collect::<std::collections::HashSet<_>>(),
+                    Err(err) => {
+                        self.trash_message = Some(format!("Could not list playlists in {destination_label}: {err}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            _ => std::collections::HashSet::new(),
+        };
+        let mut restored_items = 0;
+        let mut restored_playlists = 0;
+        let mut queued = 0;
+        let mut failed = 0;
+        let mut errors = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (deletion, selection) in batch {
+            let name = self
+                .trash_records
+                .iter()
+                .find(|record| record.id == deletion)
+                .map(|record| record.playlist().name.clone());
+            let outcome = if !seen.insert(deletion) {
+                Err(std::io::Error::other("Duplicate deletion in selection"))
+            } else if !self.playlist_library.writable {
+                Err(std::io::Error::other("This collection can no longer be edited"))
+            } else if self.trash_requests.iter().any(|row| !row.inbound && row.deletion == deletion) {
+                Err(std::io::Error::other("A restoration request is already pending"))
+            } else if !self.trash_records.iter().any(|record| {
+                record.id == deletion
+                    && match (&record.content, &selection) {
+                        (TrashContent::Playlist { .. }, TrashSelection::Playlist) => true,
+                        (TrashContent::Items { removed, .. }, TrashSelection::Items(ids)) => {
+                            !ids.is_empty() && ids.iter().all(|id| removed.contains(id))
+                        }
+                        _ => false,
+                    }
+            }) {
+                Err(std::io::Error::other("The selected deleted content is no longer available"))
+            } else {
+                match (&target, selection) {
+                    (TrashBatchTarget::Original, TrashSelection::Playlist) => self
+                        .restore_trash_selection_inner(deletion, None, None, true, None, cx)
+                        .map(|_| RestoreOutcome::Playlist),
+                    (TrashBatchTarget::Original, TrashSelection::Items(ids)) => {
+                        let count = ids.len();
+                        self.restore_trash_selection_inner(deletion, Some(ids), None, false, None, cx)
+                            .map(|_| RestoreOutcome::Items(count))
+                    }
+                    (TrashBatchTarget::Playlist(id), TrashSelection::Items(ids)) => {
+                        let count = ids.len();
+                        self.restore_trash_selection_inner(deletion, Some(ids), Some(*id), false, None, cx)
+                            .map(|_| RestoreOutcome::Items(count))
+                    }
+                    (TrashBatchTarget::CollectionPlaylist { collection, playlist, .. }, TrashSelection::Items(ids)) => {
+                        self.restore_trash_cross(
+                            deletion,
+                            *collection,
+                            QueuedRestoreTarget::Items { playlist: *playlist, selected: ids },
+                        )
+                    }
+                    (TrashBatchTarget::Collection { id, .. }, TrashSelection::Playlist) => {
+                        let name = name.as_deref().unwrap_or_default();
+                        let key = name.to_ascii_lowercase();
+                        if reserved_names.contains(&key) {
+                            Err(std::io::Error::other(format!(
+                                "A playlist named \"{name}\" already exists or is being restored. Restore this playlist individually to choose another name."
+                            )))
+                        } else {
+                            let result = self.restore_trash_cross(
+                                deletion,
+                                *id,
+                                QueuedRestoreTarget::Playlist { name: Some(name.to_owned()) },
+                            );
+                            if result.is_ok() {
+                                reserved_names.insert(key);
+                            }
+                            result
+                        }
+                    }
+                    _ => unreachable!("batch target validated before restoring"),
+                }
+            };
+            match outcome {
+                Ok(RestoreOutcome::Playlist) => restored_playlists += 1,
+                Ok(RestoreOutcome::Items(count)) => restored_items += count,
+                Ok(RestoreOutcome::Queued(_)) => queued += 1,
+                Err(err) => {
+                    failed += 1;
+                    let message = format!("{}: {err}", name.as_deref().unwrap_or("Deleted content"));
+                    log::warn!("Could not restore deletion {deletion}: {message}");
+                    if errors.len() < 3 {
+                        errors.push(message);
+                    }
+                }
+            }
+        }
+        let mut messages = Vec::new();
+        if restored_items > 0 || restored_playlists > 0 {
+            messages.push(format!(
+                "Restored {restored_items} media item(s) and {restored_playlists} playlist(s) to {destination_label}."
+            ));
+            self.probe_playlist(cx);
+        }
+        if queued > 0 {
+            messages.push(format!(
+                "Sent {queued} restoration request(s) to {destination_label}; they will be processed automatically."
+            ));
+        }
+        if failed > 0 {
+            messages.push(format!("Could not restore {failed} deletion(s): {}.", errors.join("; ")));
+            if failed > errors.len() {
+                messages.push("See the log for the remaining errors.".into());
+            }
+        }
+        self.trash_message = Some(messages.join(" "));
         self.refresh_trash_records(cx);
     }
 
@@ -3773,11 +4351,22 @@ impl PlayerView {
             InputEvent::Cancel if key == "volume" => this.finish_volume_edit(false, window, cx),
             InputEvent::Cancel if key == "playlist_switch" => {
                 this.close_menu(cx);
-                if this.collection_panel.open && this.collection_panel.replace_media && this.playlist_region_shown() {
+                if this.dialog == Some(Dialog::RecycleBin) {
+                    window.focus(&this.focus);
+                } else if this.collection_panel.open
+                    && this.collection_panel.replace_media
+                    && this.playlist_region_shown()
+                {
                     window.focus(&this.collection_panel.focus);
                 } else {
                     window.focus(&this.playlist_focus);
                 }
+            }
+            InputEvent::Cancel if key == "trash_restore_name" && this.dialog == Some(Dialog::RecycleBin) => {
+                this.trash_destination = None;
+                this.trash_message = None;
+                window.focus(&this.focus);
+                cx.notify();
             }
             InputEvent::Cancel if key == "collection_filter" => {
                 this.collection_panel.filter_open = false;
@@ -3850,7 +4439,17 @@ impl PlayerView {
             let _ = std::fs::write(crate::integration::prompt_marker(), b"asked");
         }
         self.capturing_key = None;
+        if self.dialog == Some(Dialog::RecycleBin) {
+            // The Recycle Bin may have consumed the watcher notification for
+            // a new incoming restore/copy/move while reviewing requests.
+            self.playlist_library.retry_transfers(true);
+        }
+        self.trash_previews.clear();
         self.trash_records.clear();
+        self.trash_selection.clear();
+        self.trash_destination = None;
+        self.trash_requests.clear();
+        self.trash_request_error = None;
         self.trash_message = None;
         self.trash_purge_confirmation = None;
         if self.dialog.take().is_some() {

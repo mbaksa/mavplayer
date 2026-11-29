@@ -2,12 +2,13 @@
 
 use super::keymap::{self, Command};
 use super::menu::MenuItem as M;
-use super::player::{ModalDragOrigin, PlayerView};
-use super::widgets::{SCROLLBAR_W, format_size, format_time, icon, parse_time, scrollbar};
+use super::player::{ModalDragOrigin, PlayerView, TrashBatch, TrashBatchTarget, TrashSelection};
+use super::widgets::{SCROLLBAR_W, format_size, format_time, icon, parse_time, scrollbar, tooltip};
 use crate::engine::{
     self, Anime4KMode, Anime4KQuality, AudioFx, ChannelMode, Deinterlace, EQ_BANDS, HwDecode, ScaleQuality, TrackKind,
     Upscaler, VideoAdjust, disc,
 };
+use crate::fuzzy::{SearchField, SearchQuery};
 use crate::icons::Icon;
 use crate::playlist;
 use crate::settings::{
@@ -88,8 +89,13 @@ impl PlayerView {
         self.options_scroll.set_offset(gpui::Point::default());
         match d {
             Dialog::RecycleBin => {
+                self.trash_destination = None;
+                self.trash_selection.clear();
                 self.trash_message = None;
+                self.trash_request_error = None;
                 self.expire_trash_records(cx);
+                let input = self.input("trash_filter", "Search deleted playlists and items…", window, cx);
+                input.update(cx, |input, cx| input.set_text(String::new(), cx));
                 window.focus(&self.focus);
             }
             Dialog::OpenUrl => {
@@ -285,6 +291,14 @@ impl PlayerView {
                 cx.notify();
             }
             "playlist_switch" => self.combo_submit(window, cx),
+            "trash_restore_name" => {
+                window.focus(&self.focus);
+                self.restore_trash_to_collection(cx);
+            }
+            "trash_filter" => {
+                window.focus(&self.focus);
+                cx.notify();
+            }
             "shortcut_search" => {}
             _ => self.close_dialog(window, cx),
         }
@@ -314,6 +328,12 @@ impl PlayerView {
                         menu.scroll(0).set_offset(gpui::Point::default());
                     }
                 }
+                cx.notify();
+                return;
+            }
+            "trash_filter" => {
+                self.trash_purge_confirmation = None;
+                self.modal_scroll.set_offset(gpui::Point::default());
                 cx.notify();
                 return;
             }
@@ -1218,195 +1238,1092 @@ impl PlayerView {
 
     // ───────────────────────── dialogs ─────────────────────────
 
-    fn recycle_bin_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        use crate::playlist::collections::trash::TrashContent;
+    fn recycle_bin_requests(&self, inbound: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let writable = self.playlist_library.writable;
-        let destinations = self.playlist_library.playlist_summary_headers(false);
-        let mut body = div()
-            .p_4()
+        let mut section = div().flex().flex_col().gap_1().child(div().text_size(px(14.)).child(if inbound {
+            "Incoming restoration requests"
+        } else {
+            "Outgoing restoration requests"
+        }));
+        let mut empty = true;
+        for row in self.trash_requests.iter().filter(|row| row.inbound == inbound) {
+            empty = false;
+            let operation = row.operation;
+            let mut line =
+                div().flex().items_center().gap_2().border_1().border_color(t.border).rounded(px(7.)).p_2().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_size(px(13.)).child(row.label.clone()))
+                        .child(div().text_size(px(12.)).text_color(t.text_dim).child(row.status.clone())),
+                );
+            if row.can_cancel && self.playlist_library.writable {
+                line = line.child(self.text_button(
+                    SharedString::from(format!("trash-request-{inbound}-{operation}")),
+                    if inbound { "Reject request" } else { "Request cancellation" },
+                    false,
+                    move |this, _, _, cx| this.cancel_trash_request(inbound, operation, cx),
+                    cx,
+                ));
+            }
+            section = section.child(line);
+        }
+        if empty && self.trash_request_error.is_none() {
+            section = section.child(div().text_size(px(12.)).text_color(t.text_dim).child("No pending requests."));
+        }
+        section.into_any_element()
+    }
+
+    fn recycle_bin_destination(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let target = self.trash_destination.as_ref()?;
+        let record = self.trash_records.iter().find(|record| record.id == target.deletion)?;
+        // A destination is retained only while a playlist name needs confirmation.
+        if target.playlist.is_some() {
+            return None;
+        }
+        let t = self.theme;
+        let source = record.playlist().name.clone();
+        let mut panel = div()
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(7.))
+            .p_3()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(format!("Collection: {}", self.playlist_library.collection_label()))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_dim)
-                    .child("Deleted playlists and media items. Restoring does not modify media files."),
-            );
-        if let Some(message) = &self.trash_message {
-            body = body.child(div().text_size(px(13.)).child(message.clone()));
+            .gap_2()
+            .child(div().text_size(px(14.)).child(format!("Restore: {source}")))
+            .child(div().text_size(px(13.)).child(format!("Destination collection: {}", target.collection_name)));
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child("Playlist name:")
+                .child(self.input_box_width("trash_restore_name", 300.)),
+        );
+        panel = panel.child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.text_dim)
+                .child("A playlist with the original name already exists. Choose another name."),
+        );
+        panel = panel.child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.text_dim)
+                .child("If the destination is open in another window, restoration is requested automatically."),
+        );
+        let mut buttons = div().flex().flex_wrap().gap_2();
+        if self.playlist_library.writable {
+            buttons = buttons.child(self.text_button(
+                "trash-cross-restore",
+                "Restore",
+                true,
+                |this, _, w, cx| {
+                    w.focus(&this.focus);
+                    this.restore_trash_to_collection(cx);
+                },
+                cx,
+            ));
         }
-        let mut retention = div().flex().items_center().gap_2().child("Keep deleted items:");
-        for (days, label) in [(0u32, "Forever"), (30, "30 days"), (90, "90 days")] {
-            retention = retention.child(self.text_button(
-                SharedString::from(format!("trash-retention-{days}")),
-                label,
-                self.settings.trash_retention_days == days,
-                move |this, _, _, cx| {
-                    this.settings.trash_retention_days = days;
-                    this.settings.save();
-                    this.trash_purge_confirmation = None;
-                    this.trash_message = Some(
-                        "Retention updated. Expired deletions are removed the next time Recycle Bin opens.".into(),
-                    );
+        buttons = buttons.child(self.text_button(
+            "trash-cross-restore-cancel",
+            "Cancel",
+            false,
+            |this, _, w, cx| {
+                this.trash_destination = None;
+                this.trash_message = None;
+                w.focus(&this.focus);
+                cx.notify();
+            },
+            cx,
+        ));
+        Some(panel.child(buttons).into_any_element())
+    }
+
+    fn trash_record_selectable(&self, deletion: uuid::Uuid) -> bool {
+        self.playlist_library.writable
+            && !self.playlist_library.is_temporary()
+            && !self.trash_requests.iter().any(|row| !row.inbound && row.deletion == deletion)
+    }
+
+    fn trash_selected_batch(&self) -> TrashBatch {
+        // Never iterate the hash map to execute restores: the deletion list
+        // has a defined (newest-first) order.
+        self.trash_records
+            .iter()
+            .filter_map(|record| {
+                self.trash_record_selectable(record.id)
+                    .then(|| self.trash_selection.get(&record.id).cloned().map(|selection| (record.id, selection)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    pub(super) fn trash_select_all_visible(&mut self, cx: &mut Context<Self>) {
+        if self.dialog != Some(Dialog::RecycleBin) || !self.playlist_library.writable {
+            return;
+        }
+        let filter = self.inputs.get("trash_filter").map(|input| input.read(cx).text()).unwrap_or_default();
+        let query = SearchQuery::new(&filter);
+        let visible: TrashBatch = self
+            .trash_records
+            .iter()
+            .filter_map(|record| {
+                if !self.trash_record_selectable(record.id) {
+                    return None;
+                }
+                trash_visible_selection(record, &query).map(|selection| (record.id, selection))
+            })
+            .collect();
+        for (deletion, selection) in visible {
+            self.trash_selection.entry(deletion).and_modify(|old| old.merge(&selection)).or_insert(selection);
+        }
+        self.trash_purge_confirmation = None;
+        cx.notify();
+    }
+
+    fn trash_toggle_visible(&mut self, deletion: uuid::Uuid, visible: &TrashSelection, cx: &mut Context<Self>) {
+        if !self.trash_record_selectable(deletion) || visible.count() == 0 {
+            return;
+        }
+        let all_selected = self
+            .trash_selection
+            .get(&deletion)
+            .is_some_and(|selected| selected.intersection_count(visible) == visible.count());
+        if all_selected {
+            if self.trash_selection.get_mut(&deletion).is_some_and(|selected| selected.remove_visible(visible)) {
+                self.trash_selection.remove(&deletion);
+            }
+        } else {
+            self.trash_selection
+                .entry(deletion)
+                .and_modify(|old| old.merge(visible))
+                .or_insert_with(|| visible.clone());
+        }
+        self.trash_purge_confirmation = None;
+        cx.notify();
+    }
+
+    fn trash_checkbox(
+        &self,
+        id: SharedString,
+        selected: usize,
+        total: usize,
+        tip: &str,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let mark = if selected == 0 {
+            "☐"
+        } else if selected == total {
+            "☑"
+        } else {
+            "⊟"
+        };
+        div()
+            .id(id)
+            .size(px(26.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|d| d.bg(t.hover))
+            .text_size(px(18.))
+            .text_color(if selected > 0 { t.accent } else { t.text_dim })
+            .child(mark)
+            .tooltip(tooltip(tip.to_owned(), t))
+            .on_click(cx.listener(on_click))
+            .into_any_element()
+    }
+
+    fn trash_toolbar_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        primary: bool,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if enabled {
+            self.text_button(id, label, primary, on_click, cx).into_any_element()
+        } else {
+            div()
+                .h(px(30.))
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(self.theme.border)
+                .text_size(px(13.))
+                .text_color(self.theme.text_disabled)
+                .child(label)
+                .into_any_element()
+        }
+    }
+
+    fn trash_alternate_actions(
+        &self,
+        batch: &TrashBatch,
+        playlist_label: &str,
+        collection_label: &str,
+        anchor: std::rc::Rc<std::cell::Cell<gpui::Point<gpui::Pixels>>>,
+    ) -> Vec<M> {
+        let items_only =
+            !batch.is_empty() && batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Items(_)));
+        let playlists_only =
+            !batch.is_empty() && batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Playlist));
+        let mut actions = Vec::new();
+        if items_only {
+            let deletions: std::collections::HashSet<_> = batch.iter().map(|(deletion, _)| *deletion).collect();
+            let originals: std::collections::HashSet<_> = self
+                .trash_records
+                .iter()
+                .filter(|record| deletions.contains(&record.id))
+                .map(|record| record.playlist().id)
+                .collect();
+            let has_alternative = self
+                .playlist_library
+                .playlist_summary_headers(false)
+                .iter()
+                .any(|playlist| originals.len() > 1 || !originals.contains(&playlist.id));
+            if has_alternative {
+                let batch = batch.clone();
+                let anchor = anchor.clone();
+                actions.push(M::action(playlist_label.to_owned(), move |this, w, cx| {
+                    this.open_trash_batch_playlist_picker(batch.clone(), None, anchor.get(), w, cx);
+                }));
+            }
+        }
+        if (items_only || playlists_only) && self.playlist_library.collection_id().is_some() {
+            let batch = batch.clone();
+            actions.push(M::action(collection_label.to_owned(), move |this, w, cx| {
+                this.open_trash_batch_collection_picker(batch.clone(), anchor.get(), w, cx);
+            }));
+        }
+        actions
+    }
+
+    fn open_trash_record_actions(
+        &mut self,
+        deletion: uuid::Uuid,
+        item: Option<playlist::collections::PlaylistItemId>,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        use playlist::collections::trash::TrashContent;
+        if !self.trash_record_selectable(deletion) {
+            return;
+        }
+        let Some(record) = self.trash_records.iter().find(|record| record.id == deletion) else { return };
+        let whole = matches!(&record.content, TrashContent::Playlist { .. });
+        let selection = match &record.content {
+            TrashContent::Playlist { .. } if item.is_none() => TrashSelection::Playlist,
+            TrashContent::Items { removed, .. } => match item {
+                Some(id) if removed.contains(&id) => TrashSelection::Items(vec![id]),
+                Some(_) => return,
+                None => TrashSelection::Items(removed.clone()),
+            },
+            _ => return,
+        };
+        let mut actions = Vec::new();
+        if whole {
+            let name = &record.playlist().name;
+            if self.playlist_library.valid_name(name, false) {
+                actions.push(
+                    M::action("Restore playlist", move |this, _, cx| {
+                        this.restore_trash_record(deletion, None, None, true, cx);
+                    })
+                    .icon(Icon::Reset),
+                );
+            } else {
+                let suggested = self.playlist_library.suggested_name(name);
+                actions.push(
+                    M::action(format!("Restore as {suggested}"), move |this, _, cx| {
+                        this.restore_trash_record_as(deletion, None, None, true, Some(suggested.clone()), cx);
+                    })
+                    .icon(Icon::Reset),
+                );
+            }
+        } else if self.playlist_library.playlist_index(record.playlist().id).is_some() {
+            actions.push(
+                M::action(if item.is_some() { "Restore" } else { "Restore all" }, move |this, _, cx| {
+                    this.restore_trash_record(deletion, item, None, false, cx);
+                })
+                .icon(Icon::Reset),
+            );
+        }
+        actions.extend(self.trash_alternate_actions(
+            &vec![(deletion, selection)],
+            if item.is_some() { "Restore to another playlist…" } else { "Restore all to another playlist…" },
+            if whole {
+                "Restore playlist to another collection…"
+            } else if item.is_some() {
+                "Restore to another collection…"
+            } else {
+                "Restore all to another collection…"
+            },
+            std::rc::Rc::new(std::cell::Cell::new(pos)),
+        ));
+        // Group deletion remains the only permanent removal operation until
+        // the next phase. Never expose a group-wide action on an item row.
+        if item.is_none() {
+            if !actions.is_empty() {
+                actions.push(M::Separator);
+            }
+            actions.push(
+                M::action("Delete permanently…", move |this, _, cx| {
+                    this.trash_purge_confirmation = Some(deletion);
+                    cx.notify();
+                })
+                .icon(Icon::Delete),
+            );
+        }
+        if !actions.is_empty() {
+            self.open_menu(actions, pos, None, cx);
+        }
+    }
+
+    fn recycle_bin_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.trash_previews.begin_render();
+        use playlist::collections::trash::TrashContent;
+        let t = self.theme;
+        let filter = self.inputs.get("trash_filter").map(|input| input.read(cx).text()).unwrap_or_default();
+        let query = SearchQuery::new(&filter);
+        let visible: Vec<_> = self
+            .trash_records
+            .iter()
+            .filter_map(|record| trash_visible_selection(record, &query).map(|selection| (record, selection)))
+            .collect();
+        let selected = self.trash_selected_batch();
+        let selected_count: usize = selected.iter().map(|(_, selection)| selection.count()).sum();
+        let visible_count: usize = visible
+            .iter()
+            .filter(|(record, _)| self.trash_record_selectable(record.id))
+            .map(|(_, selection)| selection.count())
+            .sum();
+        let visible_selected: usize = visible
+            .iter()
+            .filter(|(record, _)| self.trash_record_selectable(record.id))
+            .filter_map(|(record, visible)| {
+                self.trash_selection.get(&record.id).map(|selected| selected.intersection_count(visible))
+            })
+            .sum();
+        let hidden = selected_count.saturating_sub(visible_selected);
+        let summary = if hidden > 0 {
+            format!("{selected_count} selected ({hidden} hidden by filter)")
+        } else {
+            format!("{selected_count} selected")
+        };
+
+        let mut search =
+            div().flex().flex_wrap().items_center().gap_2().child(self.input_box_width("trash_filter", 320.));
+        if !filter.is_empty() {
+            search = search.child(self.text_button(
+                "trash-clear-filter",
+                "Clear",
+                false,
+                |this, _, w, cx| {
+                    let input = this.input("trash_filter", "Search deleted playlists and items…", w, cx);
+                    input.update(cx, |input, cx| input.set_text(String::new(), cx));
+                    w.focus(&input.focus_handle(cx));
                     cx.notify();
                 },
                 cx,
             ));
         }
-        body = body.child(retention).child(
-            div()
-                .text_size(px(12.))
-                .text_color(t.text_dim)
-                .child("Expiration runs when Recycle Bin opens. Media files are never deleted."),
-        );
-        if self.trash_records.is_empty() {
-            body = body.child(div().text_color(t.text_dim).child("No deleted items available."));
+        search = search
+            .child(self.trash_toolbar_button(
+                "trash-select-all",
+                "Select all",
+                visible_count > visible_selected,
+                false,
+                |this, _, w, cx| {
+                    w.focus(&this.focus);
+                    this.trash_select_all_visible(cx);
+                },
+                cx,
+            ))
+            .child(self.trash_toolbar_button(
+                "trash-deselect-all",
+                "Deselect all",
+                selected_count > 0,
+                false,
+                |this, _, w, cx| {
+                    w.focus(&this.focus);
+                    this.trash_selection.clear();
+                    this.trash_purge_confirmation = None;
+                    cx.notify();
+                },
+                cx,
+            ));
+        let destination_anchor = std::rc::Rc::new(std::cell::Cell::new(gpui::point(px(0.), px(0.))));
+        let alternate =
+            self.trash_alternate_actions(&selected, "Other playlist…", "Other collection…", destination_anchor.clone());
+        let click_anchor = destination_anchor.clone();
+        let mixed = selected.iter().any(|(_, selection)| matches!(selection, TrashSelection::Playlist))
+            && selected.iter().any(|(_, selection)| matches!(selection, TrashSelection::Items(_)));
+        let restore_batch = selected.clone();
+        let mut selection_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().text_size(px(13.)).text_color(t.text_dim).child(summary))
+            .child(div().flex_1())
+            .child(self.trash_toolbar_button(
+                "trash-restore-selected",
+                "Restore selected",
+                selected_count > 0,
+                false,
+                move |this, _, w, cx| {
+                    w.focus(&this.focus);
+                    this.restore_trash_batch(restore_batch.clone(), TrashBatchTarget::Original, cx);
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.trash_toolbar_button(
+                        "trash-selected-destination",
+                        "Restore to…",
+                        !alternate.is_empty(),
+                        false,
+                        move |this, _, w, cx| {
+                            w.focus(&this.focus);
+                            this.open_menu(alternate.clone(), click_anchor.get(), None, cx);
+                        },
+                        cx,
+                    ))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                destination_anchor.set(super::menu::below(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            );
+        if mixed {
+            selection_bar = selection_bar.child(
+                div()
+                    .w_full()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .child("Select only playlists or only media items to choose a common destination."),
+            );
         }
-        for record in &self.trash_records {
+        let toolbar = div()
+            .flex_none()
+            .px_3()
+            .pb_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_dim)
+                    .child(format!("Collection: {}", self.playlist_library.collection_label())),
+            )
+            .child(search)
+            .child(selection_bar);
+
+        let mut list = div().p_3().flex().flex_col().gap_2();
+        if visible.iter().any(|(_, selection)| matches!(selection, TrashSelection::Playlist)) {
+            list = list.child(div().text_size(px(12.)).text_color(t.text_dim).child("Deleted playlists"));
+        }
+        for (record, visible_selection) in &visible {
+            if !matches!(visible_selection, TrashSelection::Playlist) {
+                continue;
+            }
             let deletion = record.id;
             let before = record.playlist();
-            let mut group = div().border_1().border_color(t.border).rounded(px(7.)).p_2().flex().flex_col().gap_2();
             let whole = matches!(&record.content, TrashContent::Playlist { .. });
+            let pending = self.trash_requests.iter().any(|row| !row.inbound && row.deletion == deletion);
+            let writable = self.trash_record_selectable(deletion);
+            let original_available = self.playlist_library.playlist_index(before.id).is_some();
             let count = match &record.content {
                 TrashContent::Playlist { .. } => before.entries.len(),
                 TrashContent::Items { removed, .. } => removed.len(),
             };
-            let mut header = div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(format!(
-                "{} — {} {}",
-                before.name,
-                count,
-                if whole { "items (deleted playlist)" } else { "deleted items" }
-            )));
-            let original_available = self.playlist_library.playlist_index(before.id).is_some();
-            if writable && whole && !self.playlist_library.valid_name(&before.name, false) {
-                let name = self.playlist_library.suggested_name(&before.name);
-                let label = format!("Restore as {name}");
-                group = group.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.text_dim)
-                        .child("The original playlist name is already in use."),
-                );
-                group = group.child(self.text_button(
-                    SharedString::from(format!("trash-restore-as-{deletion}")),
-                    label,
-                    false,
-                    move |this, _, _, cx| {
-                        this.restore_trash_record_as(deletion, None, None, true, Some(name.clone()), cx)
+            let checked = self.trash_selection.get(&deletion);
+            let group_selected = checked.map(|selected| selected.intersection_count(visible_selection)).unwrap_or(0);
+            let group_total = visible_selection.count();
+            let mut group = div().border_1().border_color(t.border).rounded(px(7.)).overflow_hidden().flex().flex_col();
+            let mut header = div().flex().items_center().gap_2().px_2().py_1().bg(t.surface_alt);
+            if writable {
+                let ids = (*visible_selection).clone();
+                header = header.child(self.trash_checkbox(
+                    SharedString::from(format!("trash-group-select-{deletion}")),
+                    group_selected,
+                    group_total,
+                    if whole { "Select deleted playlist" } else { "Select or deselect matching items in this group" },
+                    move |this, _, w, cx| {
+                        w.focus(&this.focus);
+                        this.trash_toggle_visible(deletion, &ids, cx);
                     },
                     cx,
                 ));
-            } else if writable && (whole || original_available) {
-                header = header.child(self.text_button(
+            } else {
+                header = header.child(div().w(px(26.)).flex_none());
+            }
+            if whole {
+                header = header.child(self.trash_preview_element(deletion, None, Icon::Playlist));
+            }
+            let count_label = if whole {
+                format!("Deleted playlist · {count} item(s)")
+            } else if count != group_total {
+                format!("{group_total} of {count} deleted items")
+            } else {
+                format!("{count} deleted item(s)")
+            };
+            let detail = format!("{} · {count_label}", trash_deleted_at(record.deleted_at_unix_secs));
+            header = header.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(before.name.clone()))
+                    .child(div().truncate().text_size(px(11.)).text_color(t.text_dim).child(detail)),
+            );
+            if pending {
+                header = header.child(div().text_size(px(12.)).text_color(t.text_dim).child("Restoration pending"));
+            }
+            if writable
+                && ((whole && self.playlist_library.valid_name(&before.name, false)) || (!whole && original_available))
+            {
+                header = header.child(self.icon_button(
                     SharedString::from(format!("trash-restore-{deletion}")),
-                    if whole { "Restore playlist" } else { "Restore all" },
-                    false,
-                    move |this, _, _, cx| this.restore_trash_record(deletion, None, None, whole, cx),
+                    Icon::Reset,
+                    if whole {
+                        "Restore playlist"
+                    } else {
+                        "Restore all items in this deletion, including filtered items"
+                    },
+                    t,
+                    move |this, _, w, cx| {
+                        w.focus(&this.focus);
+                        this.restore_trash_record(deletion, None, None, whole, cx);
+                    },
                     cx,
                 ));
-            }
-            if writable && !whole {
-                let mut options = vec![("Restore all to another playlist…".to_owned(), None)];
-                options.extend(destinations.iter().filter(|p| p.id != before.id).map(|p| (p.name.clone(), Some(p.id))));
-                if options.len() > 1 {
-                    group = group.child(self.choice(
-                        &format!("trash-alt-{deletion}"),
-                        options,
-                        None,
-                        move |this, target, cx| {
-                            if let Some(target) = target {
-                                this.restore_trash_record(deletion, None, Some(target), false, cx);
-                            }
-                        },
-                        cx,
-                    ));
-                }
             }
             if writable {
-                let confirming = self.trash_purge_confirmation == Some(deletion);
-                header = header.child(self.text_button(
-                    SharedString::from(format!("trash-purge-{deletion}")),
-                    if confirming { "Confirm permanent removal" } else { "Delete permanently" },
-                    false,
-                    move |this, _, _, cx| this.purge_trash_record(deletion, cx),
-                    cx,
-                ));
-                if confirming {
-                    header = header.child(self.text_button(
-                        SharedString::from(format!("trash-cancel-{deletion}")),
-                        "Cancel",
-                        false,
-                        |this, _, _, cx| {
-                            this.trash_purge_confirmation = None;
-                            cx.notify();
-                        },
-                        cx,
-                    ));
-                }
+                let anchor = std::rc::Rc::new(std::cell::Cell::new(gpui::point(px(0.), px(0.))));
+                let click_anchor = anchor.clone();
+                header = header.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(self.icon_button(
+                            SharedString::from(format!("trash-group-menu-{deletion}")),
+                            Icon::More,
+                            "Deletion actions",
+                            t,
+                            move |this, _, w, cx| {
+                                w.focus(&this.focus);
+                                this.open_trash_record_actions(deletion, None, click_anchor.get(), cx);
+                            },
+                            cx,
+                        ))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    anchor.set(super::menu::below(bounds));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        ),
+                );
             }
             group = group.child(header);
-            if let TrashContent::Items { removed, .. } = &record.content {
-                for entry in before.entries.iter().filter(|entry| removed.contains(&entry.id)) {
-                    let id = entry.id;
-                    let name = entry.custom_title.clone().unwrap_or_else(|| entry.source.display_name());
-                    let mut row = div()
+            if whole && !query.is_empty() && query.score(&[SearchField::new(&before.name)]).is_none() {
+                let mut matching = before.entries.iter().filter(|entry| {
+                    trash_entry_matches(
+                        &query,
+                        &before.name,
+                        entry.custom_title.as_deref(),
+                        &entry.source.display_name(),
+                    )
+                });
+                let names: Vec<_> = matching
+                    .by_ref()
+                    .take(3)
+                    .map(|entry| entry.custom_title.clone().unwrap_or_else(|| entry.source.display_name()))
+                    .collect();
+                let remaining = matching.count();
+                let suffix = if remaining > 0 { format!(" (+{remaining} more)") } else { String::new() };
+                group = group.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(12.))
+                        .text_color(t.text_dim)
+                        .child(format!("Matching items: {}{suffix}", names.join(", "))),
+                );
+            }
+            if writable && self.trash_purge_confirmation == Some(deletion) {
+                group = group.child(
+                    div()
+                        .px_2()
+                        .py_1()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().text_size(px(13.)).child(name));
-                    if writable && original_available {
-                        row = row.child(self.text_button(
-                            SharedString::from(format!("trash-item-{deletion}-{id:?}")),
-                            "Restore",
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(t.danger)
+                                .child("Permanently remove this entire deletion? Media files will not be deleted."),
+                        )
+                        .child(self.text_button(
+                            SharedString::from(format!("trash-confirm-purge-{deletion}")),
+                            "Delete permanently",
                             false,
-                            move |this, _, _, cx| this.restore_trash_record(deletion, Some(id), None, false, cx),
+                            move |this, _, _, cx| this.purge_trash_record(deletion, cx),
                             cx,
-                        ));
-                    }
-                    if writable {
-                        let mut options = vec![("Restore to…".to_owned(), None)];
-                        options.extend(
-                            destinations.iter().filter(|p| p.id != before.id).map(|p| (p.name.clone(), Some(p.id))),
+                        ))
+                        .child(self.text_button(
+                            SharedString::from(format!("trash-cancel-purge-{deletion}")),
+                            "Cancel",
+                            false,
+                            |this, _, _, cx| {
+                                this.trash_purge_confirmation = None;
+                                cx.notify();
+                            },
+                            cx,
+                        )),
+                );
+            }
+            list = list.child(group);
+        }
+        // The display groups by persistent playlist identity, while each batch
+        // retains the original deletion IDs required by transactional restore.
+        let groups = trash_playlist_groups(&visible);
+        if !groups.is_empty() {
+            list = list.child(div().text_size(px(12.)).text_color(t.text_dim).child("Deleted media items"));
+        }
+        let mut selected_by_playlist: std::collections::HashMap<_, TrashBatch> = std::collections::HashMap::new();
+        for record in &self.trash_records {
+            if !self.trash_record_selectable(record.id) {
+                continue;
+            }
+            if let Some(selection @ TrashSelection::Items(_)) = self.trash_selection.get(&record.id) {
+                selected_by_playlist.entry(record.playlist().id).or_default().push((record.id, selection.clone()));
+            }
+        }
+        let playlist_names: std::collections::HashMap<_, _> = self
+            .playlist_library
+            .playlist_summary_headers(false)
+            .into_iter()
+            .map(|playlist| (playlist.id, playlist.name))
+            .collect();
+        for (playlist_id, records) in groups {
+            let mut group = div().border_1().border_color(t.border).rounded(px(7.)).overflow_hidden().flex().flex_col();
+            let batch: TrashBatch = records
+                .iter()
+                .filter(|(record, _)| self.trash_record_selectable(record.id))
+                .map(|(record, selection)| (record.id, (**selection).clone()))
+                .collect();
+            let group_selection = selected_by_playlist.remove(&playlist_id).unwrap_or_default();
+            let group_total: usize = batch.iter().map(|(_, selection)| selection.count()).sum();
+            let group_selected: usize = batch
+                .iter()
+                .filter_map(|(id, selection)| {
+                    self.trash_selection.get(id).map(|selected| selected.intersection_count(selection))
+                })
+                .sum();
+            let display_count: usize = records.iter().map(|(_, selection)| selection.count()).sum();
+            let name =
+                playlist_names.get(&playlist_id).cloned().unwrap_or_else(|| records[0].0.playlist().name.clone());
+            let original_available = self.playlist_library.playlist_index(playlist_id).is_some();
+            let mut header = div().flex().items_center().gap_2().px_2().py_1().bg(t.surface_alt);
+            if group_total > 0 {
+                header = header.child(self.trash_checkbox(
+                    SharedString::from(format!("trash-playlist-select-{playlist_id}")),
+                    group_selected,
+                    group_total,
+                    "Select or deselect matching items in this playlist",
+                    move |this, _, w, cx| {
+                        w.focus(&this.focus);
+                        let deselect = batch.iter().all(|(id, visible)| {
+                            this.trash_selection
+                                .get(id)
+                                .is_some_and(|selected| selected.intersection_count(visible) == visible.count())
+                        });
+                        for (id, visible) in &batch {
+                            if !this.trash_record_selectable(*id) {
+                                continue;
+                            }
+                            if deselect {
+                                if this
+                                    .trash_selection
+                                    .get_mut(id)
+                                    .is_some_and(|selected| selected.remove_visible(visible))
+                                {
+                                    this.trash_selection.remove(id);
+                                }
+                            } else {
+                                this.trash_selection
+                                    .entry(*id)
+                                    .and_modify(|old| old.merge(visible))
+                                    .or_insert_with(|| visible.clone());
+                            }
+                        }
+                        this.trash_purge_confirmation = None;
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            } else {
+                header = header.child(div().w(px(26.)).flex_none());
+            }
+            header = header.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.text_dim)
+                            .child(format!("{display_count} deleted item(s)")),
+                    ),
+            );
+            if !group_selection.is_empty() && original_available {
+                let batch = group_selection.clone();
+                header = header.child(self.icon_button(
+                    SharedString::from(format!("trash-playlist-restore-{playlist_id}")),
+                    Icon::Reset,
+                    "Restore selected items from this playlist",
+                    t,
+                    move |this, _, w, cx| {
+                        w.focus(&this.focus);
+                        this.restore_trash_batch(batch.clone(), TrashBatchTarget::Original, cx);
+                    },
+                    cx,
+                ));
+            }
+            let anchor = std::rc::Rc::new(std::cell::Cell::new(gpui::point(px(0.), px(0.))));
+            let click_anchor = anchor.clone();
+            let mut actions = Vec::new();
+            let batch = group_selection.clone();
+            actions.push(
+                M::action("Restore", move |this, _, cx| {
+                    this.restore_trash_batch(batch.clone(), TrashBatchTarget::Original, cx);
+                })
+                .icon(Icon::Reset)
+                .enabled(original_available && !group_selection.is_empty()),
+            );
+            let alternate = self.trash_alternate_actions(
+                &group_selection,
+                "Restore to another playlist…",
+                "Restore to another collection…",
+                anchor.clone(),
+            );
+            if alternate.is_empty() {
+                actions.push(M::action("Restore to another playlist…", |_, _, _| {}).enabled(false));
+                actions.push(M::action("Restore to another collection…", |_, _, _| {}).enabled(false));
+            } else {
+                actions.extend(alternate);
+            }
+            // Permanent removal of a selection spanning deletion records is
+            // handled by the upcoming selective purge phase.
+            header = header.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.icon_button(
+                        SharedString::from(format!("trash-playlist-menu-{playlist_id}")),
+                        Icon::More,
+                        "Selected items in this playlist",
+                        t,
+                        move |this, _, w, cx| {
+                            w.focus(&this.focus);
+                            this.open_menu(actions.clone(), click_anchor.get(), None, cx);
+                        },
+                        cx,
+                    ))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                anchor.set(super::menu::below(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            );
+            group = group.child(header);
+            for (record, visible_selection) in records {
+                let deletion = record.id;
+                let before = record.playlist();
+                let writable = self.trash_record_selectable(deletion);
+                let pending = self.trash_requests.iter().any(|row| !row.inbound && row.deletion == deletion);
+                let checked = self.trash_selection.get(&deletion);
+                if let TrashSelection::Items(ids) = visible_selection {
+                    let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
+                    let selected_ids: std::collections::HashSet<_> = match checked {
+                        Some(TrashSelection::Items(ids)) => ids.iter().copied().collect(),
+                        _ => std::collections::HashSet::new(),
+                    };
+                    for entry in before.entries.iter().filter(|entry| ids.contains(&entry.id)) {
+                        let id = entry.id;
+                        let checked = selected_ids.contains(&id);
+                        let filename = entry.source.display_name();
+                        let name = entry.custom_title.clone().unwrap_or_else(|| filename.clone());
+                        let mut row = div()
+                            .id(SharedString::from(format!("trash-row-{deletion}-{id}")))
+                            .h(px(42.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .border_t_1()
+                            .border_color(t.border)
+                            .when(checked, |d| d.bg(t.accent_soft))
+                            .hover(|d| d.bg(t.hover));
+                        if writable {
+                            row = row.child(self.trash_checkbox(
+                                SharedString::from(format!("trash-select-{deletion}-{id}")),
+                                if checked { 1 } else { 0 },
+                                1,
+                                "Select deleted item",
+                                move |this, _, w, cx| {
+                                    w.focus(&this.focus);
+                                    this.trash_toggle_visible(deletion, &TrashSelection::Items(vec![id]), cx);
+                                },
+                                cx,
+                            ));
+                        } else {
+                            row = row.child(div().w(px(26.)).flex_none());
+                        }
+                        let media_icon = if matches!(&entry.source, crate::engine::MediaSource::Cd { .. }) {
+                            Icon::Audio
+                        } else {
+                            Icon::Video
+                        };
+                        row = row.child(self.trash_preview_element(deletion, Some(id), media_icon)).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().text_size(px(13.)).child(name.clone()))
+                                .child(div().truncate().text_size(px(11.)).text_color(t.text_dim).child(if pending {
+                                    format!("{} · Restoration pending", trash_deleted_at(record.deleted_at_unix_secs))
+                                } else {
+                                    trash_deleted_at(record.deleted_at_unix_secs)
+                                })),
                         );
-                        if options.len() > 1 {
-                            row = row.child(self.choice(
-                                &format!("trash-item-alt-{deletion}-{id:?}"),
-                                options,
-                                None,
-                                move |this, target, cx| {
-                                    if let Some(target) = target {
-                                        this.restore_trash_record(deletion, Some(id), Some(target), false, cx);
-                                    }
+                        if writable && original_available {
+                            row = row.child(self.icon_button(
+                                SharedString::from(format!("trash-item-{deletion}-{id}")),
+                                Icon::Reset,
+                                "Restore to original playlist",
+                                t,
+                                move |this, _, w, cx| {
+                                    w.focus(&this.focus);
+                                    this.restore_trash_record(deletion, Some(id), None, false, cx);
                                 },
                                 cx,
                             ));
                         }
+                        if writable {
+                            let anchor = std::rc::Rc::new(std::cell::Cell::new(gpui::point(px(0.), px(0.))));
+                            let click_anchor = anchor.clone();
+                            row = row.child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .child(self.icon_button(
+                                        SharedString::from(format!("trash-item-menu-{deletion}-{id}")),
+                                        Icon::More,
+                                        "Item actions",
+                                        t,
+                                        move |this, _, w, cx| {
+                                            w.focus(&this.focus);
+                                            this.open_trash_record_actions(deletion, Some(id), click_anchor.get(), cx);
+                                        },
+                                        cx,
+                                    ))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                anchor.set(super::menu::below(bounds));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full(),
+                                    ),
+                            );
+                            row = row.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                    w.focus(&this.focus);
+                                    this.open_trash_record_actions(deletion, Some(id), ev.position, cx);
+                                    cx.stop_propagation();
+                                }),
+                            );
+                        }
+                        group = group.child(row);
                     }
-                    group = group.child(row);
+                }
+                if writable && self.trash_purge_confirmation == Some(deletion) {
+                    group = group.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(t.danger)
+                                    .child("Permanently remove this deletion? Media files will not be deleted."),
+                            )
+                            .child(self.text_button(
+                                SharedString::from(format!("trash-confirm-purge-{deletion}")),
+                                "Delete permanently",
+                                false,
+                                move |this, _, _, cx| this.purge_trash_record(deletion, cx),
+                                cx,
+                            ))
+                            .child(self.text_button(
+                                SharedString::from(format!("trash-cancel-purge-{deletion}")),
+                                "Cancel",
+                                false,
+                                |this, _, _, cx| {
+                                    this.trash_purge_confirmation = None;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
+                    );
                 }
             }
-            body = body.child(group);
+            list = list.child(group);
         }
-        let footer = div()
-            .flex()
-            .gap_2()
-            .child(self.text_button(
-                "trash-refresh",
-                "Refresh",
-                false,
-                |this, _, _, cx| {
-                    this.trash_message = None;
-                    this.trash_purge_confirmation = None;
-                    this.refresh_trash_records(cx);
-                },
-                cx,
-            ))
-            .child(self.text_button("trash-close", "Close", true, |this, _, w, cx| this.close_dialog(w, cx), cx))
-            .into_any_element();
-        self.modal("Recycle Bin", 720., body.into_any_element(), Some(footer), cx)
+        if visible.is_empty() {
+            list = list.child(div().text_color(t.text_dim).child(if self.trash_records.is_empty() {
+                "No deleted items available."
+            } else {
+                "No deleted items match the search."
+            }));
+        }
+        // Keep empty request panels out of the way. Pending operations and
+        // errors remain accessible even when the deleted content is filtered.
+        if !self.playlist_library.is_temporary() {
+            if let Some(error) = &self.trash_request_error {
+                list = list.child(div().text_size(px(12.)).text_color(t.danger).child(error.clone()));
+            }
+            for inbound in [true, false] {
+                if self.trash_requests.iter().any(|row| row.inbound == inbound) {
+                    list = list.child(self.recycle_bin_requests(inbound, cx));
+                }
+            }
+            if self.trash_requests.iter().any(|row| row.inbound) {
+                list = list.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_dim)
+                        .child("New incoming requests are applied automatically after Recycle Bin closes."),
+                );
+            }
+        }
+        let pane = div().h(px(620.)).min_h_0().flex().flex_col().child(toolbar).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .id("trash-records-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.modal_scroll)
+                        .child(list),
+                )
+                .child(scrollbar("trash-records-bar", &self.modal_scroll, t)),
+        );
+
+        let retention_label = match self.settings.trash_retention_days {
+            0 => "Keep: Forever".to_owned(),
+            days => format!("Keep: {days} days"),
+        };
+        let buttons = div().flex().flex_wrap().items_center().gap_2()
+            .child(self.text_button("trash-retention", retention_label, false, |this, ev, _, cx| {
+                let actions = [(0u32, "Forever"), (30, "30 days"), (90, "90 days")].into_iter().map(|(days, label)| {
+                    M::action(label, move |this, _, cx| {
+                        this.settings.trash_retention_days = days;
+                        this.settings.save();
+                        this.trash_purge_confirmation = None;
+                        this.trash_message = Some("Retention updated. Expired deletions are removed the next time Recycle Bin opens. Media files are never deleted.".into());
+                        cx.notify();
+                    }).selected(this.settings.trash_retention_days == days)
+                }).collect();
+                this.open_menu(actions, ev.position(), None, cx);
+            }, cx))
+            .child(div().flex_1())
+            .child(self.text_button("trash-refresh", "Refresh", false, |this, _, _, cx| {
+                this.trash_previews.clear();
+                this.trash_message = None;
+                this.trash_purge_confirmation = None;
+                this.refresh_trash_after_transfer(cx);
+            }, cx))
+            .child(self.text_button("trash-close", "Close", true, |this, _, w, cx| this.close_dialog(w, cx), cx));
+        let mut footer = div().w_full().flex().flex_col().gap_2();
+        if let Some(message) = &self.trash_message {
+            footer = footer.child(div().text_size(px(12.)).child(message.clone()));
+        }
+        if let Some(destination) = self.recycle_bin_destination(cx) {
+            footer = footer.child(destination);
+        }
+        let footer = footer.child(buttons).into_any_element();
+        self.modal_impl("Recycle Bin", 760., pane.into_any_element(), Some(footer), true, cx)
     }
 
     pub fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3777,4 +4694,189 @@ impl PlayerView {
 
 fn ffmpeg_version() -> String {
     unsafe { crate::engine::av::from_cstr(crate::engine::av::ff::av_version_info()).unwrap_or_else(|| "?".into()) }
+}
+
+fn trash_entry_matches(query: &SearchQuery, playlist: &str, title: Option<&str>, source: &str) -> bool {
+    query
+        .score(&[SearchField::new(playlist), SearchField::new(title.unwrap_or("")), SearchField::new(source)])
+        .is_some()
+}
+
+fn trash_visible_selection(
+    record: &playlist::collections::trash::TrashRecord,
+    query: &SearchQuery,
+) -> Option<TrashSelection> {
+    use playlist::collections::trash::TrashContent;
+    let before = record.playlist();
+    let name_matches = query.is_empty() || query.score(&[SearchField::new(&before.name)]).is_some();
+    let entry_matches = |entry: &playlist::collections::PlaylistEntry| {
+        name_matches
+            || trash_entry_matches(query, &before.name, entry.custom_title.as_deref(), &entry.source.display_name())
+    };
+    match &record.content {
+        TrashContent::Playlist { .. } => {
+            (name_matches || before.entries.iter().any(entry_matches)).then_some(TrashSelection::Playlist)
+        }
+        TrashContent::Items { removed, .. } => {
+            let removed: std::collections::HashSet<_> = removed.iter().copied().collect();
+            let ids: Vec<_> = before
+                .entries
+                .iter()
+                .filter(|entry| removed.contains(&entry.id) && entry_matches(entry))
+                .map(|entry| entry.id)
+                .collect();
+            (!ids.is_empty()).then_some(TrashSelection::Items(ids))
+        }
+    }
+}
+
+/// Keep independent deletion records intact while presenting a single group per playlist.
+fn trash_playlist_groups<'a, 'b>(
+    visible: &'b [(&'a playlist::collections::trash::TrashRecord, TrashSelection)],
+) -> Vec<(playlist::collections::PlaylistId, Vec<(&'a playlist::collections::trash::TrashRecord, &'b TrashSelection)>)>
+{
+    let mut groups: Vec<(playlist::collections::PlaylistId, Vec<_>)> = Vec::new();
+    let mut group_indices = std::collections::HashMap::new();
+    for (record, selection) in visible {
+        if !matches!(selection, TrashSelection::Items(_)) {
+            continue;
+        }
+        let id = record.playlist().id;
+        let index = *group_indices.entry(id).or_insert_with(|| {
+            groups.push((id, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push((*record, selection));
+    }
+    groups
+}
+
+// Trash stores UTC Unix seconds. Display the same timestamp on every platform,
+// including when a collection is opened in another time zone.
+fn trash_deleted_at(seconds: u64) -> String {
+    // Limit to four-digit Gregorian years, including corrupted/out-of-range timestamps.
+    if seconds >= 253_402_300_800 {
+        return "Unknown date".into();
+    }
+    let days = (seconds / 86_400) as i64 + 719_468;
+    let era = days / 146_097;
+    let doe = days % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    let hour = seconds / 3_600 % 24;
+    let minute = seconds / 60 % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+#[cfg(test)]
+mod trash_display_tests {
+    use super::{
+        SearchQuery, TrashSelection, trash_deleted_at, trash_entry_matches, trash_playlist_groups,
+        trash_visible_selection,
+    };
+    use crate::engine::MediaSource;
+    use crate::playlist::collections::trash::{TrashContent, TrashRecord};
+    use crate::playlist::collections::{CollectionId, PlaylistEntry, PlaylistManifest};
+
+    #[test]
+    fn trash_search_matches_playlist_title_and_filename() {
+        let matches = |query: &str| {
+            trash_entry_matches(&SearchQuery::new(query), "Wildlife films", Some("Život šume"), "C0042.MP4")
+        };
+        assert!(matches("wildlife žš"));
+        assert!(matches("0042 mp4"));
+        assert!(matches("ŠUME"));
+        assert!(!matches("wildlife missing"));
+    }
+
+    #[test]
+    fn trash_select_all_matches_only_deleted_items_and_keeps_playlists_atomic() {
+        let mut before = PlaylistManifest::new("Wildlife".into());
+        before.entries = ["forest.mp4", "river.mp4", "forest-surviving.mp4"]
+            .into_iter()
+            .map(|name| PlaylistEntry::new(MediaSource::File(std::env::temp_dir().join(name))))
+            .collect();
+        let forest = before.entries[0].id;
+        let river = before.entries[1].id;
+        let collection = CollectionId::new();
+        let items =
+            TrashRecord::new(collection, TrashContent::Items { before: before.clone(), removed: vec![forest, river] })
+                .unwrap();
+        let whole = TrashRecord::new(collection, TrashContent::Playlist { before, original_index: 0 }).unwrap();
+        assert_eq!(
+            trash_visible_selection(&items, &SearchQuery::new("forest")),
+            Some(TrashSelection::Items(vec![forest]))
+        );
+        assert_eq!(trash_visible_selection(&items, &SearchQuery::new("surviving")), None);
+        assert_eq!(
+            trash_visible_selection(&items, &SearchQuery::new("")),
+            Some(TrashSelection::Items(vec![forest, river]))
+        );
+        assert_eq!(trash_visible_selection(&whole, &SearchQuery::new("forest")), Some(TrashSelection::Playlist));
+        assert_eq!(trash_visible_selection(&whole, &SearchQuery::new("missing")), None);
+    }
+
+    #[test]
+    fn trash_groups_by_playlist_identity_not_name_or_deletion() {
+        let collection = CollectionId::new();
+        let mut before = PlaylistManifest::new("Wildlife".into());
+        before.entries = ["forest.mp4", "river.mp4"]
+            .into_iter()
+            .map(|name| PlaylistEntry::new(MediaSource::File(std::env::temp_dir().join(name))))
+            .collect();
+        let a = before.entries[0].id;
+        let b = before.entries[1].id;
+        let first =
+            TrashRecord::new(collection, TrashContent::Items { before: before.clone(), removed: vec![a] }).unwrap();
+        let second =
+            TrashRecord::new(collection, TrashContent::Items { before: before.clone(), removed: vec![b] }).unwrap();
+        let mut other = PlaylistManifest::new("Wildlife".into());
+        other.entries.push(PlaylistEntry::new(MediaSource::File(std::env::temp_dir().join("other.mp4"))));
+        let c = other.entries[0].id;
+        let third = TrashRecord::new(collection, TrashContent::Items { before: other, removed: vec![c] }).unwrap();
+        let whole = TrashRecord::new(collection, TrashContent::Playlist { before, original_index: 0 }).unwrap();
+        let visible = vec![
+            (&first, TrashSelection::Items(vec![a])),
+            (&third, TrashSelection::Items(vec![c])),
+            (&second, TrashSelection::Items(vec![b])),
+            (&whole, TrashSelection::Playlist),
+        ];
+        let groups = trash_playlist_groups(&visible);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, first.playlist().id);
+        assert_eq!(groups[0].1.iter().map(|(record, _)| record.id).collect::<Vec<_>>(), vec![first.id, second.id]);
+        assert_eq!(groups[1].0, third.playlist().id);
+    }
+
+    #[test]
+    fn trash_group_toggle_preserves_hidden_selection() {
+        use crate::playlist::collections::PlaylistItemId;
+        let a = PlaylistItemId::new();
+        let b = PlaylistItemId::new();
+        let hidden = PlaylistItemId::new();
+        let visible = TrashSelection::Items(vec![a, b]);
+        let mut selected = TrashSelection::Items(vec![a, hidden]);
+        assert_eq!(selected.intersection_count(&visible), 1);
+        selected.merge(&visible);
+        selected.merge(&visible);
+        assert_eq!(selected.count(), 3);
+        assert_eq!(selected.intersection_count(&visible), 2);
+        assert!(!selected.remove_visible(&visible));
+        assert_eq!(selected, TrashSelection::Items(vec![hidden]));
+        assert!(selected.remove_visible(&TrashSelection::Items(vec![hidden])));
+        assert_eq!(TrashSelection::Playlist.count(), 1);
+    }
+
+    #[test]
+    fn trash_deletion_timestamp_uses_utc() {
+        assert_eq!(trash_deleted_at(0), "1970-01-01 00:00 UTC");
+        assert_eq!(trash_deleted_at(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(trash_deleted_at(1_704_067_199), "2023-12-31 23:59 UTC");
+        assert_eq!(trash_deleted_at(253_402_300_799), "9999-12-31 23:59 UTC");
+        assert_eq!(trash_deleted_at(u64::MAX), "Unknown date");
+    }
 }

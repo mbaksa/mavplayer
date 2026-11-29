@@ -1,9 +1,10 @@
 //! In-window popup menus (menu bar menus, context menu, dropdowns).
 
-use super::player::PlayerView;
+use super::player::{PlayerView, TrashBatch, TrashBatchTarget, TrashSelection};
 use super::theme::Theme;
 use super::widgets::{icon, scrollbar_dragging, scrollbar_with_tolerance};
 use crate::icons::Icon;
+use crate::playlist::collections::{CollectionId, PlaylistId, PlaylistItemId};
 use gpui::{
     AnyElement, Bounds, Context, Corner, Focusable, MouseButton, Pixels, Point, ScrollHandle, SharedString, Window,
     anchored, canvas, deferred, div, point, prelude::*, px,
@@ -106,6 +107,27 @@ pub(super) enum CopyChoice {
     QueuePlaylist,
     QueueItems(Vec<u64>),
     QueueMoveItems(Vec<u64>),
+    RestoreCollection {
+        deletion: uuid::Uuid,
+        selected: Option<Vec<PlaylistItemId>>,
+        choices: Vec<(CollectionId, String)>,
+    },
+    RestoreItemsTarget {
+        deletion: uuid::Uuid,
+        selected: Option<Vec<PlaylistItemId>>,
+        collection: CollectionId,
+        collection_name: String,
+        choices: Vec<(PlaylistId, String)>,
+    },
+    RestoreBatchCollection {
+        batch: TrashBatch,
+        choices: Vec<(CollectionId, String)>,
+    },
+    RestoreBatchItemsTarget {
+        batch: TrashBatch,
+        collection: Option<(CollectionId, String)>,
+        choices: Vec<(PlaylistId, String)>,
+    },
     QueueMoveItemsTarget(
         Vec<u64>,
         crate::playlist::collections::CollectionId,
@@ -569,6 +591,266 @@ impl PlayerView {
         self.open_copy_combo(combo, Some(choices.into_iter().map(|(id, _)| id).collect()), choice, window, cx);
     }
 
+    /// Reuse the fuzzy transfer picker, but keep it inside the Recycle Bin
+    /// interaction: outside clicks must not act on the live media playlist.
+    pub(super) fn open_trash_collection_picker(
+        &mut self,
+        deletion: uuid::Uuid,
+        selected: Option<Vec<PlaylistItemId>>,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog != Some(super::dialogs::Dialog::RecycleBin)
+            || !self.playlist_library.writable
+            || self.playlist_library.collection_id().is_none()
+        {
+            return;
+        }
+        self.trash_destination = None;
+        self.trash_purge_confirmation = None;
+        self.trash_message = None;
+        let choices = match crate::playlist::session::Library::collection_choices(&crate::settings::config_dir()) {
+            Ok(choices) => choices
+                .into_iter()
+                .filter(|(id, _)| Some(*id) != self.playlist_library.collection_id())
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                self.trash_message = Some(format!("Could not list destination collections: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        if choices.is_empty() {
+            self.trash_message = Some("No other collections are available for restoration.".into());
+            cx.notify();
+            return;
+        }
+        let combo = super::search_combo::SearchCombo::new(
+            choices.iter().enumerate().map(|(i, (_, name))| (i, name.clone())),
+            None,
+        );
+        let ids = choices.iter().map(|(id, _)| *id).collect();
+        self.open_copy_combo(
+            combo,
+            Some(ids),
+            CopyChoice::RestoreCollection { deletion, selected, choices },
+            window,
+            cx,
+        );
+        if let Some(menu) = self.menu.as_mut() {
+            menu.pos = pos;
+            menu.playlist_context = false;
+        }
+    }
+
+    pub(super) fn open_trash_batch_collection_picker(
+        &mut self,
+        batch: TrashBatch,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog != Some(super::dialogs::Dialog::RecycleBin)
+            || !self.playlist_library.writable
+            || self.playlist_library.collection_id().is_none()
+            || batch.is_empty()
+        {
+            return;
+        }
+        if batch.len() == 1 {
+            // Preserve the established name-conflict prompt for a single
+            // deleted playlist, and the direct restore path for single groups.
+            let (deletion, selected) = batch.into_iter().next().unwrap();
+            let selected = match selected {
+                TrashSelection::Playlist => None,
+                TrashSelection::Items(ids) => Some(ids),
+            };
+            self.open_trash_collection_picker(deletion, selected, pos, window, cx);
+            return;
+        }
+        if !batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Items(_)))
+            && !batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Playlist))
+        {
+            self.trash_message =
+                Some("Select either media items or deleted playlists for a common destination.".into());
+            cx.notify();
+            return;
+        }
+        self.trash_destination = None;
+        self.trash_purge_confirmation = None;
+        self.trash_message = None;
+        let choices = match crate::playlist::session::Library::collection_choices(&crate::settings::config_dir()) {
+            Ok(choices) => choices
+                .into_iter()
+                .filter(|(id, _)| Some(*id) != self.playlist_library.collection_id())
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                self.trash_message = Some(format!("Could not list destination collections: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        if choices.is_empty() {
+            self.trash_message = Some("No other collections are available for restoration.".into());
+            cx.notify();
+            return;
+        }
+        let combo = super::search_combo::SearchCombo::new(
+            choices.iter().enumerate().map(|(i, (_, name))| (i, name.clone())),
+            None,
+        );
+        let ids = choices.iter().map(|(id, _)| *id).collect();
+        self.open_copy_combo(combo, Some(ids), CopyChoice::RestoreBatchCollection { batch, choices }, window, cx);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.pos = pos;
+            menu.playlist_context = false;
+        }
+    }
+
+    pub(super) fn open_trash_batch_playlist_picker(
+        &mut self,
+        batch: TrashBatch,
+        collection: Option<(CollectionId, String)>,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog != Some(super::dialogs::Dialog::RecycleBin)
+            || !self.playlist_library.writable
+            || batch.is_empty()
+            || !batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Items(_)))
+        {
+            return;
+        }
+        self.trash_destination = None;
+        self.trash_purge_confirmation = None;
+        self.trash_message = None;
+        let choices = if let Some((id, name)) = &collection {
+            match crate::playlist::session::Library::inbox_playlist_choices(&crate::settings::config_dir(), *id) {
+                Ok(choices) => choices,
+                Err(err) => {
+                    self.trash_message = Some(format!("Could not list playlists in \"{name}\": {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            // Exclude the original destination only when all selected groups
+            // share it. A common destination may otherwise be one of the
+            // original playlists of a subset of the selected items.
+            let original =
+                self.trash_records.iter().find(|record| record.id == batch[0].0).map(|record| record.playlist().id);
+            let common_original = original.filter(|id| {
+                batch.iter().all(|(deletion, _)| {
+                    self.trash_records.iter().any(|record| record.id == *deletion && record.playlist().id == *id)
+                })
+            });
+            self.playlist_library
+                .playlist_summary_headers(false)
+                .into_iter()
+                .filter(|playlist| Some(playlist.id) != common_original)
+                .map(|playlist| (playlist.id, playlist.name))
+                .collect()
+        };
+        if choices.is_empty() {
+            self.trash_message = Some("No other destination playlists are available for restoration.".into());
+            cx.notify();
+            return;
+        }
+        let combo = super::search_combo::SearchCombo::new(
+            choices.iter().enumerate().map(|(i, (_, name))| (i, name.clone())),
+            None,
+        );
+        self.open_copy_combo(
+            combo,
+            None,
+            CopyChoice::RestoreBatchItemsTarget { batch, collection, choices },
+            window,
+            cx,
+        );
+        if let Some(menu) = self.menu.as_mut() {
+            menu.pos = pos;
+            menu.playlist_context = false;
+        }
+    }
+
+    fn choose_trash_collection(
+        &mut self,
+        deletion: uuid::Uuid,
+        selected: Option<Vec<PlaylistItemId>>,
+        collection: CollectionId,
+        collection_name: String,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::playlist::collections::trash::TrashContent;
+        if self.dialog != Some(super::dialogs::Dialog::RecycleBin) {
+            return;
+        }
+        let Some(record) = self.trash_records.iter().find(|record| record.id == deletion) else {
+            self.trash_message = Some("This deletion is no longer available.".into());
+            cx.notify();
+            return;
+        };
+        let whole = matches!(&record.content, TrashContent::Playlist { .. });
+        let original = record.playlist().name.clone();
+        let choices =
+            match crate::playlist::session::Library::inbox_playlist_choices(&crate::settings::config_dir(), collection)
+            {
+                Ok(choices) => choices,
+                Err(err) => {
+                    self.trash_message = Some(format!("Could not list playlists in \"{collection_name}\": {err}"));
+                    cx.notify();
+                    return;
+                }
+            };
+        if whole {
+            let available = |name: &str| !choices.iter().any(|(_, existing)| existing.eq_ignore_ascii_case(name));
+            let confirm_name = !available(&original);
+            let suggested = if !confirm_name {
+                original
+            } else {
+                (2..).map(|i| format!("{original} {i}")).find(|name| available(name)).unwrap()
+            };
+            self.set_trash_destination(
+                super::player::TrashRestoreDestination {
+                    deletion,
+                    selected: None,
+                    collection,
+                    collection_name,
+                    playlist: None,
+                },
+                Some(suggested),
+                confirm_name,
+                window,
+                cx,
+            );
+        } else {
+            if choices.is_empty() {
+                self.trash_message = Some(format!("Collection \"{collection_name}\" has no destination playlists."));
+                cx.notify();
+                return;
+            }
+            let combo = super::search_combo::SearchCombo::new(
+                choices.iter().enumerate().map(|(i, (_, name))| (i, name.clone())),
+                None,
+            );
+            self.open_copy_combo(
+                combo,
+                None,
+                CopyChoice::RestoreItemsTarget { deletion, selected, collection, collection_name, choices },
+                window,
+                cx,
+            );
+            if let Some(menu) = self.menu.as_mut() {
+                menu.pos = pos;
+                menu.playlist_context = false;
+            }
+        }
+    }
+
     fn open_copy_combo(
         &mut self,
         combo: super::search_combo::SearchCombo,
@@ -600,15 +882,67 @@ impl PlayerView {
             .as_ref()
             .and_then(|menu| menu.collection_choices.as_ref())
             .map(|choices| choices.get(index).copied());
+        let pos = self.menu.as_ref().map(|menu| menu.pos).unwrap_or_else(|| window.mouse_position());
         let copy = self.menu.as_mut().and_then(|menu| menu.copy_choice.take());
         self.close_menu(cx);
-        if self.collection_panel.open && self.playlist_region_shown() && copy.is_none() && collection.is_some() {
+        if self.dialog == Some(super::dialogs::Dialog::RecycleBin) {
+            window.focus(&self.focus);
+        } else if self.collection_panel.open && self.playlist_region_shown() && copy.is_none() && collection.is_some() {
             window.focus(&self.collection_panel.focus);
         } else {
             window.focus(&self.playlist_focus);
         }
         if let Some(copy) = copy {
             match copy {
+                CopyChoice::RestoreCollection { deletion, selected, choices } => {
+                    if let Some((collection, name)) = choices.get(index) {
+                        self.choose_trash_collection(deletion, selected, *collection, name.clone(), pos, window, cx);
+                    }
+                }
+                CopyChoice::RestoreItemsTarget { deletion, selected, collection, collection_name, choices } => {
+                    if let Some(playlist) = choices.get(index) {
+                        self.set_trash_destination(
+                            super::player::TrashRestoreDestination {
+                                deletion,
+                                selected,
+                                collection,
+                                collection_name,
+                                playlist: Some(playlist.clone()),
+                            },
+                            None,
+                            false,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                CopyChoice::RestoreBatchCollection { batch, choices } => {
+                    if let Some((id, name)) = choices.get(index) {
+                        if batch.iter().all(|(_, selection)| matches!(selection, TrashSelection::Playlist)) {
+                            self.restore_trash_batch(
+                                batch,
+                                TrashBatchTarget::Collection { id: *id, name: name.clone() },
+                                cx,
+                            );
+                        } else {
+                            self.open_trash_batch_playlist_picker(batch, Some((*id, name.clone())), pos, window, cx);
+                        }
+                    }
+                }
+                CopyChoice::RestoreBatchItemsTarget { batch, collection, choices } => {
+                    if let Some((playlist, playlist_name)) = choices.get(index) {
+                        let target = match collection {
+                            Some((collection, collection_name)) => TrashBatchTarget::CollectionPlaylist {
+                                collection,
+                                collection_name,
+                                playlist: *playlist,
+                                playlist_name: playlist_name.clone(),
+                            },
+                            None => TrashBatchTarget::Playlist(*playlist),
+                        };
+                        self.restore_trash_batch(batch, target, cx);
+                    }
+                }
                 CopyChoice::Items(ids) => self.copy_playlist_items_to(index, &ids, cx),
                 CopyChoice::MoveItems(ids) => self.move_playlist_items_to(index, &ids, window, cx),
                 CopyChoice::MovePlaylist => {

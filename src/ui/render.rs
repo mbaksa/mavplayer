@@ -3718,14 +3718,22 @@ impl PlayerView {
         let client_decor = matches!(window.window_decorations(), Decorations::Client { .. }) && !fullscreen;
         let show_menubar = self.menubar_visible(window);
         if self.menu.is_none()
-            && self.dialog.is_none()
+            && (self.dialog.is_none() || self.dialog == Some(super::dialogs::Dialog::RecycleBin))
             && self.inputs.get("playlist_switch").is_some_and(|input| input.focus_handle(cx).is_focused(window))
         {
-            if self.collection_panel.open && self.playlist_region_shown() {
+            if self.dialog == Some(super::dialogs::Dialog::RecycleBin) {
+                window.focus(&self.focus);
+            } else if self.collection_panel.open && self.playlist_region_shown() {
                 window.focus(&self.collection_panel.focus);
             } else {
                 window.focus(&self.playlist_focus);
             }
+        }
+        if self.dialog == Some(super::dialogs::Dialog::RecycleBin)
+            && self.trash_destination.is_none()
+            && self.inputs.get("trash_restore_name").is_some_and(|input| input.focus_handle(cx).is_focused(window))
+        {
+            window.focus(&self.focus);
         }
         let overlay_open = self.dialog.is_some() || self.menu.is_some() || self.editing_volume;
         let playlist_filter_focused = self.playlist_shown()

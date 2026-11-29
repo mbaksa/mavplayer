@@ -11,6 +11,20 @@ use gpui::{
     prelude::*, px,
 };
 
+// 32px input + 8px vertical header padding + 1px separator,
+// 2px outer border, and 8px padding around the rows. Leave one
+// additional logical pixel for fractional layout rounding.
+const ROW_HEIGHT: f32 = 42.;
+const ROW_PADDING: f32 = 4.;
+const PANEL_CHROME: f32 = 52.;
+
+fn panel_height(count: usize, viewport_height: Pixels) -> (Pixels, bool) {
+    let natural = px(PANEL_CHROME + count.max(1) as f32 * ROW_HEIGHT);
+    let limit = px(480.).min((viewport_height - px(8.)).max(px(100.)));
+    // Tiny overflows affect only the outer padding, not the visible rows.
+    (natural.min(limit), natural - limit > px(3.))
+}
+
 struct Entry {
     id: usize,
     label: String,
@@ -67,12 +81,12 @@ impl SearchCombo {
         };
         self.selected = Some(self.visible[target]);
         let offset = scroll.offset();
-        let top = px(4. + target as f32 * 42.);
+        let top = px(ROW_PADDING + target as f32 * ROW_HEIGHT);
         let height = scroll.bounds().size.height;
         let y = if top < -offset.y {
             -top
-        } else if top + px(42.) > -offset.y + height {
-            -(top + px(42.) - height)
+        } else if top + px(ROW_HEIGHT) > -offset.y + height {
+            -(top + px(ROW_HEIGHT) - height)
         } else {
             offset.y
         };
@@ -95,10 +109,19 @@ impl SearchCombo {
         let width = px(400.).min((viewport.width - px(8.)).max(px(100.)));
         let count = self.visible.len();
         let selected = self.selected_index();
-        let height = px(48. + count.max(1) as f32 * 42.).min(px(480.)).min((viewport.height - px(8.)).max(px(100.)));
+        let (height, needs_scroll) = panel_height(count, viewport.height);
         let mut rows = div().flex().flex_col().p_1();
         if self.visible.is_empty() {
-            rows = rows.child(div().px_2().py_2().text_color(t.text_dim).child("No matching items"));
+            rows = rows.child(
+                div()
+                    .h(px(ROW_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .text_color(t.text_dim)
+                    .child("No matching items"),
+            );
         }
         for &index in &self.visible {
             let entry = &self.entries[index];
@@ -107,7 +130,7 @@ impl SearchCombo {
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("search-combo-{index}")))
-                    .h(px(42.))
+                    .h(px(ROW_HEIGHT))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -189,11 +212,13 @@ impl SearchCombo {
                             .id("search-combo-scroll")
                             .flex_1()
                             .min_w_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
+                            .when(needs_scroll, |d| d.overflow_y_scroll().track_scroll(&scroll))
+                            .when(!needs_scroll, |d| d.overflow_hidden())
                             .child(rows),
                     )
-                    .child(super::widgets::scrollbar("search-combo-scrollbar", &scroll, t)),
+                    .when(needs_scroll, |d| {
+                        d.child(super::widgets::scrollbar_with_tolerance("search-combo-scrollbar", &scroll, t, px(3.)))
+                    }),
             );
         anchored().position(pos).snap_to_window_with_margin(px(4.)).child(panel).into_any_element()
     }
@@ -202,6 +227,17 @@ impl SearchCombo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_combo_height_accounts_for_padding_and_borders() {
+        assert_eq!(panel_height(0, px(900.)), (px(94.), false));
+        assert_eq!(panel_height(1, px(900.)), (px(94.), false));
+        assert_eq!(panel_height(10, px(900.)), (px(472.), false));
+        assert_eq!(panel_height(11, px(900.)), (px(480.), true));
+        assert_eq!(panel_height(4, px(200.)), (px(192.), true));
+        assert_eq!(panel_height(4, px(226.)), (px(218.), false));
+        assert_eq!(panel_height(4, px(224.)), (px(216.), true));
+    }
 
     #[test]
     fn filtering_preserves_identity_and_order() {

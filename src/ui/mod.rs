@@ -24,6 +24,7 @@ pub mod text_input;
 pub mod theme;
 mod thumbnails;
 mod timeline_settings;
+mod trash_previews;
 pub mod tray;
 mod waveform;
 pub mod widgets;
