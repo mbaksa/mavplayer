@@ -1201,8 +1201,23 @@ impl PlayerView {
                 self.append_inbox_items(active_added, cx);
                 changed = true;
             }
+            let mut restores = playlist::session::RestoreProgress::default();
+            let restored = if copied.is_ok() {
+                let live = self.playlist_snapshot();
+                self.playlist_library.poll_queued_restores(&live, &mut restores)
+            } else {
+                Ok(())
+            };
+            if !restores.active_added.is_empty() {
+                self.append_inbox_items(std::mem::take(&mut restores.active_added), cx);
+                changed = true;
+            }
+            if let Err(err) = self.playlist_library.poll_restore_confirmations(&mut restores) {
+                log::warn!("Collection restoration confirmation failed: {err}");
+                restores.notice = Some("Could not finish confirming a restoration. The request will be retried.".into());
+            }
             let mut moves = playlist::session::MoveProgress::default();
-            let result = if copied.is_ok() {
+            let result = if copied.is_ok() && restored.is_ok() {
                 let live = self.playlist_snapshot();
                 self.playlist_library.poll_moves(&live, &mut moves)
             } else {
@@ -1226,7 +1241,7 @@ impl PlayerView {
                 self.playlist_library.capture(snapshot, false, false);
                 changed = true;
             }
-            let retry = self.playlist_library.has_pending_copies().unwrap_or(true) || moves.retry;
+            let retry = self.playlist_library.has_pending_copies().unwrap_or(true) || moves.retry || restores.retry;
             self.playlist_library.retry_transfers(retry);
             let copied = match copied {
                 Ok(count) => count,
@@ -1236,17 +1251,55 @@ impl PlayerView {
                     0
                 }
             };
+            if let Err(err) = restored {
+                log::warn!("Collection restoration failed: {err}");
+                restores.notice = Some("Could not finish restoring deleted data. Reopen this collection to recover the restoration.".into());
+                changed = true;
+            }
+            if moves.notice.is_none() {
+                moves.notice = restores.notice.take();
+            }
             if let Err(err) = result {
                 log::warn!("Collection move processing failed: {err}");
                 moves.notice = Some("Could not finish a collection move because the saved data could not be read, written or verified. Reopen this collection before trying again.".into());
                 changed = true;
             }
-            if copied + moves.received + moves.finished > 0 {
+            if copied + restores.received + restores.finished + restores.cancelled + restores.rejected
+                + moves.received + moves.finished > 0
+            {
                 changed = true;
                 if moves.notice.is_none() {
                     let mut messages = Vec::new();
                     if copied > 0 {
                         messages.push(format!("Imported {copied} copy request{}", if copied == 1 { "" } else { "s" }));
+                    }
+                    if restores.received > 0 {
+                        messages.push(format!(
+                            "Restored {} deletion request{}",
+                            restores.received,
+                            if restores.received == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if restores.finished > 0 {
+                        messages.push(format!(
+                            "Completed {} restoration request{}",
+                            restores.finished,
+                            if restores.finished == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if restores.cancelled > 0 {
+                        messages.push(format!(
+                            "Cancelled {} restoration request{}; deleted data kept",
+                            restores.cancelled,
+                            if restores.cancelled == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if restores.rejected > 0 {
+                        messages.push(format!(
+                            "{} restoration request{} rejected; deleted data kept",
+                            restores.rejected,
+                            if restores.rejected == 1 { " was" } else { "s were" }
+                        ));
                     }
                     if moves.received > 0 {
                         messages.push(format!(

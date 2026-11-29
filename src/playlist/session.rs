@@ -196,6 +196,17 @@ pub(crate) struct MoveProgress {
     pub notice: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct RestoreProgress {
+    pub received: usize,
+    pub finished: usize,
+    pub cancelled: usize,
+    pub rejected: usize,
+    pub active_added: Vec<PlaylistEntry>,
+    pub retry: bool,
+    pub notice: Option<String>,
+}
+
 pub(crate) struct Library {
     storage: Option<CollectionStorage>,
     collection_label: String,
@@ -359,7 +370,11 @@ impl Library {
             use super::collections::trash::{TrashState, TrashStore};
             let trash = TrashStore::new(&paths, id);
             TrashStore::recover_cross_incoming(&paths, &collection)?;
+            TrashStore::recover_cross_playlist_incoming(&paths, &mut collection)?;
+            super::collections::trash::recover_queued_incoming(&paths, &mut collection)?;
             trash.recover_cross_outgoing(&paths)?;
+            trash.recover_cross_playlist_outgoing(&paths)?;
+            trash.recover_queued_outgoing(&paths, false)?;
             for intent in trash.pending_playlist_restores()? {
                 let record = &intent.record;
                 let playlist = record.playlist().id;
@@ -877,13 +892,21 @@ impl Library {
         if let Some(storage) = &self.storage {
             let trash = super::collections::trash::TrashStore::new(&storage.paths, id);
             trash.recover_cross_outgoing(&storage.paths)?;
+            trash.recover_cross_playlist_outgoing(&storage.paths)?;
             if trash.has_pending_cross_restore()? {
                 return Err(io::Error::other(
-                    "Finish restoring deleted items to another collection before deleting this collection",
+                    "Finish restoring deleted items or playlists to another collection before deleting this collection",
                 ));
             }
         }
         let (paths, mut index, _lock) = Self::open_index(config, false)?;
+        // Publication holds the same index lock, so a new inbound Restore
+        // cannot appear between this check and removal from the index.
+        if super::collections::trash::has_queued_restore_requests(&paths.collection_dir(id).join("inbox"))?
+            || super::collections::trash::has_outgoing_restore_to(&paths, &index, id)?
+        {
+            return Err(io::Error::other("Finish incoming restorations before deleting this collection"));
+        }
         let mut replacement = None;
         for other in index.collection_order.iter().copied().filter(|&other| other != id) {
             let lock = OpenOptions::new()
@@ -1067,6 +1090,7 @@ impl Library {
         let trash = TrashStore::new(&storage.paths, storage.collection.id);
         if self.writable && !self.temporary {
             trash.recover_cross_outgoing(&storage.paths)?;
+            trash.recover_cross_playlist_outgoing(&storage.paths)?;
         }
         let mut records: Vec<_> = trash
             .list()?
@@ -1180,6 +1204,95 @@ impl Library {
         Ok(selected.len())
     }
 
+    /// Queue a restoration without taking the destination owner lock. The
+    /// request is only a durable intent; the source deletion stays in Trash.
+    /// A later owner-side processor will validate the live destination and
+    /// acknowledge the durable restoration before source cleanup.
+    #[allow(dead_code)] // Owner-side processing and UI follow separately.
+    pub(crate) fn trash_enqueue_restore(
+        &self,
+        config: &Path,
+        deletion: uuid::Uuid,
+        destination: CollectionId,
+        mut target: super::collections::trash::QueuedRestoreTarget,
+    ) -> io::Result<uuid::Uuid> {
+        use super::collections::trash::{QueuedRestoreTarget, TrashContent, TrashState, TrashStore};
+        if !self.writable || self.temporary {
+            return Err(io::Error::other("This collection cannot restore deleted items or playlists"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        if storage.collection.id == destination || storage.paths.index() != CollectionPaths::new(config).index() {
+            return Err(io::Error::other("Select another collection in the current library"));
+        }
+        let trash = TrashStore::new(&storage.paths, storage.collection.id);
+        trash.recover_cross_outgoing(&storage.paths)?;
+        trash.recover_cross_playlist_outgoing(&storage.paths)?;
+        let record = trash.read(deletion, TrashState::Committed)?;
+        // Hold the index lock through publication, not the destination owner
+        // lock. A destination which is already open can still receive requests.
+        let (paths, index, _lock) = Self::open_index(config, false)?;
+        if !index.collection_order.contains(&storage.collection.id) || !index.collection_order.contains(&destination) {
+            return Err(io::Error::other("The source or destination collection is unavailable"));
+        }
+        // Canonicalize the requested operation before checking for an existing
+        // outbox. A retry of that exact operation is safe even if the owner
+        // has already restored the playlist and its receipt is still pending
+        // source acknowledgement.
+        match (&record.content, &mut target) {
+            (TrashContent::Playlist { .. }, QueuedRestoreTarget::Playlist { name }) => {
+                if let Some(value) = name {
+                    *value = value.trim().to_owned();
+                }
+            }
+            (TrashContent::Items { before, removed }, QueuedRestoreTarget::Items { selected, .. }) => {
+                if selected.is_empty()
+                    || selected.iter().any(|id| !removed.contains(id))
+                    || selected.iter().collect::<std::collections::HashSet<_>>().len() != selected.len()
+                {
+                    return Err(io::Error::other("Invalid restoration selection"));
+                }
+                *selected = before.entries.iter().filter(|e| selected.contains(&e.id)).map(|e| e.id).collect();
+            }
+            _ => return Err(io::Error::other("Restoration request does not match the deleted content")),
+        }
+        if trash.has_queued_restore(record.id)? {
+            return trash.enqueue_restore(&paths, &record, destination, target);
+        }
+        let collection = Self::read_collection(&paths, destination)?;
+        match (&record.content, &target) {
+            (TrashContent::Playlist { before, .. }, QueuedRestoreTarget::Playlist { .. }) => {
+                if self.slots.iter().any(|slot| slot.id == before.id)
+                    || storage.collection.playlist_order.contains(&before.id)
+                    || collection.playlist_order.contains(&before.id)
+                {
+                    return Err(io::Error::other("The deleted playlist already exists in the source or destination"));
+                }
+                self.check_move_source(before.id, None)?;
+                if paths.index().with_file_name("playlist-move.pending.json").try_exists()? {
+                    return Err(io::Error::other("A playlist transfer must finish before restoring"));
+                }
+                let retained = PlaylistStore::new(&paths, storage.collection.id, before.id).load()?;
+                if retained.externally_edited || retained.manifest != *before {
+                    return Err(io::Error::other("The deleted playlist changed on disk; cannot restore it"));
+                }
+            }
+            (TrashContent::Items { before, .. }, QueuedRestoreTarget::Items { playlist, selected }) => {
+                if !collection.playlist_order.contains(playlist) {
+                    return Err(io::Error::other("The destination playlist is unavailable"));
+                }
+                if self.slots.iter().any(|slot| {
+                    slot.snapshot().ids.iter().any(|id| selected.contains(id))
+                        || slot.saved.ids.iter().any(|id| selected.contains(id))
+                }) {
+                    return Err(io::Error::other("A selected item already exists in the source collection"));
+                }
+                self.check_move_source(before.id, Some(selected))?;
+            }
+            _ => return Err(io::Error::other("Restoration request does not match the deleted content")),
+        }
+        trash.enqueue_restore(&paths, &record, destination, target)
+    }
+
     /// Restore into a different permanent collection, opened exclusively for
     /// this operation. The source remains active and its drafts are untouched.
     #[allow(dead_code)] // UI integration follows in the next subphase.
@@ -1202,6 +1315,7 @@ impl Library {
         }
         let trash = TrashStore::new(&storage.paths, storage.collection.id);
         trash.recover_cross_outgoing(&storage.paths)?;
+        trash.recover_cross_playlist_outgoing(&storage.paths)?;
         let record = trash.read(deletion, TrashState::Committed)?;
         let TrashContent::Items { before, removed } = &record.content else {
             return Err(io::Error::other("Select a media item deletion to restore"));
@@ -1241,11 +1355,111 @@ impl Library {
         }
         TrashStore::recover_cross_incoming(&storage.paths, &target_storage.collection)?;
         trash.recover_cross_outgoing(&storage.paths)?;
+        trash.recover_cross_playlist_outgoing(&storage.paths)?;
         // Best effort: terminal receipts are also cleaned on destination open.
         if let Err(err) = TrashStore::recover_cross_incoming(&storage.paths, &target_storage.collection) {
             log::warn!("Could not clean up restoration receipt: {err}");
         }
         Ok(selected.len())
+    }
+
+    /// Restore a deleted whole playlist into a different, currently closed
+    /// permanent collection. Neither collection's active playback is changed.
+    #[allow(dead_code)] // UI integration follows in a later subphase.
+    pub(crate) fn trash_restore_playlist_to_collection(
+        &mut self,
+        config: &Path,
+        deletion: uuid::Uuid,
+        destination: CollectionId,
+        name: Option<&str>,
+    ) -> io::Result<PlaylistId> {
+        use super::collections::trash::{TrashContent, TrashState, TrashStore};
+        if !self.writable || self.temporary {
+            return Err(io::Error::other("This collection cannot restore deleted playlists"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        if storage.collection.id == destination || storage.paths.index() != CollectionPaths::new(config).index() {
+            return Err(io::Error::other("Select another collection in the current library"));
+        }
+        let trash = TrashStore::new(&storage.paths, storage.collection.id);
+        trash.recover_cross_playlist_outgoing(&storage.paths)?;
+        let record = trash.read(deletion, TrashState::Committed)?;
+        let TrashContent::Playlist { before, .. } = &record.content else {
+            return Err(io::Error::other("Select a deleted playlist to restore"));
+        };
+        if self.slots.iter().any(|slot| slot.id == before.id) {
+            return Err(io::Error::other("The deleted playlist already exists in the source collection"));
+        }
+        if storage.paths.index().with_file_name("playlist-move.pending.json").try_exists()? {
+            return Err(io::Error::other("A playlist transfer must finish before restoring"));
+        }
+        self.check_move_source(before.id, None)?;
+        let target = Self::open_selected(config, Some(destination), false)?;
+        let target_storage = target.storage.as_ref().ok_or_else(|| io::Error::other("Missing destination storage"))?;
+        if !target.writable || target.temporary {
+            return Err(io::Error::other("The destination collection cannot be edited"));
+        }
+        let target_collection = &target_storage.collection;
+        if target_collection.playlist_order.contains(&before.id) || target.slots.iter().any(|slot| slot.id == before.id) {
+            return Err(io::Error::other("The destination already contains this playlist"));
+        }
+        let requested_name = name.unwrap_or(&before.name).trim();
+        if requested_name.is_empty() || requested_name.contains(['\r', '\n', '\0']) {
+            return Err(io::Error::other("Invalid playlist name"));
+        }
+        for &id in &target_collection.playlist_order {
+            let loaded = PlaylistStore::new(&storage.paths, destination, id).load()?;
+            if loaded.manifest.name.eq_ignore_ascii_case(requested_name) {
+                return Err(io::Error::other(format!(
+                    "A playlist named '{requested_name}' already exists in collection '{}'",
+                    target_collection.name
+                )));
+            }
+        }
+        target.check_move_source(before.id, None)?;
+        if storage.paths.index().with_file_name("playlist-move.pending.json").try_exists()? {
+            return Err(io::Error::other("A playlist transfer must finish before restoring"));
+        }
+        let target_store = PlaylistStore::new(&storage.paths, destination, before.id);
+        // A retained pair in the source is authoritative. A stale destination
+        // pair is a conflict even when it is not referenced by membership.
+        let retained = PlaylistStore::new(&storage.paths, storage.collection.id, before.id).load()?;
+        if retained.externally_edited || retained.manifest != *before {
+            return Err(io::Error::other("The deleted playlist changed on disk; cannot restore it"));
+        }
+        if storage.paths.playlist_manifest(destination, before.id).try_exists()?
+            || storage.paths.playlist_m3u8(destination, before.id).try_exists()?
+            || storage.paths.playlist_manifest(destination, before.id).with_extension("pending.json").try_exists()?
+        {
+            return Err(io::Error::other("Destination playlist files already exist"));
+        }
+        // Do not restore an ID already owned by another collection. Read
+        // membership, not old orphaned JSON/M3U8 pairs.
+        let (paths, index, _index_lock) = Self::open_index(config, false)?;
+        for id in index.collection_order {
+            if id != storage.collection.id && id != destination
+                && Self::read_collection(&paths, id)?.playlist_order.contains(&before.id)
+            {
+                return Err(io::Error::other("This playlist is already present in another collection"));
+            }
+        }
+        let mut restored = before.clone();
+        restored.name = requested_name.to_owned();
+        restored.revision = 1; // PlaylistStore::create starts a new pair at revision 1.
+        restored.validate().map_err(io::Error::other)?;
+        trash.prepare_cross_playlist(&storage.paths, &record, destination, &restored)?;
+        // Once armed, recovery owns all following steps, including failures.
+        target_store.create(restored)?;
+        let mut updated = target_collection.clone();
+        updated.playlist_order.push(before.id);
+        updated.validate().map_err(io::Error::other)?;
+        write_atomic(&storage.paths.collection_manifest(destination), &serde_json::to_vec_pretty(&updated)?)?;
+        TrashStore::recover_cross_playlist_incoming(&storage.paths, &mut updated)?;
+        trash.recover_cross_playlist_outgoing(&storage.paths)?;
+        if let Err(err) = TrashStore::recover_cross_playlist_incoming(&storage.paths, &mut updated) {
+            log::warn!("Could not remove restored playlist receipt: {err}");
+        }
+        Ok(before.id)
     }
 
     /// Restore the retained playlist pair without activating it or saving drafts.
@@ -1794,6 +2008,154 @@ impl Library {
         Ok(false)
     }
 
+    /// Housekeeping is separate from applying destination writes so a failed
+    /// acknowledgement cannot prevent a committed playlist reaching the UI.
+    pub(crate) fn poll_restore_confirmations(&self, progress: &mut RestoreProgress) -> io::Result<()> {
+        if !self.writable || self.temporary { return Ok(()); }
+        let Some(storage) = &self.storage else { return Ok(()) };
+        let trash = super::collections::trash::TrashStore::new(&storage.paths, storage.collection.id);
+        let outgoing = trash.recover_queued_outgoing(&storage.paths, true);
+        let incoming = super::collections::trash::service_queued_confirmations(&storage.paths, storage.collection.id);
+        match outgoing {
+            Ok(completion) => {
+                progress.finished += completion.finished;
+                progress.cancelled += completion.cancelled;
+                progress.rejected += completion.rejected;
+            }
+            Err(err) => { progress.retry = true; return Err(err); }
+        }
+        if incoming.is_err() { progress.retry = true; }
+        incoming
+    }
+
+    /// Import queued restorations without replacing the live playlist or its
+    /// unsaved draft. The destination owns all writes; source cleanup is separate.
+    pub(crate) fn poll_queued_restores(&mut self, live: &Snapshot, progress: &mut RestoreProgress) -> io::Result<()> {
+        use super::collections::trash::{self, QueuedRestoreTarget};
+        if !self.writable || self.temporary {
+            return Ok(());
+        }
+        let Some(storage) = &self.storage else { return Ok(()) };
+        let requests = match trash::pending_queued_requests(&storage.paths, storage.collection.id) {
+            Ok(requests) => requests,
+            Err(err) => {
+                self.writable = false;
+                return Err(err);
+            }
+        };
+        if requests.is_empty() {
+            return Ok(());
+        }
+        if self.dirty {
+            progress.retry = true;
+            return Ok(());
+        }
+        let disk = Self::read_collection(&storage.paths, storage.collection.id)?;
+        if disk != storage.collection || !disk.playlist_order.iter().copied().eq(self.slots.iter().map(|slot| slot.id)) {
+            self.writable = false;
+            return Err(io::Error::other("Collection changed on disk; reopen it before restoring"));
+        }
+        let mut live = live.clone();
+        for request in requests {
+            let storage = self.storage.as_mut().unwrap();
+            let (playlist, selected, whole) = match &request.target {
+                QueuedRestoreTarget::Playlist { name } => {
+                    let original = request.record.playlist();
+                    let name = name.as_deref().unwrap_or(&original.name);
+                    if self.slots.iter().any(|slot| slot.id == original.id || slot.name.eq_ignore_ascii_case(name)) {
+                        progress.notice = Some(format!(
+                            "Could not restore playlist \"{name}\" into \"{}\" because its name or identity is already in use.",
+                            storage.collection.name
+                        ));
+                        continue;
+                    }
+                    (original.id, original.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(), true)
+                }
+                QueuedRestoreTarget::Items { playlist, selected } => (*playlist, selected.clone(), false),
+            };
+            let selected: std::collections::HashSet<_> = selected.into_iter().collect();
+            if live.ids.iter().any(|id| selected.contains(id)) || self.slots.iter().any(|slot| {
+                slot.saved.ids.iter().chain(&slot.snapshot().ids).any(|id| selected.contains(id))
+            }) {
+                progress.notice = Some(format!(
+                    "Could not restore \"{}\" because some of its items already exist in collection \"{}\" or its unsaved changes.",
+                    request.record.playlist().name, storage.collection.name
+                ));
+                continue;
+            }
+            let slot_index = if whole { None } else { self.slots.iter().position(|slot| slot.id == playlist) };
+            if !whole && slot_index.is_none() {
+                progress.notice = Some(format!(
+                    "Could not restore items from \"{}\" because the destination playlist is no longer available.",
+                    request.record.playlist().name
+                ));
+                continue;
+            }
+            if let Some(index) = slot_index {
+                let slot = &self.slots[index];
+                if slot.dirty {
+                    progress.retry = true;
+                    continue;
+                }
+                let loaded = PlaylistStore::new(&storage.paths, storage.collection.id, playlist).load();
+                if !loaded.as_ref().is_ok_and(|loaded| {
+                    !loaded.externally_edited && slot.stored.as_ref().is_some_and(|stored| stored.same_disk_version(loaded))
+                }) {
+                    progress.notice = Some(format!(
+                        "Could not restore items into \"{}\" because the playlist changed on disk. Reopen this collection.",
+                        slot.name
+                    ));
+                    continue;
+                }
+            }
+            let loaded = match trash::process_queued_restore(&storage.paths, &mut storage.collection, &request) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => continue,
+                Err(err) => {
+                    // A persisted destination intent means writes may already
+                    // have reached disk. Never let stale slots overwrite them.
+                    if !matches!(request.inbox_path(&storage.paths).with_extension("restore-receipt").try_exists(), Ok(false)) {
+                        self.writable = false;
+                        return Err(err);
+                    }
+                    log::warn!("Could not apply restoration request {}: {err}", request.operation);
+                    progress.notice = Some(format!(
+                        "Could not restore \"{}\" into \"{}\" because the saved data could not be verified or conflicts with existing data. The deleted data has been kept.",
+                        request.record.playlist().name, storage.collection.name
+                    ));
+                    continue;
+                }
+            };
+            if let Some(index) = slot_index {
+                let slot = &mut self.slots[index];
+                let appended: Vec<_> = loaded.manifest.entries.iter().filter(|entry| selected.contains(&entry.id)).cloned().collect();
+                if index == self.active {
+                    live.append_entries(&appended);
+                    slot.draft = Some(live.clone());
+                    progress.active_added.extend(appended);
+                } else if let Some(draft) = &mut slot.draft {
+                    draft.append_entries(&appended);
+                }
+                slot.saved = Snapshot::from_manifest(&loaded.manifest);
+                slot.stored = Some(loaded);
+            } else {
+                let manifest = &loaded.manifest;
+                self.slots.push(Slot {
+                    name: manifest.name.clone(),
+                    autosave: manifest.autosave,
+                    saved: Snapshot::from_manifest(manifest),
+                    id: manifest.id,
+                    stored: Some(loaded),
+                    dirty: false,
+                    draft: None,
+                    draft_deleted: Vec::new(),
+                });
+            }
+            progress.received += 1;
+        }
+        Ok(())
+    }
+
     /// Process both sides of immutable move requests. Only a saved source with
     /// matching content and a durable destination receipt can be removed.
     /// Runtime changes are returned even if a later request encounters an error.
@@ -2209,6 +2571,36 @@ impl Library {
             rows.push((label, status.into(), request.id, can_cancel));
         }
         Ok(rows)
+    }
+
+    /// Request cancellation from the source, or reject from the destination.
+    /// A successful outgoing call means the request was delivered, not that
+    /// cancellation won the race against the destination's write intent.
+    #[allow(dead_code)] // Recycle Bin and transfer UI follow in 2b.4.
+    pub(crate) fn cancel_pending_restore(&mut self, inbound: bool, operation: uuid::Uuid) -> io::Result<bool> {
+        use super::collections::trash::{self, TrashStore};
+        if !self.writable || self.temporary {
+            return Ok(false);
+        }
+        // An I/O error can leave a durable cancellation awaiting publication.
+        // Schedule a reconciliation even when the immediate call fails.
+        self.retry_transfers(true);
+        let Some(storage) = self.storage.as_ref() else { return Ok(false) };
+        let result = if inbound {
+            let request = trash::pending_queued_requests(&storage.paths, storage.collection.id)?
+                .into_iter().find(|request| request.operation == operation);
+            match request {
+                Some(request) => trash::reject_queued_restore(&storage.paths, &request)?,
+                None => false,
+            }
+        } else {
+            let index_path = storage.paths.index();
+            let config = index_path.parent().and_then(|p| p.parent())
+                .ok_or_else(|| io::Error::other("Missing library root"))?;
+            let (paths, index, _lock) = Self::open_index(config, false)?;
+            TrashStore::new(&paths, storage.collection.id).cancel_queued_restore(&paths, &index, operation)?
+        };
+        Ok(result)
     }
 
     pub fn cancel_pending_move(&mut self, inbound: bool, id: uuid::Uuid) -> io::Result<bool> {
@@ -3786,6 +4178,349 @@ mod tests {
         assert_eq!(slot.saved.ids[0], record.playlist().entries[0].id);
         assert!(trash.list().unwrap().is_empty());
         drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_playlist_restore_protects_source_and_reuses_operation() {
+        use crate::playlist::collections::trash::{QueuedRestoreRequest, QueuedRestoreTarget, TrashStore};
+        let root = std::env::temp_dir().join(format!("mavplayer-queued-playlist-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let source_id = source.collection_id().unwrap();
+        source.create("Deleted".into());
+        let mut saved = snapshot("film.mp4", 12.0);
+        saved.artwork = Some(sample_artwork());
+        source.capture(saved.clone(), true, true);
+        source.flush().unwrap();
+        let deleted = source.active_playlist_id().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let active = target.active_playlist_id();
+        let kind = QueuedRestoreTarget::Playlist { name: Some("Restored".into()) };
+        let operation = source.trash_enqueue_restore(&root, record.id, destination, kind.clone()).unwrap();
+        let paths = CollectionPaths::new(&root);
+        let outbox = paths.collection_dir(source_id).join("outbox").join(format!("{}.restore-request", record.id));
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&outbox).unwrap()).unwrap();
+        assert_eq!(request.operation, operation);
+        assert_eq!(request.record, record);
+        assert_eq!(request.record.playlist().id, deleted);
+        assert_eq!(request.record.playlist().artwork, saved.artwork);
+        assert_eq!(request.outbox_path(&paths), outbox);
+        let inbox = request.inbox_path(&paths);
+        assert_eq!(fs::read(&inbox).unwrap(), fs::read(&outbox).unwrap());
+        assert_eq!(target.active_playlist_id(), active);
+        assert_eq!(target.slots.len(), 1);
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert!(source.trash_purge(record.id).is_err());
+        assert!(source.trash_restore_playlist(record.id).is_err());
+        assert!(source.remove_collection(&root).is_err());
+        assert!(target.remove_collection(&root).is_err());
+        let trash = TrashStore::new(&paths, source_id);
+        assert!(trash.expired_ids(u64::MAX, 1).unwrap().is_empty());
+        assert_eq!(source.trash_enqueue_restore(&root, record.id, destination, kind.clone()).unwrap(), operation);
+        assert!(source.trash_enqueue_restore(
+            &root, record.id, destination, QueuedRestoreTarget::Playlist { name: Some("Other".into()) },
+        ).is_err());
+        // Simulate interruption after the durable source write, before inbox
+        // publication. Retry after reopening must preserve the operation ID.
+        fs::remove_file(&inbox).unwrap();
+        let error = target.remove_collection(&root).err().unwrap();
+        assert!(error.to_string().contains("Finish incoming restorations"));
+        drop(source);
+        let source = Library::open_selected(&root, Some(source_id), false).unwrap();
+        assert!(source.trash_purge(record.id).is_err());
+        assert!(!inbox.exists());
+        source.poll_restore_confirmations(&mut RestoreProgress::default()).unwrap();
+        assert_eq!(source.trash_enqueue_restore(&root, record.id, destination, kind).unwrap(), operation);
+        assert_eq!(fs::read(&inbox).unwrap(), fs::read(&outbox).unwrap());
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_item_restore_validates_selection_without_modifying_destination() {
+        use crate::playlist::collections::trash::{QueuedRestoreRequest, QueuedRestoreTarget};
+        let root = std::env::temp_dir().join(format!("mavplayer-queued-items-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.set_autosave(true);
+        let source_id = source.collection_id().unwrap();
+        let mut before = snapshot("first.mp4", 10.0);
+        before.custom_titles.insert(0, "My title".into());
+        before.sources.push(MediaSource::File(root.join("second.mp4")));
+        before.ids.push(PlaylistItemId::new());
+        let selected = before.ids.clone();
+        source.capture(before.clone(), true, true);
+        source.flush().unwrap();
+        assert!(source.trash_delete_items(before, &selected).unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        let paths = CollectionPaths::new(&root);
+        let outbox = paths.collection_dir(source_id).join("outbox").join(format!("{}.restore-request", record.id));
+        let invalid = QueuedRestoreTarget::Items { playlist, selected: vec![selected[0], selected[0]] };
+        assert!(source.trash_enqueue_restore(&root, record.id, destination, invalid).is_err());
+        assert!(!outbox.exists());
+        let kind = QueuedRestoreTarget::Items { playlist, selected: vec![selected[1], selected[0]] };
+        let operation = source.trash_enqueue_restore(&root, record.id, destination, kind).unwrap();
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&outbox).unwrap()).unwrap();
+        let ordered = QueuedRestoreTarget::Items { playlist, selected: selected.clone() };
+        assert_eq!(request.target, ordered);
+        assert_eq!(source.trash_enqueue_restore(&root, record.id, destination, ordered).unwrap(), operation);
+        assert_eq!(request.record.playlist().entries[0].custom_title.as_deref(), Some("My title"));
+        assert!(source.trash_restore_items(record.id).is_err());
+        assert!(target.snapshot().ids.is_empty());
+        assert_eq!(source.trash_records().unwrap(), vec![record]);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_destination_playlist_preserves_identity_and_committed_receipt() {
+        use crate::playlist::collections::trash::{QueuedRestoreRequest, QueuedRestoreTarget};
+        let root = std::env::temp_dir().join(format!("mavplayer-queued-destination-playlist-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let source_id = source.collection_id().unwrap();
+        source.create("Deleted".into());
+        let mut saved = snapshot("film.mp4", 12.0);
+        saved.artwork = Some(sample_artwork());
+        source.capture(saved.clone(), true, true);
+        source.flush().unwrap();
+        let deleted = source.active_playlist_id().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let active = target.active_playlist_id();
+        let draft = snapshot("unsaved.mp4", 2.0);
+        target.capture(draft.clone(), false, false);
+        let operation = source.trash_enqueue_restore(&root, record.id, destination,
+            QueuedRestoreTarget::Playlist { name: Some("Restored".into()) }).unwrap();
+        let paths = CollectionPaths::new(&root);
+        let outbox = paths.collection_dir(source_id).join("outbox").join(format!("{}.restore-request", record.id));
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&outbox).unwrap()).unwrap();
+        assert_eq!(request.operation, operation);
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&draft, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        assert!(progress.active_added.is_empty());
+        assert_eq!(target.active_playlist_id(), active);
+        assert_eq!(target.snapshot(), &draft);
+        assert_eq!(target.slots.len(), 2);
+        assert_eq!(target.slots[1].id, deleted);
+        assert_eq!(target.slots[1].name, "Restored");
+        assert_eq!(target.slots[1].saved, saved);
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert!(source.trash_purge(record.id).is_err());
+        assert!(request.inbox_path(&paths).with_extension("restore-receipt").is_file());
+        assert!(!source.cancel_pending_restore(false, operation).unwrap());
+        assert!(!target.cancel_pending_restore(true, operation).unwrap());
+        assert_eq!(source.trash_enqueue_restore(&root, record.id, destination,
+            QueuedRestoreTarget::Playlist { name: Some("Restored".into()) }).unwrap(), operation);
+        let mut loaded = PlaylistStore::new(&paths, destination, deleted).load().unwrap();
+        loaded.manifest.name = "Edited later".into();
+        PlaylistStore::new(&paths, destination, deleted).save(&mut loaded).unwrap();
+        drop(target);
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let live = target.snapshot().clone();
+        let mut repeated = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut repeated).unwrap();
+        assert_eq!(repeated.received, 0);
+        assert_eq!(target.slots[1].name, "Edited later");
+        assert_eq!(target.slots.len(), 2);
+        target.poll_restore_confirmations(&mut repeated).unwrap();
+        let mut source_progress = RestoreProgress::default();
+        source.poll_restore_confirmations(&mut source_progress).unwrap();
+        assert_eq!(source_progress.finished, 1);
+        assert!(source.trash_records().unwrap().is_empty());
+        assert!(!outbox.exists());
+        assert!(paths.playlist_manifest(source_id, deleted).exists());
+        target.poll_restore_confirmations(&mut repeated).unwrap();
+        assert!(!request.inbox_path(&paths).exists());
+        assert!(!request.inbox_path(&paths).with_extension("restore-receipt").exists());
+        source.poll_restore_confirmations(&mut source_progress).unwrap();
+        assert_eq!(source_progress.finished, 1);
+        assert_eq!(target.slots[1].name, "Edited later");
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_destination_items_preserve_active_draft_and_playback() {
+        use crate::playlist::collections::trash::QueuedRestoreTarget;
+        let root = std::env::temp_dir().join(format!("mavplayer-queued-destination-items-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let source_id = source.collection_id().unwrap();
+        source.set_autosave(true);
+        let mut original = snapshot("deleted.mp4", 10.0);
+        original.custom_titles.insert(0, "My title".into());
+        let selected = original.ids.clone();
+        source.capture(original.clone(), true, true);
+        source.flush().unwrap();
+        assert!(source.trash_delete_items(original, &selected).unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        let saved = snapshot("saved.mp4", 6.0);
+        target.capture(saved.clone(), true, true);
+        target.flush().unwrap();
+        let mut draft = saved.clone();
+        draft.sources.push(MediaSource::File(root.join("draft.mp4")));
+        draft.ids.push(PlaylistItemId::new());
+        draft.position = Some(8.0);
+        target.capture(draft.clone(), false, false);
+        source.trash_enqueue_restore(&root, record.id, destination,
+            QueuedRestoreTarget::Items { playlist, selected: selected.clone() }).unwrap();
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&draft, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        assert_eq!(progress.active_added.len(), 1);
+        assert_eq!(progress.active_added[0].id, selected[0]);
+        assert_eq!(progress.active_added[0].custom_title.as_deref(), Some("My title"));
+        let mut expected = draft.clone();
+        expected.append_entries(&progress.active_added);
+        assert_eq!(target.snapshot(), &expected);
+        let mut expected_saved = saved.clone();
+        expected_saved.append_entries(&progress.active_added);
+        assert_eq!(target.slots[0].saved, expected_saved);
+        assert_eq!(target.active_playlist_id(), Some(playlist));
+        assert_eq!(source.trash_records().unwrap(), vec![record]);
+        let mut repeated = RestoreProgress::default();
+        target.poll_queued_restores(&expected, &mut repeated).unwrap();
+        assert_eq!(repeated.received, 0);
+        assert!(repeated.active_added.is_empty());
+        // The destination committed but has not yet delivered its ack.
+        // Reopening the source must recover from the durable receipt itself.
+        drop(source);
+        let source = Library::open_selected(&root, Some(source_id), false).unwrap();
+        assert!(source.trash_records().unwrap().is_empty());
+        target.poll_restore_confirmations(&mut repeated).unwrap();
+        assert_eq!(target.snapshot(), &expected);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_cancellation_and_rejection_keep_deleted_playlist() {
+        use crate::playlist::collections::trash::QueuedRestoreTarget;
+        let root = std::env::temp_dir().join(format!("mavplayer-queued-cancel-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.create("Deleted".into());
+        source.flush().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let paths = CollectionPaths::new(&root);
+        let kind = QueuedRestoreTarget::Playlist { name: None };
+        let operation = source.trash_enqueue_restore(&root, record.id, destination, kind.clone()).unwrap();
+        let inbox = paths.collection_dir(destination).join("inbox").join(format!("{operation}.restore-request"));
+        // Simulate a crash before initial publication; cancellation must still
+        // reach the destination with the original operation ID.
+        fs::remove_file(&inbox).unwrap();
+        assert!(source.cancel_pending_restore(false, operation).unwrap());
+        assert!(inbox.exists());
+        assert!(source.cancel_pending_restore(false, operation).unwrap());
+        let live = target.snapshot().clone();
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        assert_eq!(progress.received, 0);
+        assert_eq!(target.slots.len(), 1);
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        let mut source_progress = RestoreProgress::default();
+        source.poll_restore_confirmations(&mut source_progress).unwrap();
+        assert_eq!(source_progress.cancelled, 1);
+        assert_eq!(source_progress.rejected, 0);
+        assert_eq!(source_progress.finished, 0);
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        assert!(!inbox.exists());
+        assert!(!inbox.with_extension("restore-cancel").exists());
+        assert!(!source.cancel_pending_restore(false, operation).unwrap());
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        // Retry the same deletion with a fresh operation, then reject at the destination.
+        let next = source.trash_enqueue_restore(&root, record.id, destination, kind).unwrap();
+        assert_ne!(operation, next);
+        assert!(target.cancel_pending_restore(true, next).unwrap());
+        source.poll_restore_confirmations(&mut source_progress).unwrap();
+        assert_eq!(source_progress.cancelled, 1);
+        assert_eq!(source_progress.rejected, 1);
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        assert_eq!(source.trash_records().unwrap(), vec![record]);
+        assert_eq!(target.slots.len(), 1);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_destination_name_conflict_leaves_request_uncommitted() {
+        use crate::playlist::collections::trash::QueuedRestoreTarget;
+        let root = std::env::temp_dir().join(format!("mavplayer-queued-destination-conflict-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.create("Deleted".into());
+        source.flush().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let operation = source.trash_enqueue_restore(&root, record.id, destination,
+            QueuedRestoreTarget::Playlist { name: Some("default playlist".into()) }).unwrap();
+        let paths = CollectionPaths::new(&root);
+        let inbox = paths.collection_dir(destination).join("inbox").join(format!("{operation}.restore-request"));
+        let live = target.snapshot().clone();
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        assert_eq!(progress.received, 0);
+        assert!(progress.notice.is_some());
+        assert!(target.writable);
+        assert_eq!(target.slots.len(), 1);
+        assert!(inbox.is_file());
+        assert!(!inbox.with_extension("restore-receipt").exists());
+        assert_eq!(source.trash_records().unwrap(), vec![record]);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_cross_collection_playlist_restores_identity_and_artwork() {
+        let root = std::env::temp_dir().join(format!("mavplayer-cross-playlist-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.create("Deleted".into());
+        let mut saved = snapshot("film.mp4", 12.0);
+        saved.artwork = Some(sample_artwork());
+        source.capture(saved.clone(), true, true);
+        source.flush().unwrap();
+        let deleted = source.active_playlist_id().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let opened = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert!(source.trash_restore_playlist_to_collection(&root, record.id, destination, None).is_err());
+        assert_eq!(source.trash_records().unwrap().len(), 1);
+        drop(opened);
+        assert_eq!(
+            source.trash_restore_playlist_to_collection(&root, record.id, destination, Some("Restored")).unwrap(),
+            deleted
+        );
+        assert!(source.trash_records().unwrap().is_empty());
+        assert!(source.trash_restore_playlist_to_collection(&root, record.id, destination, None).is_err());
+        let mut opened = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(opened.active, 0);
+        assert_eq!(opened.slots[1].id, deleted);
+        assert_eq!(opened.slots[1].name, "Restored");
+        assert!(opened.switch(1));
+        assert_eq!(opened.snapshot(), &saved);
+        drop(opened);
+        drop(source);
         fs::remove_dir_all(root).unwrap();
     }
 

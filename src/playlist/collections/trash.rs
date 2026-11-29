@@ -258,14 +258,809 @@ struct CrossRestoreReceipt {
     state: CrossRestoreState,
 }
 
+/// A whole-playlist restoration has two destination writes: the retained
+/// playlist pair and collection membership. Keep this journal distinct from
+/// item restoration so older item receipts remain readable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrossPlaylistIntent {
+    operation: Uuid,
+    record: TrashRecord,
+    destination: CollectionId,
+    restored: PlaylistManifest,
+}
+
+impl CrossPlaylistIntent {
+    fn validate(&self) -> io::Result<()> {
+        self.record.validate()?;
+        let mut expected = self.record.playlist().clone();
+        expected.name = self.restored.name.clone();
+        expected.revision = 1;
+        if !matches!(&self.record.content, TrashContent::Playlist { .. })
+            || self.operation.is_nil()
+            || self.destination.0.is_nil()
+            || self.destination == self.record.collection
+            || self.restored != expected
+            || self.restored.name.trim().is_empty()
+        {
+            return Err(io::Error::other("Invalid cross-collection playlist restoration"));
+        }
+        self.restored.validate().map_err(io::Error::other)?;
+        render_m3u(&self.restored)?;
+        Ok(())
+    }
+
+    fn receipt_path(&self, paths: &CollectionPaths) -> PathBuf {
+        paths.collection_dir(self.destination).join(format!("{}.cross-playlist-receipt", self.operation))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrossPlaylistSource {
+    intent: CrossPlaylistIntent,
+    armed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrossPlaylistReceipt {
+    intent: CrossPlaylistIntent,
+    state: CrossRestoreState,
+}
+
+/// Immutable cross-instance restoration request. Unlike a move, its source
+/// is a committed deletion snapshot, not an active playlist.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum QueuedRestoreTarget {
+    Playlist { name: Option<String> },
+    Items { playlist: PlaylistId, selected: Vec<PlaylistItemId> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct QueuedRestoreRequest {
+    version: u32,
+    pub operation: Uuid,
+    pub record: TrashRecord,
+    pub destination: CollectionId,
+    pub target: QueuedRestoreTarget,
+}
+
+impl QueuedRestoreRequest {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        self.record.validate()?;
+        if self.version != VERSION
+            || self.operation.is_nil()
+            || self.destination.0.is_nil()
+            || self.destination == self.record.collection
+        {
+            return Err(io::Error::other("Invalid restoration request identity or version"));
+        }
+        match (&self.record.content, &self.target) {
+            (TrashContent::Playlist { before, .. }, QueuedRestoreTarget::Playlist { name }) => {
+                let mut restored = before.clone();
+                if let Some(name) = name {
+                    if name.trim() != name || name.is_empty() || name.contains(['\r', '\n', '\0']) {
+                        return Err(io::Error::other("Invalid replacement playlist name"));
+                    }
+                    restored.name = name.clone();
+                }
+                restored.validate().map_err(io::Error::other)?;
+                render_m3u(&restored)?;
+            }
+            (TrashContent::Items { before, removed }, QueuedRestoreTarget::Items { playlist, selected }) => {
+                let distinct: HashSet<_> = selected.iter().copied().collect();
+                if playlist.0.is_nil()
+                    || *playlist == before.id
+                    || distinct.is_empty()
+                    || distinct.len() != selected.len()
+                    || !selected.iter().all(|id| removed.contains(id))
+                {
+                    return Err(io::Error::other("Invalid restoration selection or destination playlist"));
+                }
+            }
+            _ => return Err(io::Error::other("Restoration request does not match the deleted content")),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inbox_path(&self, paths: &CollectionPaths) -> PathBuf {
+        paths.collection_dir(self.destination).join("inbox").join(format!("{}.restore-request", self.operation))
+    }
+
+    pub(crate) fn outbox_path(&self, paths: &CollectionPaths) -> PathBuf {
+        paths.collection_dir(self.record.collection).join("outbox").join(format!("{}.restore-request", self.record.id))
+    }
+
+    fn cancel_path(&self, paths: &CollectionPaths) -> PathBuf {
+        self.inbox_path(paths).with_extension("restore-cancel")
+    }
+
+    fn rejection_path(&self, paths: &CollectionPaths) -> PathBuf {
+        self.outbox_path(paths).with_file_name(format!("{}.restore-rejected", self.operation))
+    }
+
+    fn cancellation_requested(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        read_request_marker(&self.cancel_path(paths), self)
+    }
+
+    /// Source owner only, with the global index lock held. Cancellation is a
+    /// request; only the destination owner can decide whether it is too late.
+    fn request_cancel(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        self.validate()?;
+        if read_queued_rejection(paths, self)?.is_some()
+            || read_queued_ack(paths, self)?.is_some()
+            || self.inbox_path(paths).with_extension("restore-receipt").try_exists()?
+        {
+            return Ok(false);
+        }
+        let source = TrashStore::new(paths, self.record.collection);
+        let stored: QueuedRestoreRequest = serde_json::from_slice(&fs::read(self.outbox_path(paths))?)?;
+        if stored != *self || source.read(self.record.id, TrashState::Committed)? != self.record {
+            return Err(io::Error::other("The original deletion or restoration request changed"));
+        }
+        // Publish the cancellation first, including for a request whose
+        // initial inbox publication was interrupted. The inbox entry protects
+        // the destination against removal while the index lock is held.
+        let directory = paths.collection_dir(self.destination);
+        fs::create_dir_all(directory.join("inbox"))?;
+        sync_directory(&directory)?;
+        write_request_marker(&self.cancel_path(paths), self)?;
+        self.publish(paths)?;
+        Ok(true)
+    }
+
+    /// The caller holds the source owner and global index locks. A crash
+    /// after writing the outbox may leave publication incomplete; retrying the
+    /// same request must reuse its operation ID and never replace other data.
+    fn publish(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)?;
+        if fs::read(self.outbox_path(paths))? != bytes {
+            return Err(io::Error::other("Restoration request conflicts with its source record"));
+        }
+        let path = self.inbox_path(paths);
+        match fs::read(&path) {
+            Ok(existing) if existing == bytes => return Ok(()),
+            Ok(_) => return Err(io::Error::other("Restoration request conflicts with an existing request")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let directory = paths.collection_dir(self.destination);
+        fs::create_dir_all(directory.join("inbox"))?;
+        sync_directory(&directory)?;
+        write_atomic(&path, &bytes)
+    }
+}
+
+/// Destination-owned write intent. A committed receipt is authoritative even
+/// after subsequent edits or deletion of the restored playlist.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum QueuedRestoreWrite {
+    Playlist { restored: PlaylistManifest },
+    Items { before: PlaylistManifest, after: PlaylistManifest },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct QueuedRestoreReceipt {
+    request: QueuedRestoreRequest,
+    write: QueuedRestoreWrite,
+    committed: bool,
+}
+
+impl QueuedRestoreReceipt {
+    fn validate(&self) -> io::Result<()> {
+        self.request.validate()?;
+        match (&self.request.target, &self.write) {
+            (QueuedRestoreTarget::Playlist { name }, QueuedRestoreWrite::Playlist { restored }) => {
+                let mut expected = self.request.record.playlist().clone();
+                expected.name = name.as_ref().unwrap_or(&expected.name).clone();
+                expected.revision = 1;
+                if *restored != expected {
+                    return Err(io::Error::other("Invalid playlist restoration receipt"));
+                }
+                restored.validate().map_err(io::Error::other)?;
+                render_m3u(restored)?;
+            }
+            (QueuedRestoreTarget::Items { playlist, selected }, QueuedRestoreWrite::Items { before, after }) => {
+                before.validate().map_err(io::Error::other)?;
+                if before.id != *playlist || self.request.record.restore_selected_into(before, selected)? != *after {
+                    return Err(io::Error::other("Invalid item restoration receipt"));
+                }
+            }
+            _ => return Err(io::Error::other("Restoration receipt does not match its request")),
+        }
+        Ok(())
+    }
+
+    fn path(&self, paths: &CollectionPaths) -> PathBuf {
+        self.request.inbox_path(paths).with_extension("restore-receipt")
+    }
+
+    fn verify_source(&self, paths: &CollectionPaths) -> io::Result<()> {
+        let source = TrashStore::new(paths, self.request.record.collection);
+        let published: QueuedRestoreRequest = serde_json::from_slice(&fs::read(self.request.outbox_path(paths))?)?;
+        if published != self.request || source.read(self.request.record.id, TrashState::Committed)? != self.request.record {
+            return Err(io::Error::other("The original deletion or restoration request changed"));
+        }
+        Ok(())
+    }
+
+    /// The owner must reconcile pending receipts before allowing further edits.
+    /// A pending receipt can roll forward only from its exact before/after state.
+    fn finish(
+        &mut self,
+        paths: &CollectionPaths,
+        collection: &mut super::CollectionManifest,
+    ) -> io::Result<Option<super::storage::LoadedPlaylist>> {
+        self.validate()?;
+        if self.request.destination != collection.id {
+            return Err(io::Error::other("Restoration receipt belongs to another collection"));
+        }
+        if read_queued_rejection(paths, &self.request)?.is_some() {
+            return Err(io::Error::other("Restoration has conflicting write and rejection records"));
+        }
+        if self.committed {
+            return Ok(None);
+        }
+        self.verify_source(paths)?;
+        let loaded = match &self.write {
+            QueuedRestoreWrite::Playlist { restored } => {
+                let store = PlaylistStore::new(paths, collection.id, restored.id);
+                store.recover()?;
+                let listed = collection.playlist_order.contains(&restored.id);
+                let json = paths.playlist_manifest(collection.id, restored.id).try_exists()?;
+                let m3u = paths.playlist_m3u8(collection.id, restored.id).try_exists()?;
+                if json != m3u || (listed && !json) {
+                    return Err(io::Error::other("Incomplete restored playlist files"));
+                }
+                // Recheck names before completing membership, not after commit.
+                if !listed {
+                    for &id in &collection.playlist_order {
+                        let other = PlaylistStore::new(paths, collection.id, id).load()?;
+                        if other.manifest.name.eq_ignore_ascii_case(&restored.name) {
+                            return Err(io::Error::other("Restored playlist name now conflicts"));
+                        }
+                    }
+                }
+                let loaded = if json {
+                    let loaded = store.load()?;
+                    if loaded.externally_edited || loaded.manifest != *restored {
+                        return Err(io::Error::other("Restored playlist changed during recovery"));
+                    }
+                    loaded
+                } else {
+                    store.create(restored.clone())?
+                };
+                if !listed {
+                    let mut next = collection.clone();
+                    next.playlist_order.push(restored.id);
+                    next.validate().map_err(io::Error::other)?;
+                    write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec_pretty(&next)?)?;
+                    *collection = next;
+                }
+                loaded
+            }
+            QueuedRestoreWrite::Items { before, after } => {
+                if !collection.playlist_order.contains(&before.id) {
+                    return Err(io::Error::other("The destination playlist is unavailable"));
+                }
+                let store = PlaylistStore::new(paths, collection.id, before.id);
+                store.recover()?;
+                let mut loaded = store.load()?;
+                if loaded.externally_edited {
+                    return Err(io::Error::other("The destination playlist changed outside MavPlayer"));
+                }
+                if loaded.manifest == *before {
+                    loaded.manifest = after.clone();
+                    store.save(&mut loaded)?;
+                }
+                if loaded.manifest != *after {
+                    return Err(io::Error::other("Cannot reconcile the destination playlist after restoration"));
+                }
+                loaded
+            }
+        };
+        self.committed = true;
+        write_atomic(&self.path(paths), &serde_json::to_vec(self)?)?;
+        Ok(Some(loaded))
+    }
+}
+
+/// Recover only operations for which the destination already persisted a write
+/// intent. New requests are dispatched by the owner separately.
+pub(crate) fn recover_queued_incoming(
+    paths: &CollectionPaths,
+    collection: &mut super::CollectionManifest,
+) -> io::Result<()> {
+    let inbox = paths.collection_dir(collection.id).join("inbox");
+    let entries = match fs::read_dir(&inbox) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "restore-receipt") {
+            continue;
+        }
+        let mut receipt: QueuedRestoreReceipt = serde_json::from_slice(&fs::read(&path)?)?;
+        if receipt.path(paths) != path || receipt.request.destination != collection.id {
+            return Err(io::Error::other("Invalid destination restoration receipt path"));
+        }
+        receipt.finish(paths, collection)?;
+    }
+    Ok(())
+}
+
+/// Apply one request under the destination owner lock. The caller must also
+/// verify live/draft slot eligibility before invoking this storage operation.
+/// None means that a durable receipt already proves completion.
+pub(crate) fn process_queued_restore(
+    paths: &CollectionPaths,
+    collection: &mut super::CollectionManifest,
+    request: &QueuedRestoreRequest,
+) -> io::Result<Option<super::storage::LoadedPlaylist>> {
+    request.validate()?;
+    if request.destination != collection.id {
+        return Err(io::Error::other("Restoration request belongs to another collection"));
+    }
+    let disk: super::CollectionManifest = serde_json::from_slice(&fs::read(paths.collection_manifest(collection.id))?)?;
+    if disk != *collection {
+        return Err(io::Error::other("Collection changed on disk; reopen it before restoring"));
+    }
+    let inbox = request.inbox_path(paths);
+    let stored: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&inbox)?)?;
+    if stored != *request {
+        return Err(io::Error::other("Restoration request changed on disk"));
+    }
+    let path = inbox.with_extension("restore-receipt");
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mut receipt: QueuedRestoreReceipt = serde_json::from_slice(&bytes)?;
+            if receipt.request != *request {
+                return Err(io::Error::other("Restoration request conflicts with its receipt"));
+            }
+            return receipt.finish(paths, collection);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let rejected = read_queued_rejection(paths, request)?.is_some();
+    let acknowledged = read_queued_ack(paths, request)?.is_some();
+    if rejected && acknowledged {
+        return Err(io::Error::other("Restoration has conflicting confirmation and rejection records"));
+    }
+    if rejected || acknowledged {
+        return Ok(None);
+    }
+    if request.cancellation_requested(paths)? {
+        reject_queued_restore(paths, request)?;
+        return Ok(None);
+    }
+    // Serialize the membership check with index updates. Do not acquire another
+    // collection owner lock while holding this short-lived global lock.
+    let index_path = paths.index();
+    let config = index_path.parent().and_then(|p| p.parent()).ok_or_else(|| io::Error::other("Missing library root"))?;
+    let index_lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(config.join("collections.lock"))?;
+    index_lock.lock()?;
+    let index: super::CollectionIndex = serde_json::from_slice(&fs::read(&index_path)?)?;
+    index.validate().map_err(io::Error::other)?;
+    if !index.collection_order.contains(&request.record.collection) || !index.collection_order.contains(&collection.id) {
+        return Err(io::Error::other("The source or destination collection is unavailable"));
+    }
+    let published: QueuedRestoreRequest = serde_json::from_slice(&fs::read(request.outbox_path(paths))?)?;
+    let trash = TrashStore::new(paths, request.record.collection);
+    if published != *request || trash.read(request.record.id, TrashState::Committed)? != request.record {
+        return Err(io::Error::other("The original deletion or restoration request changed"));
+    }
+    let (playlist, ids): (PlaylistId, Vec<PlaylistItemId>) = match &request.target {
+        QueuedRestoreTarget::Playlist { .. } => (request.record.playlist().id, request.record.playlist().entries.iter().map(|e| e.id).collect()),
+        QueuedRestoreTarget::Items { playlist, selected } => (*playlist, selected.clone()),
+    };
+    if paths.index().with_file_name("playlist-move.pending.json").try_exists()?
+        || super::transfer::pending_source_overlaps(paths, collection.id, playlist, &ids)?
+        || super::transfer::unfinished_import(paths, collection.id, playlist, Some(&ids))?
+    {
+        return Err(io::Error::other("A related playlist transfer must finish before restoring"));
+    }
+    let whole = matches!(&request.target, QueuedRestoreTarget::Playlist { .. });
+    let ids: HashSet<_> = ids.into_iter().collect();
+    // Check authoritative membership across the library, not orphaned pairs.
+    // This scan is performed only for an actual Restore request.
+    for id in index.collection_order {
+        let other: super::CollectionManifest = serde_json::from_slice(&fs::read(paths.collection_manifest(id))?)?;
+        other.validate().map_err(io::Error::other)?;
+        if other.id != id {
+            return Err(io::Error::other("Invalid collection manifest identity"));
+        }
+        for &member in &other.playlist_order {
+            if whole && member == playlist {
+                return Err(io::Error::other("The deleted playlist already exists in the library"));
+            }
+            let loaded = PlaylistStore::new(paths, id, member).load()?;
+            if loaded.manifest.entries.iter().any(|entry| ids.contains(&entry.id)) {
+                return Err(io::Error::other("A restored item already exists in the library"));
+            }
+        }
+    }
+    let write = match &request.target {
+        QueuedRestoreTarget::Playlist { name } => {
+            let mut restored = request.record.playlist().clone();
+            let retained = PlaylistStore::new(paths, request.record.collection, restored.id).load()?;
+            if retained.externally_edited || retained.manifest != restored {
+                return Err(io::Error::other("The deleted playlist changed on disk"));
+            }
+            if let Some(name) = name {
+                restored.name = name.clone();
+            }
+            restored.revision = 1;
+            for &id in &collection.playlist_order {
+                let other = PlaylistStore::new(paths, collection.id, id).load()?;
+                if other.manifest.name.eq_ignore_ascii_case(&restored.name) {
+                    return Err(io::Error::other(format!("A playlist named '{}' already exists in collection '{}'", restored.name, collection.name)));
+                }
+            }
+            if paths.playlist_manifest(collection.id, restored.id).try_exists()?
+                || paths.playlist_m3u8(collection.id, restored.id).try_exists()?
+                || paths.playlist_manifest(collection.id, restored.id).with_extension("pending.json").try_exists()?
+            {
+                return Err(io::Error::other("Destination playlist files already exist"));
+            }
+            QueuedRestoreWrite::Playlist { restored }
+        }
+        QueuedRestoreTarget::Items { playlist, selected } => {
+            if !collection.playlist_order.contains(playlist) {
+                return Err(io::Error::other("The destination playlist is unavailable"));
+            }
+            let loaded = PlaylistStore::new(paths, collection.id, *playlist).load()?;
+            if loaded.externally_edited {
+                return Err(io::Error::other("The destination playlist changed outside MavPlayer"));
+            }
+            let after = request.record.restore_selected_into(&loaded.manifest, selected)?;
+            QueuedRestoreWrite::Items { before: loaded.manifest, after }
+        }
+    };
+    let mut receipt = QueuedRestoreReceipt { request: request.clone(), write, committed: false };
+    receipt.validate()?;
+    // A cancellation published after this decision may lose the race to
+    // the durable write intent. Only the destination owner can reject it.
+    if request.cancellation_requested(paths)? {
+        reject_queued_restore(paths, request)?;
+        return Ok(None);
+    }
+    write_atomic(&path, &serde_json::to_vec(&receipt)?)?;
+    receipt.finish(paths, collection)
+}
+
+/// Keep the terminal proof in the source outbox, keyed by operation rather
+/// than deletion: a partial restore may leave the same deletion reusable.
+fn queued_ack_path(paths: &CollectionPaths, request: &QueuedRestoreRequest) -> PathBuf {
+    request.outbox_path(paths).with_file_name(format!("{}.restore-ack", request.operation))
+}
+
+fn queued_finished_path(paths: &CollectionPaths, request: &QueuedRestoreRequest) -> PathBuf {
+    request.inbox_path(paths).with_extension("restore-finished")
+}
+
+fn read_request_marker(path: &std::path::Path, request: &QueuedRestoreRequest) -> io::Result<bool> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let stored: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
+            if stored != *request {
+                return Err(io::Error::other("Conflicting restoration marker"));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_request_marker(path: &std::path::Path, request: &QueuedRestoreRequest) -> io::Result<()> {
+    if read_request_marker(path, request)? {
+        return sync_directory(path.parent().ok_or_else(|| io::Error::other("Missing transfer directory"))?);
+    }
+    write_atomic(path, &serde_json::to_vec(request)?)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct QueuedRestoreRejection {
+    request: QueuedRestoreRequest,
+    cancelled: bool,
+}
+
+fn read_queued_rejection(paths: &CollectionPaths, request: &QueuedRestoreRequest) -> io::Result<Option<QueuedRestoreRejection>> {
+    match fs::read(request.rejection_path(paths)) {
+        Ok(bytes) => {
+            let rejection: QueuedRestoreRejection = serde_json::from_slice(&bytes)?;
+            rejection.request.validate()?;
+            if rejection.request != *request {
+                return Err(io::Error::other("Conflicting restoration rejection"));
+            }
+            Ok(Some(rejection))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Destination owner only. The terminal decision is stored directly in the
+/// source outbox, keyed by operation. No destination data may be modified
+/// after rejection, and no rejection is allowed after a write intent exists.
+pub(crate) fn reject_queued_restore(paths: &CollectionPaths, request: &QueuedRestoreRequest) -> io::Result<bool> {
+    request.validate()?;
+    let receipt_exists = request.inbox_path(paths).with_extension("restore-receipt").try_exists()?;
+    let ack_exists = read_queued_ack(paths, request)?.is_some();
+    if read_queued_rejection(paths, request)?.is_some() {
+        if receipt_exists || ack_exists {
+            return Err(io::Error::other("Restoration has conflicting write and rejection records"));
+        }
+        return Ok(true);
+    }
+    if receipt_exists || ack_exists {
+        return Ok(false);
+    }
+    if !read_request_marker(&request.inbox_path(paths), request)? {
+        return Ok(false);
+    }
+    let source = TrashStore::new(paths, request.record.collection);
+    if !read_request_marker(&request.outbox_path(paths), request)?
+        || source.read(request.record.id, TrashState::Committed)? != request.record
+    {
+        return Err(io::Error::other("The original deletion or restoration request changed"));
+    }
+    let rejection = QueuedRestoreRejection {
+        request: request.clone(),
+        cancelled: request.cancellation_requested(paths)?,
+    };
+    write_atomic(&request.rejection_path(paths), &serde_json::to_vec(&rejection)?)?;
+    Ok(true)
+}
+
+fn read_queued_ack(paths: &CollectionPaths, request: &QueuedRestoreRequest) -> io::Result<Option<QueuedRestoreReceipt>> {
+    match fs::read(queued_ack_path(paths, request)) {
+        Ok(bytes) => {
+            let receipt: QueuedRestoreReceipt = serde_json::from_slice(&bytes)?;
+            receipt.validate()?;
+            if !receipt.committed || receipt.request != *request {
+                return Err(io::Error::other("Invalid source restoration confirmation"));
+            }
+            Ok(Some(receipt))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn publish_queued_ack(paths: &CollectionPaths, receipt: &QueuedRestoreReceipt) -> io::Result<()> {
+    receipt.validate()?;
+    if read_queued_rejection(paths, &receipt.request)?.is_some() {
+        return Err(io::Error::other("Restoration has conflicting confirmation and rejection records"));
+    }
+    if !receipt.committed {
+        return Err(io::Error::other("Cannot confirm an unfinished restoration"));
+    }
+    if let Some(existing) = read_queued_ack(paths, &receipt.request)? {
+        if existing != *receipt {
+            return Err(io::Error::other("Conflicting restoration confirmations"));
+        }
+        return Ok(());
+    }
+    write_atomic(&queued_ack_path(paths, &receipt.request), &serde_json::to_vec(receipt)?)
+}
+
+fn remove_queued_file(path: &std::path::Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {},
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+        Err(err) => return Err(err),
+    }
+    sync_directory(path.parent().ok_or_else(|| io::Error::other("Missing transfer directory"))?)
+}
+
+/// The destination alone removes its inbox files. The source's finished
+/// marker is written only after durable Trash cleanup; the retained source
+/// acknowledgement permits recovery even if the destination receipt is gone.
+pub(crate) fn service_queued_confirmations(paths: &CollectionPaths, collection: CollectionId) -> io::Result<()> {
+    let inbox = paths.collection_dir(collection).join("inbox");
+    let entries = match fs::read_dir(&inbox) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let entries = entries.collect::<Result<Vec<_>, _>>()?;
+    // Cancellation decisions require no playlist writes and can therefore be
+    // processed even if the destination currently has unsaved changes.
+    for entry in &entries {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "restore-cancel") { continue; }
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&path)?)?;
+        request.validate()?;
+        if request.destination != collection || request.cancel_path(paths) != path {
+            return Err(io::Error::other("Invalid restoration cancellation path"));
+        }
+        if !request.inbox_path(paths).try_exists()? { continue; }
+        reject_queued_restore(paths, &request)?;
+    }
+    // First deliver durable confirmations. A failed delivery is retried by
+    // the existing transfer tick, never by rewriting the restored playlist.
+    for entry in &entries {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "restore-receipt") { continue; }
+        let receipt: QueuedRestoreReceipt = serde_json::from_slice(&fs::read(&path)?)?;
+        receipt.validate()?;
+        if receipt.path(paths) != path || receipt.request.destination != collection {
+            return Err(io::Error::other("Invalid destination restoration receipt path"));
+        }
+        if receipt.committed { publish_queued_ack(paths, &receipt)?; }
+    }
+    for entry in entries {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "restore-finished") { continue; }
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&path)?)?;
+        request.validate()?;
+        if request.destination != collection || queued_finished_path(paths, &request) != path {
+            return Err(io::Error::other("Invalid completed restoration path"));
+        }
+        let ack = read_queued_ack(paths, &request)?;
+        let rejection = read_queued_rejection(paths, &request)?;
+        if ack.is_some() == rejection.is_some() {
+            return Err(io::Error::other("Missing or conflicting restoration outcome"));
+        }
+        let request_path = request.inbox_path(paths);
+        let receipt_path = request_path.with_extension("restore-receipt");
+        if request_path.try_exists()? {
+            let stored: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&request_path)?)?;
+            if stored != request { return Err(io::Error::other("Conflicting completed restoration request")); }
+        }
+        if receipt_path.try_exists()? {
+            let stored: QueuedRestoreReceipt = serde_json::from_slice(&fs::read(&receipt_path)?)?;
+            if ack.as_ref() != Some(&stored) { return Err(io::Error::other("Conflicting completed restoration receipt")); }
+        }
+        request.cancellation_requested(paths)?;
+        remove_queued_file(&request.cancel_path(paths))?;
+        remove_queued_file(&request_path)?;
+        remove_queued_file(&receipt_path)?;
+        remove_queued_file(&path)?;
+    }
+    Ok(())
+}
+
+/// Return only requests which still need a destination decision. Retain the
+/// original request and receipt until the source has durably acknowledged it.
+pub(crate) fn pending_queued_requests(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+) -> io::Result<Vec<QueuedRestoreRequest>> {
+    let inbox = paths.collection_dir(collection).join("inbox");
+    let entries = match fs::read_dir(&inbox) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "restore-request") {
+            continue;
+        }
+        let request: QueuedRestoreRequest = match serde_json::from_slice::<QueuedRestoreRequest>(&fs::read(&path)?) {
+            Ok(request) if request.validate().is_ok()
+                && request.destination == collection && request.inbox_path(paths) == path => request,
+            _ => {
+                log::warn!("Invalid restoration request retained: {}", path.display());
+                continue;
+            }
+        };
+        let rejected = read_queued_rejection(paths, &request)?.is_some();
+        let acknowledged = read_queued_ack(paths, &request)?.is_some();
+        if rejected && acknowledged {
+            return Err(io::Error::other("Restoration has conflicting confirmation and rejection records"));
+        }
+        match fs::read(path.with_extension("restore-receipt")) {
+            Ok(bytes) => {
+                if rejected {
+                    return Err(io::Error::other("Restoration has conflicting write and rejection records"));
+                }
+                let receipt: QueuedRestoreReceipt = serde_json::from_slice(&bytes)?;
+                receipt.validate()?;
+                if receipt.request != request {
+                    return Err(io::Error::other("Restoration request conflicts with its receipt"));
+                }
+                if receipt.committed {
+                    continue;
+                }
+                // A live workspace cannot safely reconcile disk writes that
+                // might not have reached its slots. Startup recovery does so.
+                return Err(io::Error::other("An interrupted restoration requires reopening the collection"));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if rejected || acknowledged || request.cancellation_requested(paths)? {
+            continue;
+        }
+        pending.push(request);
+    }
+    pending.sort_by_key(|request| request.operation);
+    Ok(pending)
+}
+
+/// Do not remove a collection while it holds unpublished or incoming Restore
+/// requests. Treat even malformed request files as protection references.
+pub(crate) fn has_queued_restore_requests(directory: &std::path::Path) -> io::Result<bool> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry?.path().extension().is_some_and(|ext| ext == "restore-request" || ext == "restore-receipt" || ext == "restore-finished" || ext == "restore-cancel") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The global index lock must be held. A source may have persisted its
+/// request without successfully publishing it to the destination inbox.
+/// Scan outboxes only when deleting a collection, never in the idle tick.
+pub(crate) fn has_outgoing_restore_to(
+    paths: &CollectionPaths,
+    index: &super::CollectionIndex,
+    destination: CollectionId,
+) -> io::Result<bool> {
+    for &source in &index.collection_order {
+        if source == destination { continue; }
+        let outbox = paths.collection_dir(source).join("outbox");
+        let entries = match fs::read_dir(&outbox) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "restore-request") { continue; }
+            // Source acknowledgement can remove a completed request without
+            // taking the index lock. No new request can be published here.
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let request: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
+            request.validate()?;
+            if request.record.collection != source || request.outbox_path(paths) != path {
+                return Err(io::Error::other("Invalid source restoration request path"));
+            }
+            if request.destination == destination { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedRestoreCompletion {
+    pub finished: usize,
+    pub cancelled: usize,
+    pub rejected: usize,
+}
+
 pub(crate) struct TrashStore {
     root: PathBuf,
+    outbox: PathBuf,
     collection: CollectionId,
 }
 
 impl TrashStore {
     pub fn new(paths: &CollectionPaths, collection: CollectionId) -> Self {
-        Self { root: paths.collection_dir(collection).join("trash-v1"), collection }
+        Self {
+            root: paths.collection_dir(collection).join("trash-v1"),
+            outbox: paths.collection_dir(collection).join("outbox"),
+            collection,
+        }
     }
 
     fn path(&self, id: Uuid, state: TrashState) -> PathBuf {
@@ -398,14 +1193,216 @@ impl TrashStore {
         self.root.join(format!("{id}.cross-restore"))
     }
 
+    fn cross_playlist_path(&self, id: Uuid) -> PathBuf {
+        self.root.join(format!("{id}.cross-playlist"))
+    }
+
+    fn queued_restore_path(&self, id: Uuid) -> PathBuf {
+        self.outbox.join(format!("{id}.restore-request"))
+    }
+
+    pub(crate) fn has_queued_restore(&self, id: Uuid) -> io::Result<bool> {
+        self.queued_restore_path(id).try_exists()
+    }
+
+    /// Only the source collection owner may enqueue. The global index lock
+    /// prevents collection removal during publication. No destination owner
+    /// lock is required: the owner will validate and apply the request later.
+    pub(crate) fn enqueue_restore(
+        &self,
+        paths: &CollectionPaths,
+        record: &TrashRecord,
+        destination: CollectionId,
+        target: QueuedRestoreTarget,
+    ) -> io::Result<Uuid> {
+        if self.read(record.id, TrashState::Committed)? != *record
+            || self.path(record.id, TrashState::Prepared).try_exists()?
+            || self.restore_path(record.id).try_exists()?
+            || self.playlist_restore_path(record.id).try_exists()?
+            || self.cross_restore_path(record.id).try_exists()?
+            || self.cross_playlist_path(record.id).try_exists()?
+        {
+            return Err(io::Error::other("This deletion has an unfinished operation"));
+        }
+        let path = self.queued_restore_path(record.id);
+        let request = match fs::read(&path) {
+            Ok(bytes) => {
+                let existing: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
+                existing.validate()?;
+                if existing.record != *record || existing.destination != destination || existing.target != target {
+                    return Err(io::Error::other("This deletion already has a different restoration request"));
+                }
+                existing
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let request = QueuedRestoreRequest {
+                    version: VERSION,
+                    operation: Uuid::new_v4(),
+                    record: record.clone(),
+                    destination,
+                    target,
+                };
+                request.validate()?;
+                if request.outbox_path(paths) != path {
+                    return Err(io::Error::other("Invalid source restoration request path"));
+                }
+                fs::create_dir_all(&self.outbox)?;
+                sync_directory(&paths.collection_dir(self.collection))?;
+                write_atomic(&path, &serde_json::to_vec(&request)?)?;
+                request
+            }
+            Err(err) => return Err(err),
+        };
+        request.publish(paths)?;
+        Ok(request.operation)
+    }
+
+    /// Source owner only. The caller holds the global index lock, which also
+    /// protects an incompletely published destination against removal.
+    pub(crate) fn cancel_queued_restore(&self, paths: &CollectionPaths, index: &super::CollectionIndex, operation: Uuid) -> io::Result<bool> {
+        let entries = match fs::read_dir(&self.outbox) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "restore-request") { continue; }
+            let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&path)?)?;
+            request.validate()?;
+            if request.record.collection != self.collection || request.outbox_path(paths) != path {
+                return Err(io::Error::other("Invalid source restoration request path"));
+            }
+            if request.operation != operation { continue; }
+            if !index.collection_order.contains(&self.collection) || !index.collection_order.contains(&request.destination) {
+                return Err(io::Error::other("The source or destination collection is unavailable"));
+            }
+            return request.request_cancel(paths);
+        }
+        Ok(false)
+    }
+
+    /// Reconcile source-owned requests. Startup may already hold the global
+    /// index lock, so only the live transfer poll republishes missing inboxes.
+    pub(crate) fn recover_queued_outgoing(&self, paths: &CollectionPaths, republish: bool) -> io::Result<QueuedRestoreCompletion> {
+        let entries = match fs::read_dir(&self.outbox) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(QueuedRestoreCompletion::default()),
+            Err(err) => return Err(err),
+        };
+        let mut completion = QueuedRestoreCompletion::default();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "restore-request") { continue; }
+            let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&path)?)?;
+            request.validate()?;
+            if request.record.collection != self.collection || request.outbox_path(paths) != path {
+                return Err(io::Error::other("Invalid source restoration request path"));
+            }
+            let rejection = read_queued_rejection(paths, &request)?;
+            let ack = read_queued_ack(paths, &request)?;
+            if let Some(rejection) = rejection {
+                if ack.is_some() || request.inbox_path(paths).with_extension("restore-receipt").try_exists()? {
+                    return Err(io::Error::other("Restoration has conflicting write and rejection records"));
+                }
+                // Rejection never changes Trash. Verify its snapshot before
+                // releasing the protection and notifying the destination.
+                sync_directory(&self.outbox)?;
+                if self.read(request.record.id, TrashState::Committed)? != request.record {
+                    return Err(io::Error::other("The original deletion changed during restoration rejection"));
+                }
+                write_request_marker(&queued_finished_path(paths, &request), &request)?;
+                remove_queued_file(&path)?;
+                if rejection.cancelled {
+                    completion.cancelled += 1;
+                } else {
+                    completion.rejected += 1;
+                }
+                continue;
+            }
+            let ack = if ack.is_some() { ack } else {
+                // Recover a commit whose acknowledgement delivery was interrupted.
+                match fs::read(request.inbox_path(paths).with_extension("restore-receipt")) {
+                    Ok(bytes) => {
+                        let receipt: QueuedRestoreReceipt = serde_json::from_slice(&bytes)?;
+                        receipt.validate()?;
+                        if receipt.request != request { return Err(io::Error::other("Conflicting restoration receipt")); }
+                        if receipt.committed {
+                            publish_queued_ack(paths, &receipt)?;
+                            Some(receipt)
+                        } else { None }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(err),
+                }
+            };
+            if ack.is_none() {
+                if republish && !request.inbox_path(paths).try_exists()? {
+                    let index_path = paths.index();
+                    let config = index_path.parent().and_then(|p| p.parent()).ok_or_else(|| io::Error::other("Missing library root"))?;
+                    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(config.join("collections.lock"))?;
+                    lock.lock()?;
+                    let index: super::CollectionIndex = serde_json::from_slice(&fs::read(&index_path)?)?;
+                    index.validate().map_err(io::Error::other)?;
+                    if !index.collection_order.contains(&self.collection) || !index.collection_order.contains(&request.destination) {
+                        return Err(io::Error::other("The source or destination collection is unavailable"));
+                    }
+                    if self.read(request.record.id, TrashState::Committed)? != request.record {
+                        return Err(io::Error::other("The original deletion changed before publication"));
+                    }
+                    request.publish(paths)?;
+                }
+                continue;
+            }
+            // The acknowledgement may have just been published by another
+            // process. Sync its directory before consuming the Trash record.
+            sync_directory(&self.outbox)?;
+            let id = request.record.id;
+            let committed = self.path(id, TrashState::Committed);
+            let current = if committed.try_exists()? { Some(self.read(id, TrashState::Committed)?) } else { None };
+            let remaining = match &request.target {
+                QueuedRestoreTarget::Playlist { .. } => None,
+                QueuedRestoreTarget::Items { selected, .. } => request.record.remaining_after_restore(selected)?,
+            };
+            if current.as_ref() == Some(&request.record) {
+                if let Some(record) = &remaining {
+                    write_atomic(&committed, &serde_json::to_vec(record)?)?;
+                } else { remove_queued_file(&committed)?; }
+            } else if current != remaining {
+                return Err(io::Error::other("The original deletion changed during restoration"));
+            }
+            // Even on an idempotent retry, ensure the Trash change is durable
+            // before allowing the destination to discard its write intent.
+            sync_directory(&self.root)?;
+            let marker = queued_finished_path(paths, &request);
+            match fs::read(&marker) {
+                Ok(bytes) => {
+                    let existing: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
+                    if existing != request { return Err(io::Error::other("Conflicting completed restoration marker")); }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    write_atomic(&marker, &serde_json::to_vec(&request)?)?;
+                }
+                Err(err) => return Err(err),
+            }
+            sync_directory(marker.parent().ok_or_else(|| io::Error::other("Missing destination inbox"))?)?;
+            remove_queued_file(&path)?;
+            completion.finished += 1;
+        }
+        Ok(completion)
+    }
+
     pub(crate) fn has_pending_cross_restore(&self) -> io::Result<bool> {
+        if has_queued_restore_requests(&self.outbox)? {
+            return Ok(true);
+        }
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
         for entry in entries {
-            if entry?.path().extension().and_then(|ext| ext.to_str()) == Some("cross-restore") {
+            if matches!(entry?.path().extension().and_then(|ext| ext.to_str()), Some("cross-restore" | "cross-playlist")) {
                 return Ok(true);
             }
         }
@@ -413,7 +1410,10 @@ impl TrashStore {
     }
 
     fn ensure_no_cross_restore(&self, id: Uuid) -> io::Result<()> {
-        if self.cross_restore_path(id).try_exists()? {
+        if self.cross_restore_path(id).try_exists()?
+            || self.cross_playlist_path(id).try_exists()?
+            || self.queued_restore_path(id).try_exists()?
+        {
             return Err(io::Error::other("This deletion has an unfinished restoration to another collection"));
         }
         Ok(())
@@ -570,6 +1570,170 @@ impl TrashStore {
                 }
             } else if current.as_ref() != Some(&intent.record) {
                 return Err(io::Error::other("Trash record changed during an interrupted restoration"));
+            }
+            fs::remove_file(&path)?;
+            sync_directory(&self.root)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare a whole-playlist restore under both collection owner locks.
+    /// A pending receipt is made durable before the source is armed; only an
+    /// armed operation is permitted to create the destination playlist pair.
+    pub(crate) fn prepare_cross_playlist(
+        &self,
+        paths: &CollectionPaths,
+        record: &TrashRecord,
+        destination: CollectionId,
+        restored: &PlaylistManifest,
+    ) -> io::Result<()> {
+        self.ensure_no_cross_restore(record.id)?;
+        if self.read(record.id, TrashState::Committed)? != *record
+            || self.path(record.id, TrashState::Prepared).try_exists()?
+            || self.restore_path(record.id).try_exists()?
+            || self.playlist_restore_path(record.id).try_exists()?
+        {
+            return Err(io::Error::other("This deletion has an unfinished operation"));
+        }
+        let intent = CrossPlaylistIntent {
+            operation: Uuid::new_v4(),
+            record: record.clone(),
+            destination,
+            restored: restored.clone(),
+        };
+        intent.validate()?;
+        let receipt_path = intent.receipt_path(paths);
+        if receipt_path.try_exists()? {
+            return Err(io::Error::other("Destination restoration receipt already exists"));
+        }
+        let source_path = self.cross_playlist_path(record.id);
+        let mut source = CrossPlaylistSource { intent: intent.clone(), armed: false };
+        write_atomic(&source_path, &serde_json::to_vec(&source)?)?;
+        write_atomic(
+            &receipt_path,
+            &serde_json::to_vec(&CrossPlaylistReceipt { intent, state: CrossRestoreState::Pending })?,
+        )?;
+        source.armed = true;
+        write_atomic(&source_path, &serde_json::to_vec(&source)?)
+    }
+
+    /// Destination recovery runs under its collection lock before the list of
+    /// playlist slots is constructed. If the pair exists but membership has
+    /// not been recorded, finish the membership write rather than losing it.
+    pub(crate) fn recover_cross_playlist_incoming(
+        paths: &CollectionPaths,
+        collection: &mut super::CollectionManifest,
+    ) -> io::Result<()> {
+        let directory = paths.collection_dir(collection.id);
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("cross-playlist-receipt") {
+                continue;
+            }
+            let mut receipt: CrossPlaylistReceipt = serde_json::from_slice(&fs::read(&path)?)?;
+            let intent = &receipt.intent;
+            intent.validate()?;
+            if intent.destination != collection.id || path != intent.receipt_path(paths) {
+                return Err(io::Error::other("Invalid destination playlist restoration receipt"));
+            }
+            let source = Self::new(paths, intent.record.collection);
+            let source_path = source.cross_playlist_path(intent.record.id);
+            if receipt.state == CrossRestoreState::Pending {
+                let stored: CrossPlaylistSource = serde_json::from_slice(&fs::read(&source_path)?)?;
+                if stored.intent != *intent {
+                    return Err(io::Error::other("Conflicting source playlist restoration journal"));
+                }
+                let playlist = intent.restored.id;
+                let present = collection.playlist_order.contains(&playlist);
+                let store = PlaylistStore::new(paths, collection.id, playlist);
+                store.recover()?;
+                let json_exists = paths.playlist_manifest(collection.id, playlist).try_exists()?;
+                let m3u_exists = paths.playlist_m3u8(collection.id, playlist).try_exists()?;
+                if json_exists != m3u_exists {
+                    return Err(io::Error::other("Incomplete restored playlist files"));
+                }
+                if json_exists {
+                    let loaded = store.load()?;
+                    if loaded.externally_edited || loaded.manifest != intent.restored || !stored.armed {
+                        return Err(io::Error::other("Restored playlist changed during recovery"));
+                    }
+                    if !present {
+                        for &other in &collection.playlist_order {
+                            let candidate = PlaylistStore::new(paths, collection.id, other).load()?;
+                            if candidate.manifest.name.eq_ignore_ascii_case(&intent.restored.name) {
+                                return Err(io::Error::other("Restored playlist name now conflicts"));
+                            }
+                        }
+                        collection.playlist_order.push(playlist);
+                        collection.validate().map_err(io::Error::other)?;
+                        write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec_pretty(collection)?)?;
+                    }
+                    receipt.state = CrossRestoreState::Committed;
+                } else if !present {
+                    receipt.state = CrossRestoreState::Aborted;
+                } else {
+                    return Err(io::Error::other("Restored playlist is listed but its files are missing"));
+                }
+                write_atomic(&path, &serde_json::to_vec(&receipt)?)?;
+            }
+            if !source_path.try_exists()? {
+                fs::remove_file(&path)?;
+                sync_directory(&directory)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A terminal receipt remains proof even if the destination playlist is
+    /// edited after its restoration. Only source cleanup consumes that proof.
+    pub(crate) fn recover_cross_playlist_outgoing(&self, paths: &CollectionPaths) -> io::Result<()> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("cross-playlist") {
+                continue;
+            }
+            let source: CrossPlaylistSource = serde_json::from_slice(&fs::read(&path)?)?;
+            let intent = &source.intent;
+            intent.validate()?;
+            if intent.record.collection != self.collection || path != self.cross_playlist_path(intent.record.id) {
+                return Err(io::Error::other("Invalid source playlist restoration journal"));
+            }
+            let state = match fs::read(intent.receipt_path(paths)) {
+                Ok(bytes) => {
+                    let receipt: CrossPlaylistReceipt = serde_json::from_slice(&bytes)?;
+                    if receipt.intent != *intent {
+                        return Err(io::Error::other("Conflicting destination playlist receipt"));
+                    }
+                    receipt.state
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound && !source.armed => CrossRestoreState::Aborted,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::other("Destination playlist restoration receipt is missing"));
+                }
+                Err(err) => return Err(err),
+            };
+            if state == CrossRestoreState::Pending {
+                continue;
+            }
+            if state == CrossRestoreState::Committed && !source.armed {
+                return Err(io::Error::other("Unarmed playlist restoration was committed"));
+            }
+            let committed = self.path(intent.record.id, TrashState::Committed);
+            if state == CrossRestoreState::Committed {
+                if committed.try_exists()? {
+                    if self.read(intent.record.id, TrashState::Committed)? != intent.record {
+                        return Err(io::Error::other("Deleted playlist snapshot changed during restore"));
+                    }
+                    fs::remove_file(&committed)?;
+                    sync_directory(&self.root)?;
+                }
+            } else if self.read(intent.record.id, TrashState::Committed)? != intent.record {
+                return Err(io::Error::other("Deleted playlist snapshot changed during aborted restore"));
             }
             fs::remove_file(&path)?;
             sync_directory(&self.root)?;
@@ -813,6 +1977,8 @@ impl TrashStore {
                 && !self.restore_path(record.id).try_exists()?
                 && !self.playlist_restore_path(record.id).try_exists()?
                 && !self.cross_restore_path(record.id).try_exists()?
+                && !self.cross_playlist_path(record.id).try_exists()?
+                && !self.queued_restore_path(record.id).try_exists()?
             {
                 ids.push(record.id);
             }
@@ -857,6 +2023,201 @@ mod tests {
     use super::*;
     use crate::engine::MediaSource;
     use crate::playlist::collections::{PlaylistEntry, ThumbnailSelection};
+
+    #[test]
+    fn trash_queued_item_rejection_recovers_without_changing_trash() {
+        let root = std::env::temp_dir().join(format!("mav-queued-item-rejection-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        let mut original = PlaylistManifest::new("Deleted items".into());
+        original.entries.push(PlaylistEntry::new(MediaSource::File(root.join("a.mp4"))));
+        original.entries.push(PlaylistEntry::new(MediaSource::File(root.join("b.mp4"))));
+        let removed: Vec<_> = original.entries.iter().map(|entry| entry.id).collect();
+        let selected = vec![removed[0]];
+        let record = TrashRecord::new(source, TrashContent::Items { before: original, removed }).unwrap();
+        let trash = TrashStore::new(&paths, source);
+        trash.prepare(&record).unwrap();
+        trash.commit(record.id).unwrap();
+        let target = PlaylistManifest::new("Target".into());
+        let store = PlaylistStore::new(&paths, destination, target.id);
+        let before = store.create(target).unwrap().manifest;
+        trash.enqueue_restore(&paths, &record, destination, QueuedRestoreTarget::Items {
+            playlist: before.id, selected,
+        }).unwrap();
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(trash.queued_restore_path(record.id)).unwrap()).unwrap();
+        assert!(request.request_cancel(&paths).unwrap());
+        // Only a matching source request may be rejected.
+        let mut other = request.clone();
+        other.operation = Uuid::new_v4();
+        write_atomic(&request.cancel_path(&paths), &serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(reject_queued_restore(&paths, &request).is_err());
+        assert!(read_queued_rejection(&paths, &request).unwrap().is_none());
+        write_atomic(&request.cancel_path(&paths), &serde_json::to_vec(&request).unwrap()).unwrap();
+        service_queued_confirmations(&paths, destination).unwrap();
+        let rejection = read_queued_rejection(&paths, &request).unwrap().unwrap();
+        assert!(rejection.cancelled);
+        assert!(trash.purge(record.id).is_err());
+        assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+        assert_eq!(store.load().unwrap().manifest, before);
+        // Simulate a crash after the source published its terminal marker but
+        // before it removed the active request. The destination may already
+        // have cleaned up; the durable source rejection must still suffice.
+        write_request_marker(&queued_finished_path(&paths, &request), &request).unwrap();
+        service_queued_confirmations(&paths, destination).unwrap();
+        assert!(!request.inbox_path(&paths).exists());
+        assert_eq!(trash.recover_queued_outgoing(&paths, false).unwrap(), QueuedRestoreCompletion { cancelled: 1, ..Default::default() });
+        assert_eq!(trash.recover_queued_outgoing(&paths, true).unwrap(), QueuedRestoreCompletion::default());
+        service_queued_confirmations(&paths, destination).unwrap();
+        assert!(!trash.has_queued_restore(record.id).unwrap());
+        assert!(!has_queued_restore_requests(&paths.collection_dir(destination).join("inbox")).unwrap());
+        assert_eq!(read_queued_rejection(&paths, &request).unwrap(), Some(rejection));
+        assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+        assert_eq!(store.load().unwrap().manifest, before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_confirmation_recovers_partial_source_cleanup() {
+        let root = std::env::temp_dir().join(format!("mav-queued-source-recovery-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        let mut original = PlaylistManifest::new("Deleted items".into());
+        original.entries.push(PlaylistEntry::new(MediaSource::File(root.join("a.mp4"))));
+        original.entries.push(PlaylistEntry::new(MediaSource::File(root.join("b.mp4"))));
+        let removed: Vec<_> = original.entries.iter().map(|entry| entry.id).collect();
+        let selected = vec![removed[0]];
+        let record = TrashRecord::new(source, TrashContent::Items { before: original, removed }).unwrap();
+        let trash = TrashStore::new(&paths, source);
+        trash.prepare(&record).unwrap();
+        trash.commit(record.id).unwrap();
+        let target = PlaylistManifest::new("Target".into());
+        let store = PlaylistStore::new(&paths, destination, target.id);
+        let mut loaded = store.create(target).unwrap();
+        let before = loaded.manifest.clone();
+        let after = record.restore_selected_into(&before, &selected).unwrap();
+        trash.enqueue_restore(&paths, &record, destination, QueuedRestoreTarget::Items {
+            playlist: before.id, selected: selected.clone(),
+        }).unwrap();
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(trash.queued_restore_path(record.id)).unwrap()).unwrap();
+        let mut receipt = QueuedRestoreReceipt { request: request.clone(), write: QueuedRestoreWrite::Items { before, after: after.clone() }, committed: false };
+        write_atomic(&receipt.path(&paths), &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        service_queued_confirmations(&paths, destination).unwrap();
+        assert_eq!(trash.recover_queued_outgoing(&paths, false).unwrap(), QueuedRestoreCompletion::default());
+        assert!(read_queued_ack(&paths, &request).unwrap().is_none());
+        assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+        loaded.manifest = after;
+        store.save(&mut loaded).unwrap();
+        receipt.committed = true;
+        write_atomic(&receipt.path(&paths), &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        service_queued_confirmations(&paths, destination).unwrap();
+        assert_eq!(read_queued_ack(&paths, &request).unwrap(), Some(receipt.clone()));
+        let remaining = record.remaining_after_restore(&selected).unwrap().unwrap();
+        // Simulate interruption after the partial Trash update and again
+        // after the destination has removed its inbox files.
+        write_atomic(&trash.path(record.id, TrashState::Committed), &serde_json::to_vec(&remaining).unwrap()).unwrap();
+        write_atomic(&queued_finished_path(&paths, &request), &serde_json::to_vec(&request).unwrap()).unwrap();
+        service_queued_confirmations(&paths, destination).unwrap();
+        assert!(!receipt.path(&paths).exists());
+        assert!(!request.inbox_path(&paths).exists());
+        assert!(trash.has_queued_restore(record.id).unwrap());
+        assert_eq!(trash.recover_queued_outgoing(&paths, false).unwrap(), QueuedRestoreCompletion { finished: 1, ..Default::default() });
+        assert_eq!(trash.recover_queued_outgoing(&paths, false).unwrap(), QueuedRestoreCompletion::default());
+        service_queued_confirmations(&paths, destination).unwrap();
+        assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), remaining);
+        assert!(!trash.has_queued_restore(record.id).unwrap());
+        assert!(!has_queued_restore_requests(&paths.collection_dir(destination).join("inbox")).unwrap());
+        assert!(!trash.has_pending_cross_restore().unwrap());
+        assert_eq!(read_queued_ack(&paths, &request).unwrap(), Some(receipt));
+        let TrashContent::Items { removed, .. } = &remaining.content else { panic!("Expected remaining items") };
+        let next = trash.enqueue_restore(&paths, &remaining, destination, QueuedRestoreTarget::Items {
+            playlist: loaded.manifest.id, selected: removed.clone(),
+        }).unwrap();
+        assert_ne!(next, request.operation);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_destination_recovers_playlist_pair_before_membership() {
+        let root = std::env::temp_dir().join(format!("mav-queued-playlist-recovery-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionId::new();
+        let mut destination = super::super::CollectionManifest::new("Destination".into());
+        let target = PlaylistManifest::new("Existing".into());
+        destination.playlist_order.push(target.id);
+        destination.active_playlist = Some(target.id);
+        PlaylistStore::new(&paths, destination.id, target.id).create(target).unwrap();
+        write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec_pretty(&destination).unwrap()).unwrap();
+        let original = PlaylistManifest::new("Deleted".into());
+        let original = PlaylistStore::new(&paths, source, original.id).create(original).unwrap().manifest;
+        let record = TrashRecord::new(source, TrashContent::Playlist { before: original.clone(), original_index: 0 }).unwrap();
+        let trash = TrashStore::new(&paths, source);
+        trash.prepare(&record).unwrap();
+        trash.commit(record.id).unwrap();
+        trash.enqueue_restore(&paths, &record, destination.id, QueuedRestoreTarget::Playlist { name: None }).unwrap();
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(trash.queued_restore_path(record.id)).unwrap()).unwrap();
+        let receipt = QueuedRestoreReceipt { request, write: QueuedRestoreWrite::Playlist { restored: original.clone() }, committed: false };
+        write_atomic(&receipt.path(&paths), &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        // Simulate a crash after the playlist pair was committed but before
+        // the collection manifest and terminal receipt were written.
+        PlaylistStore::new(&paths, destination.id, original.id).create(original.clone()).unwrap();
+        assert!(!destination.playlist_order.contains(&original.id));
+        let active = destination.active_playlist;
+        recover_queued_incoming(&paths, &mut destination).unwrap();
+        assert_eq!(destination.playlist_order.last(), Some(&original.id));
+        assert_eq!(destination.active_playlist, active);
+        let completed: QueuedRestoreReceipt = serde_json::from_slice(&fs::read(receipt.path(&paths)).unwrap()).unwrap();
+        assert!(completed.committed);
+        recover_queued_incoming(&paths, &mut destination).unwrap();
+        assert_eq!(destination.playlist_order.len(), 2);
+        assert!(trash.purge(record.id).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_queued_destination_recovers_item_save_before_receipt() {
+        let root = std::env::temp_dir().join(format!("mav-queued-items-recovery-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionId::new();
+        let mut destination = super::super::CollectionManifest::new("Destination".into());
+        let mut original = PlaylistManifest::new("Deleted items".into());
+        original.entries.push(PlaylistEntry::new(MediaSource::File(root.join("a.mp4"))));
+        let selected = vec![original.entries[0].id];
+        let record = TrashRecord::new(source, TrashContent::Items { before: original, removed: selected.clone() }).unwrap();
+        let trash = TrashStore::new(&paths, source);
+        trash.prepare(&record).unwrap();
+        trash.commit(record.id).unwrap();
+        let target = PlaylistManifest::new("Target".into());
+        destination.playlist_order.push(target.id);
+        destination.active_playlist = Some(target.id);
+        let store = PlaylistStore::new(&paths, destination.id, target.id);
+        let mut loaded = store.create(target).unwrap();
+        let before = loaded.manifest.clone();
+        let after = record.restore_selected_into(&before, &selected).unwrap();
+        trash.enqueue_restore(&paths, &record, destination.id, QueuedRestoreTarget::Items { playlist: before.id, selected }).unwrap();
+        let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(trash.queued_restore_path(record.id)).unwrap()).unwrap();
+        let receipt = QueuedRestoreReceipt { request, write: QueuedRestoreWrite::Items { before, after: after.clone() }, committed: false };
+        write_atomic(&receipt.path(&paths), &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(!receipt.request.request_cancel(&paths).unwrap());
+        assert!(!reject_queued_restore(&paths, &receipt.request).unwrap());
+        // Simulate a cancellation published too late, after the write intent.
+        write_request_marker(&receipt.request.cancel_path(&paths), &receipt.request).unwrap();
+        service_queued_confirmations(&paths, destination.id).unwrap();
+        assert!(read_queued_rejection(&paths, &receipt.request).unwrap().is_none());
+        loaded.manifest = after.clone();
+        store.save(&mut loaded).unwrap();
+        recover_queued_incoming(&paths, &mut destination).unwrap();
+        let completed: QueuedRestoreReceipt = serde_json::from_slice(&fs::read(receipt.path(&paths)).unwrap()).unwrap();
+        assert!(completed.committed);
+        assert_eq!(store.load().unwrap().manifest, after);
+        loaded.manifest.name = "Edited later".into();
+        store.save(&mut loaded).unwrap();
+        recover_queued_incoming(&paths, &mut destination).unwrap();
+        assert_eq!(store.load().unwrap().manifest, loaded.manifest);
+        assert!(trash.purge(record.id).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn trash_cross_collection_receipt_survives_later_destination_edits() {
@@ -912,6 +2273,57 @@ mod tests {
         );
         TrashStore::recover_cross_incoming(&paths, &destination).unwrap();
         assert!(!trash.cross_restore_path(record.id).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_cross_playlist_restore_recovers_pair_before_membership() {
+        let root = std::env::temp_dir().join(format!("mav-cross-playlist-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionId::new();
+        let mut destination = super::super::CollectionManifest::new("Destination".into());
+        let original = PlaylistManifest::new("Deleted".into());
+        let record = TrashRecord::new(
+            source,
+            TrashContent::Playlist { before: original.clone(), original_index: 0 },
+        ).unwrap();
+        let trash = TrashStore::new(&paths, source);
+        trash.prepare(&record).unwrap();
+        trash.commit(record.id).unwrap();
+        let base = PlaylistManifest::new("Default".into());
+        destination.playlist_order.push(base.id);
+        destination.active_playlist = Some(base.id);
+        PlaylistStore::new(&paths, destination.id, base.id).create(base).unwrap();
+        let mut restored = original.clone();
+        restored.revision = 1;
+        trash.prepare_cross_playlist(&paths, &record, destination.id, &restored).unwrap();
+        assert!(trash.purge(record.id).is_err());
+        // Crash before pair creation -> abort, preserving Trash.
+        TrashStore::recover_cross_playlist_incoming(&paths, &mut destination).unwrap();
+        trash.recover_cross_playlist_outgoing(&paths).unwrap();
+        assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+        TrashStore::recover_cross_playlist_incoming(&paths, &mut destination).unwrap();
+        // Crash after pair creation but before collection membership.
+        trash.prepare_cross_playlist(&paths, &record, destination.id, &restored).unwrap();
+        PlaylistStore::new(&paths, destination.id, restored.id).create(restored.clone()).unwrap();
+        TrashStore::recover_cross_playlist_incoming(&paths, &mut destination).unwrap();
+        assert_eq!(destination.playlist_order.last(), Some(&restored.id));
+        let receipt_path = {
+            let source: CrossPlaylistSource = serde_json::from_slice(
+                &fs::read(trash.cross_playlist_path(record.id)).unwrap(),
+            ).unwrap();
+            source.intent.receipt_path(&paths)
+        };
+        assert!(receipt_path.exists());
+        // Later edits may not invalidate the durable commit receipt.
+        let store = PlaylistStore::new(&paths, destination.id, restored.id);
+        let mut loaded = store.load().unwrap();
+        loaded.manifest.name = "Edited later".into();
+        store.save(&mut loaded).unwrap();
+        trash.recover_cross_playlist_outgoing(&paths).unwrap();
+        assert!(trash.list().unwrap().is_empty());
+        TrashStore::recover_cross_playlist_incoming(&paths, &mut destination).unwrap();
+        assert!(!receipt_path.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
