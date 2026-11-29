@@ -325,6 +325,8 @@ pub struct Settings {
     pub playlist_width: f32,
     pub collection_panel_width: f32,
     pub collection_panel_replace: bool,
+    pub collection_close_on_activate: bool,
+    pub trash_retention_days: u32,
     pub collection_panel_thumbnails: PlaylistThumbnails,
     pub collection_order_locked: bool,
     pub collection_playlist_sort: CollectionPlaylistSort,
@@ -465,6 +467,8 @@ impl Default for Settings {
             playlist_width: 320.,
             collection_panel_width: 280.,
             collection_panel_replace: false,
+            collection_close_on_activate: false,
+            trash_retention_days: 0,
             collection_panel_thumbnails: PlaylistThumbnails::StaticInline,
             collection_order_locked: false,
             collection_playlist_sort: CollectionPlaylistSort::Manual,
@@ -893,6 +897,7 @@ mod tests {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.collection_panel_width, 280.);
         assert!(!settings.collection_panel_replace);
+        assert!(!settings.collection_close_on_activate);
         assert_eq!(settings.collection_panel_thumbnails, PlaylistThumbnails::StaticInline);
         settings.collection_panel_thumbnails = PlaylistThumbnails::None;
         assert!(!settings.collection_order_locked);
@@ -902,9 +907,11 @@ mod tests {
         settings.collection_sort_descending = true;
         settings.collection_panel_width = 350.;
         settings.collection_panel_replace = true;
+        settings.collection_close_on_activate = true;
         let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.collection_panel_width, 350.);
         assert!(restored.collection_panel_replace);
+        assert!(restored.collection_close_on_activate);
         assert_eq!(restored.collection_panel_thumbnails, PlaylistThumbnails::None);
         assert!(restored.collection_order_locked);
         assert_eq!(restored.collection_playlist_sort, CollectionPlaylistSort::Duration);

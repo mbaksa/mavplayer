@@ -9,6 +9,9 @@ pub(crate) mod storage;
 pub(crate) mod summary;
 pub(crate) mod thumbnail_cache;
 pub(crate) mod transfer;
+// Storage API is wired into deletion and restoration in the next subphase.
+#[allow(dead_code)]
+pub(crate) mod trash;
 pub(crate) mod watch;
 
 use crate::engine::MediaSource;

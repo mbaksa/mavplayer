@@ -704,7 +704,21 @@ impl PlayerView {
                 .child(heading("THUMBNAIL DISPLAY", t))
                 .child(self.collection_mode_cards(P::ALL.len(), cx))
                 .child(heading("PLAYLIST ORDER", t))
-                .child(self.collection_order_controls(cx));
+                .child(self.collection_order_controls(cx))
+                .child(heading("BEHAVIOR", t))
+                .child(self.timeline_panel_toggle(
+                    "collection-close-on-activate",
+                    "Close panel after activating a playlist",
+                    self.settings.collection_close_on_activate,
+                    true,
+                    "Close the collection panel on double-click or Enter. In replacement mode it always closes.",
+                    |this, _, _, cx| {
+                        this.settings.collection_close_on_activate = !this.settings.collection_close_on_activate;
+                        this.settings.save();
+                        cx.notify();
+                    },
+                    cx,
+                ));
         }
         if let Some(item) = menu.playlist_item.and_then(|id| self.playlist.items.iter().find(|it| it.id == id)) {
             let scrub = self.playlist_panel_scrub_preview(item.id).map(|(_, preview)| preview);

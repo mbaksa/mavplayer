@@ -219,6 +219,10 @@ impl TimelineThumbnails {
         self.worker.as_ref().filter(|_| self.generating()).map(|w| w.progress.clone())
     }
 
+    pub(super) fn cache_read_idle(&self) -> bool {
+        self.worker.is_none()
+    }
+
     pub(super) fn generating(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| w.generating.load(Ordering::Relaxed) && !w.cancel.load(Ordering::Relaxed))
     }

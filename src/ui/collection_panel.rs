@@ -257,6 +257,13 @@ impl CollectionPanel {
         self.clear_scrub();
     }
 
+    /// Drop bounded read caches, but keep the current scrub target and selection.
+    pub(super) fn invalidate_media_previews(&mut self) {
+        self.artwork.clear();
+        self.browse.clear_cache();
+        self.invalidate_scrub_image();
+    }
+
     pub(super) fn clear_order_drag(&mut self) {
         self.dragging = false;
         self.drop_gap = None;
@@ -264,6 +271,10 @@ impl CollectionPanel {
 
     pub(super) fn clear_scrub(&mut self) {
         self.scrub.target = None;
+        self.invalidate_scrub_image();
+    }
+
+    fn invalidate_scrub_image(&mut self) {
         self.scrub.pack = None;
         if let Some(cancel) = &self.scrub.pending {
             cancel.store(true, Ordering::Relaxed);
@@ -569,7 +580,7 @@ impl PlayerView {
         self.switch_playlist_workspace(index, window, cx);
         self.collection_panel.selected = Some(id);
         self.collection_panel.browse.hide();
-        if self.collection_panel.replace_media {
+        if self.collection_panel.replace_media || self.settings.collection_close_on_activate {
             self.toggle_collection_panel(window, cx);
         } else {
             window.focus(&self.collection_panel.focus);
@@ -732,7 +743,7 @@ impl PlayerView {
         }
     }
 
-    fn request_collection_scrub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn request_collection_scrub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scrub = &mut self.collection_panel.scrub;
         let Some(target) = scrub.target.clone() else {
             return;

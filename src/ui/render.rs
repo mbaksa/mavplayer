@@ -3106,6 +3106,8 @@ impl PlayerView {
             })
             .enabled(writable && !default),
             M::Header("MANAGEMENT".into()),
+            M::action("Recycle Bin…", |this, w, cx| this.show_dialog(super::dialogs::Dialog::RecycleBin, w, cx))
+                .enabled(writable),
             M::action("Delete collection…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::DeleteCollection, w, cx)
             })
@@ -3188,6 +3190,8 @@ impl PlayerView {
     pub(super) fn playlist_panel_menu(&self) -> Vec<M> {
         vec![
             M::Header("PLAYLIST".into()),
+            M::action("Recycle Bin…", |this, w, cx| this.show_dialog(super::dialogs::Dialog::RecycleBin, w, cx))
+                .enabled(self.playlist_library.collection_id().is_some()),
             M::action("Rename playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::NamePlaylist(true), w, cx)
             }),

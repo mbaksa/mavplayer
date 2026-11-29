@@ -175,13 +175,14 @@ fn packed_representative(
         }
     }
     log::trace!("playlist JPEG miss: {:?}", key.path);
+    let version = pack.as_ref().and_then(|_| thumbnail_cache::SourceVersion::read(&key.directory, &selection).ok());
     let (time, jpeg) = representative_jpeg(&key.path, key.spec(), &key.directory, target)
         .or_else(|_| representative_jpeg(&key.path, ThumbnailSpec { count: 1, ..key.spec() }, &key.directory, target))
         .ok()?;
     let image = if display { Some(to_bgra(decode_representative(jpeg.clone(), key.spec(), time).ok()?)) } else { None };
-    if let Some(p) = pack {
+    if let (Some(p), Some(version)) = (pack, version) {
         for row in rows {
-            if let Err(err) = p.append(row.item, selection.clone(), time, &jpeg) {
+            if let Err(err) = p.append_versioned(row.item, selection.clone(), time, &jpeg, &version) {
                 log::debug!("could not append playlist thumbnail: {err}");
             }
         }
@@ -205,6 +206,7 @@ fn persist_selection(
             return Ok(());
         }
     }
+    let version = thumbnail_cache::SourceVersion::read(&key.directory, &selection)?;
     let cached = representative_jpeg(&key.path, key.spec(), &key.directory, row.target).or_else(|_| {
         representative_jpeg(&key.path, ThumbnailSpec { count: 1, ..key.spec() }, &key.directory, row.target)
     });
@@ -230,7 +232,7 @@ fn persist_selection(
         (Err(err), None) => return Err(err),
         _ => anyhow::bail!("selected thumbnail time changed"),
     };
-    pack.append(row.item, selection, time, &jpeg)?;
+    pack.append_versioned(row.item, selection, time, &jpeg, &version)?;
     Ok(())
 }
 
@@ -602,6 +604,29 @@ impl PlaylistPreviews {
         }
         cancelled || before != self.manual.len()
     }
+    /// Discard read-side previews without cancelling the generation queue or
+    /// dropping queued representative selections.
+    pub(super) fn invalidate_read_cache(&mut self) {
+        self.pending.clear();
+        self.prefetch_rows.clear();
+        // A selection-only worker has no read results and must finish its write.
+        if self.inline_worker.as_ref().is_some_and(|w| !w.requests.is_empty()) {
+            self.inline_worker = None;
+        }
+        self.cancel_hover();
+        self.drop_full();
+        let recent = std::mem::take(&mut self.recent);
+        for (_, images) in recent {
+            for p in images {
+                self.retire_if_unused(p.image.id);
+            }
+        }
+        let removed: Vec<_> = self.entries.drain(..).filter_map(|(_, _, p)| p.map(|p| p.image.id)).collect();
+        for id in removed {
+            self.retire_if_unused(id);
+        }
+    }
+
     pub fn invalidate(&mut self, path: &std::path::Path) {
         self.pending.retain(|(k, _)| k.path.as_path() != path);
         self.prefetch_rows.retain(|row| row.key.path.as_path() != path);
@@ -1406,6 +1431,21 @@ mod tests {
         assert!(Arc::ptr_eq(&previews.scrub(&a, 5.0).unwrap().image, &original.image));
         previews.invalidate(&a.path);
         assert!(previews.scrub(&a, 5.0).is_none());
+    }
+
+    #[test]
+    fn external_read_cache_refresh_preserves_generation_queue() {
+        let mut previews = PlaylistPreviews::default();
+        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: "cache".into() };
+        let image = Preview::from_bgra(Thumbnail { time: 5.0, image: image::RgbaImage::new(2, 2) });
+        previews.remember_selection(key.clone(), 5.0, image.clone());
+        previews.replace_full(key.clone(), vec![image]);
+        previews.regenerate(key.path.clone(), Some(key.stream));
+        let queued = previews.manual.clone();
+        previews.invalidate_read_cache();
+        assert_eq!(previews.manual, queued);
+        assert!(previews.cached_representative(&key, 5.0, 5.0).is_none());
+        assert!(previews.scrub(&key, 5.0).is_none());
     }
 
     #[test]

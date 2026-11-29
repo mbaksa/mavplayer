@@ -16,7 +16,7 @@ use crate::playlist::{
     PlaylistItem,
     collections::{
         PlaylistId, PlaylistItemId, ThumbnailSelection,
-        thumbnail_cache::{Pack, Selection},
+        thumbnail_cache::{Pack, Selection, SourceVersion},
     },
 };
 use crate::settings::{PlaylistLabels, Settings};
@@ -138,15 +138,19 @@ pub(super) fn media_cached_thumbnail(
 }
 
 enum BrowsePackPayload {
-    Video { selection: Selection, time: f64, jpeg: Vec<u8> },
-    Audio { selection: Selection, png: Vec<u8>, peaks: crate::engine::waveform::Peaks },
+    Video { selection: Selection, time: f64, jpeg: Vec<u8>, version: SourceVersion },
+    Audio { selection: Selection, png: Vec<u8>, peaks: crate::engine::waveform::Peaks, version: SourceVersion },
 }
 
 impl BrowsePackPayload {
     fn append(self, pack: &mut Pack, item: PlaylistItemId) -> std::io::Result<()> {
         match self {
-            Self::Video { selection, time, jpeg } => pack.append(item, selection, time, &jpeg),
-            Self::Audio { selection, png, peaks } => pack.append_waveform(item, selection, &png, &peaks),
+            Self::Video { selection, time, jpeg, version } => {
+                pack.append_versioned(item, selection, time, &jpeg, &version)
+            }
+            Self::Audio { selection, png, peaks, version } => {
+                pack.append_waveform_versioned(item, selection, &png, &peaks, &version)
+            }
         }
     }
 }
@@ -164,14 +168,12 @@ fn load_media_cached_thumbnail(
         let target = key.representative_time(settings, item.duration?, row.choice);
         let directory = settings.thumbnail_cache_dir();
         let spec = ThumbnailSpec { stream: key.stream, count: key.count, width: 240, height: 135 };
+        let selection = Selection { path: path.clone(), stream: key.stream, count: key.count, target };
+        let version = persist.then(|| SourceVersion::read(&directory, &selection).ok()).flatten();
         let (time, jpeg) = representative_jpeg(path, spec, &directory, target)
             .or_else(|_| representative_jpeg(path, ThumbnailSpec { count: 1, ..spec }, &directory, target))
             .ok()?;
-        let payload = persist.then(|| BrowsePackPayload::Video {
-            selection: Selection { path: path.clone(), stream: key.stream, count: key.count, target },
-            time,
-            jpeg: jpeg.clone(),
-        });
+        let payload = version.map(|version| BrowsePackPayload::Video { selection, time, jpeg: jpeg.clone(), version });
         let mut image = decode_representative(jpeg, spec, time).ok()?;
         let pixels: &mut [u8] = image.image.as_mut();
         for pixel in pixels.chunks_exact_mut(4) {
@@ -180,18 +182,13 @@ fn load_media_cached_thumbnail(
         return Some((image, payload));
     }
     let stream = item.audio_stream.filter(|_| item.video_stream.is_none())?;
-    let (thumbnail, payload) = super::cache_badges::browse_cached_audio_thumbnail(
-        path,
-        stream,
-        &settings.thumbnail_cache_dir(),
-        color,
-        persist,
-    )?;
-    let payload = payload.map(|(png, peaks)| BrowsePackPayload::Audio {
-        selection: Selection { path: path.clone(), stream, count: 0, target: 0. },
-        png,
-        peaks,
-    });
+    let directory = settings.thumbnail_cache_dir();
+    let selection = Selection { path: path.clone(), stream, count: 0, target: 0. };
+    let version = persist.then(|| SourceVersion::read(&directory, &selection).ok()).flatten();
+    let (thumbnail, payload) =
+        super::cache_badges::browse_cached_audio_thumbnail(path, stream, &directory, color, version.is_some())?;
+    let payload =
+        payload.zip(version).map(|((png, peaks), version)| BrowsePackPayload::Audio { selection, png, peaks, version });
     Some((thumbnail, payload))
 }
 
@@ -914,10 +911,20 @@ mod tests {
             }
             let peaks = vec![[-123, 456]; 4096];
             let mut writer = Pack::open(&root, playlist)?;
-            BrowsePackPayload::Video { selection: video_selection.clone(), time: 4.9, jpeg: jpeg.clone() }
-                .append(&mut writer, video)?;
-            BrowsePackPayload::Audio { selection: audio_selection.clone(), png: png.clone(), peaks: peaks.clone() }
-                .append(&mut writer, audio)?;
+            BrowsePackPayload::Video {
+                selection: video_selection.clone(),
+                time: 4.9,
+                jpeg: jpeg.clone(),
+                version: SourceVersion::read(&root, &video_selection)?,
+            }
+            .append(&mut writer, video)?;
+            BrowsePackPayload::Audio {
+                selection: audio_selection.clone(),
+                png: png.clone(),
+                peaks: peaks.clone(),
+                version: SourceVersion::read(&root, &audio_selection)?,
+            }
+            .append(&mut writer, audio)?;
             drop(writer);
             let mut reader = Pack::open_for_browse(&root, playlist, &AtomicBool::new(false))?;
             assert_eq!(reader.read(video, &video_selection)?, Some((4.9, jpeg)));

@@ -9,6 +9,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
 };
 
 const MAGIC: &[u8; 8] = b"MAVPLJ02";
@@ -24,12 +25,76 @@ pub(crate) struct Selection {
     pub target: f64,
 }
 
+/// Same cheap media identity used by the general thumbnail cache. Missing
+/// metadata is not evidence that an offline source has changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SourceStamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl SourceStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self { size: metadata.len(), modified: metadata.modified().ok()? })
+    }
+}
+
+/// Capture before reading the general cache. A concurrent regeneration must
+/// not let an old payload acquire the new generation token on append.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SourceVersion {
+    stamp: Option<SourceStamp>,
+    generation: Option<uuid::Uuid>,
+}
+
+impl SourceVersion {
+    pub(crate) fn read(directory: &Path, selection: &Selection) -> io::Result<Self> {
+        let stamp = SourceStamp::read(&selection.path);
+        let generation = if stamp.is_some() {
+            crate::engine::thumbnails::cache::generation_token(
+                directory,
+                &selection.path,
+                selection.stream,
+                selection.count == 0,
+            )
+            .map_err(|err| io::Error::other(err.to_string()))?
+        } else {
+            None
+        };
+        Ok(Self { stamp, generation })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     item: PlaylistItemId,
     selection: Selection,
     time: f64,
+    #[serde(default)]
+    source_stamp: Option<SourceStamp>,
+    #[serde(default)]
+    generation: Option<uuid::Uuid>,
 }
+
+impl Record {
+    fn source_is_current(&self, directory: &Path) -> bool {
+        match SourceStamp::read(&self.selection.path) {
+            Some(current) => {
+                self.source_stamp.as_ref() == Some(&current)
+                    && crate::engine::thumbnails::cache::generation_token(
+                        directory,
+                        &self.selection.path,
+                        self.selection.stream,
+                        self.selection.count == 0,
+                    )
+                    .is_ok_and(|token| token == self.generation)
+            }
+            None => true,
+        }
+    }
+}
+
 struct Entry {
     record: Record,
     offset: u64,
@@ -37,10 +102,61 @@ struct Entry {
 }
 
 pub(crate) struct Pack {
+    directory: PathBuf,
     file: File,
     entries: HashMap<PlaylistItemId, Entry>,
     end: u64,
     records: usize,
+}
+
+/// A cache-only transfer, bound to the exact representative selection.
+pub(crate) struct TransferEntry {
+    pub source: PlaylistItemId,
+    pub destination: PlaylistItemId,
+    pub selection: Selection,
+}
+
+/// Transfer complete compressed records without decoding or touching media.
+/// The destination may already have been populated by its own worker; never
+/// replace such a record with an older snapshot from the source pack.
+pub(crate) fn transfer_entries(
+    directory: &Path,
+    source: PlaylistId,
+    destination: PlaylistId,
+    entries: &[TransferEntry],
+) -> io::Result<usize> {
+    if source == destination || entries.is_empty() {
+        return Ok(0);
+    }
+    let mut reader = match Pack::open_for_browse(directory, source, &AtomicBool::new(false)) {
+        Ok(pack) => pack,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    if !entries.iter().any(|entry| reader.contains(entry.source, &entry.selection)) {
+        return Ok(0);
+    }
+    let mut writer = Pack::open(directory, destination)?;
+    let mut copied = 0;
+    for entry in entries {
+        if writer.entries.get(&entry.destination).is_some_and(|e| e.record.source_is_current(directory)) {
+            continue;
+        }
+        if let Some((time, bytes)) = reader.read(entry.source, &entry.selection)? {
+            // Preserve the original fingerprint, especially for offline transfers.
+            let record = &reader.entries[&entry.source].record;
+            writer.write_record_with_stamp(
+                entry.destination,
+                entry.selection.clone(),
+                time,
+                &bytes,
+                record.source_stamp.clone(),
+                record.generation,
+            )?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 fn invalid() -> io::Error {
@@ -65,7 +181,7 @@ impl Pack {
             file.write_all(MAGIC)?;
             len = 8;
         }
-        Self::scan(file, len, true, None)
+        Self::scan(directory, file, len, true, None)
     }
 
     /// Existing packed images can be browsed without creating, locking for
@@ -76,17 +192,17 @@ impl Pack {
         if len < 8 {
             return Err(invalid());
         }
-        Self::scan(file, len, false, Some(cancel))
+        Self::scan(directory, file, len, false, Some(cancel))
     }
 
-    fn scan(mut file: File, len: u64, repair: bool, cancel: Option<&AtomicBool>) -> io::Result<Self> {
+    fn scan(directory: &Path, mut file: File, len: u64, repair: bool, cancel: Option<&AtomicBool>) -> io::Result<Self> {
         file.seek(SeekFrom::Start(0))?;
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC {
             return Err(invalid());
         }
-        let mut pack = Self { file, entries: HashMap::new(), end: 8, records: 0 };
+        let mut pack = Self { directory: directory.to_path_buf(), file, entries: HashMap::new(), end: 8, records: 0 };
         while len - pack.end >= 8 {
             if cancel.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -160,7 +276,11 @@ impl Pack {
         item: PlaylistItemId,
         selection: &Selection,
     ) -> io::Result<Option<Vec<u8>>> {
-        let Some(entry) = self.entries.get(&item).filter(|e| &e.record.selection == selection) else {
+        let Some(entry) = self
+            .entries
+            .get(&item)
+            .filter(|e| &e.record.selection == selection && e.record.source_is_current(&self.directory))
+        else {
             return Ok(None);
         };
         if selection.count != 0 || entry.size < 4 + 4096 * 4 {
@@ -178,12 +298,25 @@ impl Pack {
         Ok(Some(png))
     }
 
+    #[cfg(test)]
     pub fn append_waveform(
         &mut self,
         item: PlaylistItemId,
         selection: Selection,
         png: &[u8],
         peaks: &crate::engine::waveform::Peaks,
+    ) -> io::Result<()> {
+        let version = SourceVersion::read(&self.directory, &selection)?;
+        self.append_waveform_versioned(item, selection, png, peaks, &version)
+    }
+
+    pub fn append_waveform_versioned(
+        &mut self,
+        item: PlaylistItemId,
+        selection: Selection,
+        png: &[u8],
+        peaks: &crate::engine::waveform::Peaks,
+        version: &SourceVersion,
     ) -> io::Result<()> {
         if selection.count != 0 || png.is_empty() || png.len() > MAX_JPEG - 4 - 4096 * 4 || peaks.len() != 4096 {
             return Err(invalid());
@@ -195,7 +328,7 @@ impl Pack {
             data.extend_from_slice(&p[0].to_le_bytes());
             data.extend_from_slice(&p[1].to_le_bytes());
         }
-        self.append(item, selection, 0.0, &data)
+        self.append_versioned(item, selection, 0.0, &data, version)
     }
 
     /// The last complete cached record, usable for offline browsing when
@@ -203,12 +336,14 @@ impl Pack {
     pub fn browse_selection(&self, item: PlaylistItemId, path: &Path) -> Option<Selection> {
         self.entries
             .get(&item)
-            .filter(|entry| entry.record.selection.path == path)
+            .filter(|entry| entry.record.selection.path == path && entry.record.source_is_current(&self.directory))
             .map(|entry| entry.record.selection.clone())
     }
 
     pub fn contains(&self, item: PlaylistItemId, selection: &Selection) -> bool {
-        self.entries.get(&item).is_some_and(|entry| &entry.record.selection == selection)
+        self.entries.get(&item).is_some_and(|entry| {
+            &entry.record.selection == selection && entry.record.source_is_current(&self.directory)
+        })
     }
 
     pub fn invalidate_path(&mut self, path: &Path) -> io::Result<()> {
@@ -219,13 +354,17 @@ impl Pack {
             .map(|e| (e.record.item, e.record.selection.clone()))
             .collect();
         for (item, selection) in affected {
-            self.write_record(item, selection, 0.0, &[])?;
+            self.write_record_with_stamp(item, selection, 0.0, &[], None, None)?;
         }
         Ok(())
     }
 
     pub fn read(&mut self, item: PlaylistItemId, selection: &Selection) -> io::Result<Option<(f64, Vec<u8>)>> {
-        let Some(entry) = self.entries.get(&item).filter(|e| &e.record.selection == selection) else {
+        let Some(entry) = self
+            .entries
+            .get(&item)
+            .filter(|e| &e.record.selection == selection && e.record.source_is_current(&self.directory))
+        else {
             return Ok(None);
         };
         self.file.seek(SeekFrom::Start(entry.offset))?;
@@ -234,15 +373,44 @@ impl Pack {
         Ok(Some((entry.record.time, jpeg)))
     }
 
+    #[cfg(test)]
     pub fn append(&mut self, item: PlaylistItemId, selection: Selection, time: f64, jpeg: &[u8]) -> io::Result<()> {
+        let version = SourceVersion::read(&self.directory, &selection)?;
+        self.append_versioned(item, selection, time, jpeg, &version)
+    }
+
+    pub fn append_versioned(
+        &mut self,
+        item: PlaylistItemId,
+        selection: Selection,
+        time: f64,
+        jpeg: &[u8],
+        version: &SourceVersion,
+    ) -> io::Result<()> {
         if jpeg.is_empty() {
             return Err(invalid());
         }
-        self.write_record(item, selection, time, jpeg)
+        if SourceVersion::read(&self.directory, &selection)? != *version {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "thumbnail source or generation changed during cache read",
+            ));
+        }
+        // Persist the captured version, not a second snapshot taken after
+        // the payload was read. A later change will invalidate this record.
+        self.write_record_with_stamp(item, selection, time, jpeg, version.stamp.clone(), version.generation)
     }
 
-    fn write_record(&mut self, item: PlaylistItemId, selection: Selection, time: f64, jpeg: &[u8]) -> io::Result<()> {
-        let record = Record { item, selection, time };
+    fn write_record_with_stamp(
+        &mut self,
+        item: PlaylistItemId,
+        selection: Selection,
+        time: f64,
+        jpeg: &[u8],
+        source_stamp: Option<SourceStamp>,
+        generation: Option<uuid::Uuid>,
+    ) -> io::Result<()> {
+        let record = Record { item, selection, time, source_stamp, generation };
         let meta = serde_json::to_vec(&record).map_err(io::Error::other)?;
         if meta.len() > MAX_META
             || jpeg.len() > MAX_JPEG
@@ -280,6 +448,159 @@ impl Pack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_entries_remaps_ids_and_preserves_existing_records() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("mav-transfer-pack-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let source = PlaylistId::new();
+            let destination = PlaylistId::new();
+            let video = PlaylistItemId::new();
+            let audio = PlaylistItemId::new();
+            let copied_video = PlaylistItemId::new();
+            let copied_audio = PlaylistItemId::new();
+            let missing = PlaylistItemId::new();
+            let video_selection = Selection { path: "offline.mp4".into(), stream: 0, count: 20, target: 5.0 };
+            let audio_selection = Selection { path: "offline.flac".into(), stream: 0, count: 0, target: 0.0 };
+            let peaks = vec![[-100, 200]; 4096];
+            let mut reader = Pack::open(&root, source)?;
+            reader.append(video, video_selection.clone(), 4.0, b"jpeg")?;
+            reader.append_waveform(audio, audio_selection.clone(), b"png", &peaks)?;
+            let entries = [
+                TransferEntry { source: video, destination: copied_video, selection: video_selection.clone() },
+                TransferEntry { source: audio, destination: copied_audio, selection: audio_selection.clone() },
+                TransferEntry {
+                    source: video,
+                    destination: missing,
+                    selection: Selection { target: 9.0, ..video_selection.clone() },
+                },
+            ];
+            assert_eq!(transfer_entries(&root, source, destination, &entries)?, 2);
+            let mut writer = Pack::open(&root, destination)?;
+            assert_eq!(writer.read(copied_video, &video_selection)?, Some((4.0, b"jpeg".to_vec())));
+            assert_eq!(writer.read_waveform(copied_audio, &audio_selection)?, Some((b"png".to_vec(), peaks)));
+            assert!(writer.browse_selection(missing, &video_selection.path).is_none());
+            writer.append(copied_video, video_selection.clone(), 5.0, b"newer")?;
+            drop(writer);
+            assert_eq!(transfer_entries(&root, source, destination, &entries)?, 0);
+            let mut writer = Pack::open(&root, destination)?;
+            assert_eq!(writer.read(copied_video, &video_selection)?, Some((5.0, b"newer".to_vec())));
+            assert_eq!(reader.read(video, &video_selection)?, Some((4.0, b"jpeg".to_vec())));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    #[test]
+    fn transfer_entries_missing_or_busy_pack_is_non_destructive() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("mav-transfer-busy-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let source = PlaylistId::new();
+            let destination = PlaylistId::new();
+            let item = PlaylistItemId::new();
+            let selection = Selection { path: "offline.mp4".into(), stream: 0, count: 20, target: 5.0 };
+            let entries = [TransferEntry { source: item, destination: item, selection: selection.clone() }];
+            assert_eq!(transfer_entries(&root, source, destination, &entries)?, 0);
+            assert!(!root.exists());
+            let mut reader = Pack::open(&root, source)?;
+            reader.append(item, selection.clone(), 4.0, b"jpeg")?;
+            let mut writer = Pack::open(&root, destination)?;
+            assert!(transfer_entries(&root, source, destination, &entries).is_err());
+            assert!(writer.read(item, &selection)?.is_none());
+            drop(writer);
+            assert_eq!(transfer_entries(&root, source, destination, &entries)?, 1);
+            assert_eq!(reader.read(item, &selection)?, Some((4.0, b"jpeg".to_vec())));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    #[test]
+    fn changed_media_invalidates_packed_records_but_offline_media_stays_browsable() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("mav-stamp-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            fs::create_dir_all(&root)?;
+            let path = root.join("media.mp4");
+            fs::write(&path, b"original")?;
+            let playlist = PlaylistId::new();
+            let item = PlaylistItemId::new();
+            let selection = Selection { path: path.clone(), stream: 0, count: 20, target: 5.0 };
+            let mut pack = Pack::open(&root, playlist)?;
+            pack.append(item, selection.clone(), 5.0, b"jpeg")?;
+            assert!(pack.contains(item, &selection));
+            fs::remove_file(&path)?;
+            assert!(pack.contains(item, &selection));
+            fs::write(&path, b"replacement with a different size")?;
+            assert!(!pack.contains(item, &selection));
+            assert!(pack.read(item, &selection)?.is_none());
+            assert!(pack.browse_selection(item, &path).is_none());
+            pack.append(item, selection.clone(), 5.0, b"updated")?;
+            drop(pack);
+            let mut pack = Pack::open(&root, playlist)?;
+            assert_eq!(pack.read(item, &selection)?, Some((5.0, b"updated".to_vec())));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    #[test]
+    fn regeneration_invalidates_all_packs_and_rejects_inflight_old_payloads() -> anyhow::Result<()> {
+        use crate::engine::thumbnails::cache::mark_regenerated;
+        let root = std::env::temp_dir().join(format!("mav-generation-{}", uuid::Uuid::new_v4()));
+        let result = (|| -> anyhow::Result<()> {
+            fs::create_dir_all(&root)?;
+            let path = root.join("media.mp4");
+            fs::write(&path, b"unchanged media")?;
+            let video = Selection { path: path.clone(), stream: 0, count: 20, target: 5.0 };
+            let audio = Selection { path: path.clone(), stream: 0, count: 0, target: 0.0 };
+            let other_stream = Selection { stream: 1, ..video.clone() };
+            let item = PlaylistItemId::new();
+            let audio_item = PlaylistItemId::new();
+            let other_item = PlaylistItemId::new();
+            let first = PlaylistId::new();
+            let second = PlaylistId::new();
+            let peaks = vec![[-100, 200]; 4096];
+            let mut a = Pack::open(&root, first)?;
+            let mut b = Pack::open(&root, second)?;
+            a.append(item, video.clone(), 5.0, b"old")?;
+            b.append(item, video.clone(), 5.0, b"old")?;
+            a.append_waveform(audio_item, audio.clone(), b"mask", &peaks)?;
+            a.append(other_item, other_stream.clone(), 5.0, b"other")?;
+            let old = SourceVersion::read(&root, &video)?;
+            mark_regenerated(&root, &path, 0, false)?;
+            assert!(a.read(item, &video)?.is_none());
+            assert!(!b.contains(item, &video));
+            assert!(a.contains(audio_item, &audio));
+            assert!(a.contains(other_item, &other_stream));
+            assert_eq!(
+                a.append_versioned(item, video.clone(), 5.0, b"old", &old).unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            a.append(item, video.clone(), 5.0, b"new")?;
+            drop(a);
+            drop(b);
+            let mut a = Pack::open(&root, first)?;
+            assert_eq!(a.read(item, &video)?, Some((5.0, b"new".to_vec())));
+            let mut b = Pack::open(&root, second)?;
+            assert!(b.read(item, &video)?.is_none());
+            drop(a);
+            drop(b);
+            let entries = [TransferEntry { source: item, destination: item, selection: video.clone() }];
+            assert_eq!(transfer_entries(&root, first, second, &entries)?, 1);
+            let mut b = Pack::open(&root, second)?;
+            assert_eq!(b.read(item, &video)?, Some((5.0, b"new".to_vec())));
+            mark_regenerated(&root, &path, 0, true)?;
+            let mut a = Pack::open(&root, first)?;
+            assert!(a.read_waveform(audio_item, &audio)?.is_none());
+            assert!(a.contains(item, &video));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
 
     #[test]
     fn audio_payload_roundtrip() -> io::Result<()> {

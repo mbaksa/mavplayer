@@ -33,6 +33,7 @@ pub enum Dialog {
     EditPlaylistItemTitle(u64),
     DuplicatePlaylist,
     DeletePlaylist,
+    RecycleBin,
     OpenDisc,
     JumpTo,
     About,
@@ -86,6 +87,11 @@ impl PlayerView {
         self.modal_scroll.set_offset(gpui::Point::default());
         self.options_scroll.set_offset(gpui::Point::default());
         match d {
+            Dialog::RecycleBin => {
+                self.trash_message = None;
+                self.expire_trash_records(cx);
+                window.focus(&self.focus);
+            }
             Dialog::OpenUrl => {
                 let input = self.input("url", "https://… or a file path", window, cx);
                 let clip =
@@ -1212,6 +1218,197 @@ impl PlayerView {
 
     // ───────────────────────── dialogs ─────────────────────────
 
+    fn recycle_bin_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::playlist::collections::trash::TrashContent;
+        let t = self.theme;
+        let writable = self.playlist_library.writable;
+        let destinations = self.playlist_library.playlist_summary_headers(false);
+        let mut body = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(format!("Collection: {}", self.playlist_library.collection_label()))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_dim)
+                    .child("Deleted playlists and media items. Restoring does not modify media files."),
+            );
+        if let Some(message) = &self.trash_message {
+            body = body.child(div().text_size(px(13.)).child(message.clone()));
+        }
+        let mut retention = div().flex().items_center().gap_2().child("Keep deleted items:");
+        for (days, label) in [(0u32, "Forever"), (30, "30 days"), (90, "90 days")] {
+            retention = retention.child(self.text_button(
+                SharedString::from(format!("trash-retention-{days}")),
+                label,
+                self.settings.trash_retention_days == days,
+                move |this, _, _, cx| {
+                    this.settings.trash_retention_days = days;
+                    this.settings.save();
+                    this.trash_purge_confirmation = None;
+                    this.trash_message = Some(
+                        "Retention updated. Expired deletions are removed the next time Recycle Bin opens.".into(),
+                    );
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        body = body.child(retention).child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.text_dim)
+                .child("Expiration runs when Recycle Bin opens. Media files are never deleted."),
+        );
+        if self.trash_records.is_empty() {
+            body = body.child(div().text_color(t.text_dim).child("No deleted items available."));
+        }
+        for record in &self.trash_records {
+            let deletion = record.id;
+            let before = record.playlist();
+            let mut group = div().border_1().border_color(t.border).rounded(px(7.)).p_2().flex().flex_col().gap_2();
+            let whole = matches!(&record.content, TrashContent::Playlist { .. });
+            let count = match &record.content {
+                TrashContent::Playlist { .. } => before.entries.len(),
+                TrashContent::Items { removed, .. } => removed.len(),
+            };
+            let mut header = div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(format!(
+                "{} — {} {}",
+                before.name,
+                count,
+                if whole { "items (deleted playlist)" } else { "deleted items" }
+            )));
+            let original_available = self.playlist_library.playlist_index(before.id).is_some();
+            if writable && whole && !self.playlist_library.valid_name(&before.name, false) {
+                let name = self.playlist_library.suggested_name(&before.name);
+                let label = format!("Restore as {name}");
+                group = group.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_dim)
+                        .child("The original playlist name is already in use."),
+                );
+                group = group.child(self.text_button(
+                    SharedString::from(format!("trash-restore-as-{deletion}")),
+                    label,
+                    false,
+                    move |this, _, _, cx| {
+                        this.restore_trash_record_as(deletion, None, None, true, Some(name.clone()), cx)
+                    },
+                    cx,
+                ));
+            } else if writable && (whole || original_available) {
+                header = header.child(self.text_button(
+                    SharedString::from(format!("trash-restore-{deletion}")),
+                    if whole { "Restore playlist" } else { "Restore all" },
+                    false,
+                    move |this, _, _, cx| this.restore_trash_record(deletion, None, None, whole, cx),
+                    cx,
+                ));
+            }
+            if writable && !whole {
+                let mut options = vec![("Restore all to another playlist…".to_owned(), None)];
+                options.extend(destinations.iter().filter(|p| p.id != before.id).map(|p| (p.name.clone(), Some(p.id))));
+                if options.len() > 1 {
+                    group = group.child(self.choice(
+                        &format!("trash-alt-{deletion}"),
+                        options,
+                        None,
+                        move |this, target, cx| {
+                            if let Some(target) = target {
+                                this.restore_trash_record(deletion, None, Some(target), false, cx);
+                            }
+                        },
+                        cx,
+                    ));
+                }
+            }
+            if writable {
+                let confirming = self.trash_purge_confirmation == Some(deletion);
+                header = header.child(self.text_button(
+                    SharedString::from(format!("trash-purge-{deletion}")),
+                    if confirming { "Confirm permanent removal" } else { "Delete permanently" },
+                    false,
+                    move |this, _, _, cx| this.purge_trash_record(deletion, cx),
+                    cx,
+                ));
+                if confirming {
+                    header = header.child(self.text_button(
+                        SharedString::from(format!("trash-cancel-{deletion}")),
+                        "Cancel",
+                        false,
+                        |this, _, _, cx| {
+                            this.trash_purge_confirmation = None;
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+            }
+            group = group.child(header);
+            if let TrashContent::Items { removed, .. } = &record.content {
+                for entry in before.entries.iter().filter(|entry| removed.contains(&entry.id)) {
+                    let id = entry.id;
+                    let name = entry.custom_title.clone().unwrap_or_else(|| entry.source.display_name());
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).child(name));
+                    if writable && original_available {
+                        row = row.child(self.text_button(
+                            SharedString::from(format!("trash-item-{deletion}-{id:?}")),
+                            "Restore",
+                            false,
+                            move |this, _, _, cx| this.restore_trash_record(deletion, Some(id), None, false, cx),
+                            cx,
+                        ));
+                    }
+                    if writable {
+                        let mut options = vec![("Restore to…".to_owned(), None)];
+                        options.extend(
+                            destinations.iter().filter(|p| p.id != before.id).map(|p| (p.name.clone(), Some(p.id))),
+                        );
+                        if options.len() > 1 {
+                            row = row.child(self.choice(
+                                &format!("trash-item-alt-{deletion}-{id:?}"),
+                                options,
+                                None,
+                                move |this, target, cx| {
+                                    if let Some(target) = target {
+                                        this.restore_trash_record(deletion, Some(id), Some(target), false, cx);
+                                    }
+                                },
+                                cx,
+                            ));
+                        }
+                    }
+                    group = group.child(row);
+                }
+            }
+            body = body.child(group);
+        }
+        let footer = div()
+            .flex()
+            .gap_2()
+            .child(self.text_button(
+                "trash-refresh",
+                "Refresh",
+                false,
+                |this, _, _, cx| {
+                    this.trash_message = None;
+                    this.trash_purge_confirmation = None;
+                    this.refresh_trash_records(cx);
+                },
+                cx,
+            ))
+            .child(self.text_button("trash-close", "Close", true, |this, _, w, cx| this.close_dialog(w, cx), cx))
+            .into_any_element();
+        self.modal("Recycle Bin", 720., body.into_any_element(), Some(footer), cx)
+    }
+
     pub fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dialog?;
         // Keep text input colours in sync with the theme.
@@ -1223,6 +1420,7 @@ impl PlayerView {
             Dialog::Settings(tab) => self.settings_dialog(tab, cx),
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
             Dialog::MediaInfo => self.media_info_dialog(cx),
+            Dialog::RecycleBin => self.recycle_bin_dialog(cx),
             Dialog::OpenUrl => {
                 let body = div()
                     .p_4()

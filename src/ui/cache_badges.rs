@@ -9,7 +9,7 @@ use crate::playlist::{
     PlaylistItem,
     collections::{
         PlaylistId, PlaylistItemId,
-        thumbnail_cache::{Pack, Selection},
+        thumbnail_cache::{Pack, Selection, SourceVersion},
     },
 };
 use gpui::{Bounds, Hsla, ImageId, Pixels};
@@ -127,6 +127,7 @@ fn load_audio(
     }
     let mut pack =
         slot.as_mut().filter(|(dir, id, _)| Some(*id) == playlist && dir == &entry.directory).map(|(_, _, p)| p);
+    let version = pack.as_ref().and_then(|_| SourceVersion::read(&entry.directory, &selection).ok());
     let cached = pack.as_deref_mut().and_then(|p| match p.read_waveform(entry.persistent_id, &selection) {
         Ok(value) => value,
         Err(err) => {
@@ -164,9 +165,11 @@ fn load_audio(
     let mask = expand_bits(&bits);
     match encode_mask(&peaks) {
         Ok(png) => {
-            if let Some(p) = pack {
+            if let (Some(p), Some(version)) = (pack, version) {
                 if cached.as_ref().is_none_or(|(old_png, old)| old != &peaks || decode_mask(old_png).is_err()) {
-                    if let Err(err) = p.append_waveform(entry.persistent_id, selection, &png, &peaks) {
+                    if let Err(err) =
+                        p.append_waveform_versioned(entry.persistent_id, selection, &png, &peaks, &version)
+                    {
                         log::debug!("playlist waveform append {:?}: {err}", entry.path);
                     }
                 }
@@ -196,6 +199,9 @@ fn populate_audio(entry: &Entry, playlist: PlaylistId, shared: &SharedPack) {
             return;
         }
     }
+    let Ok(version) = SourceVersion::read(&entry.directory, &selection) else {
+        return;
+    };
     let Ok(peaks) = waveform::load_cached(&entry.path, stream, &entry.directory) else {
         return;
     };
@@ -206,7 +212,7 @@ fn populate_audio(entry: &Entry, playlist: PlaylistId, shared: &SharedPack) {
     // The active pack may have changed while reading the source cache.
     if let Some((_, _, pack)) = slot.as_mut().filter(|(dir, id, _)| dir == &entry.directory && *id == playlist) {
         if !pack.contains(entry.persistent_id, &selection) {
-            if let Err(err) = pack.append_waveform(entry.persistent_id, selection, &png, &peaks) {
+            if let Err(err) = pack.append_waveform_versioned(entry.persistent_id, selection, &png, &peaks, &version) {
                 log::debug!("background playlist waveform append {:?}: {err}", entry.path);
             }
         }
@@ -389,6 +395,33 @@ impl CacheBadges {
     pub(super) fn take_retired_images(&mut self) -> Vec<ImageId> {
         std::mem::take(&mut self.retired)
     }
+    /// Discard stale images and outstanding results after local generation.
+    pub(super) fn invalidate_media(&mut self, path: &std::path::Path) {
+        self.worker = None;
+        self.values.retain(|_, (entry, _)| entry.path.as_path() != path);
+        let retired = &mut self.retired;
+        self.waveforms.retain(|_, (entry, _, _, _, preview)| {
+            if entry.path.as_path() != path {
+                return true;
+            }
+            if let Some((_, image)) = preview {
+                retired.push(image.image.id);
+            }
+            false
+        });
+        self.invalidate();
+    }
+    pub(super) fn invalidate_read_cache(&mut self) {
+        self.worker = None;
+        self.values.clear();
+        for (_, (_, _, _, _, preview)) in self.waveforms.drain() {
+            if let Some((_, image)) = preview {
+                self.retired.push(image.image.id);
+            }
+        }
+        self.invalidate();
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
         self.refresh = true;
@@ -547,6 +580,38 @@ mod tests {
         badges.invalidate();
         assert!(badges.needs_background(Some(id), 21, dir.clone()));
         assert!(!badges.needs_background(None, 21, dir));
+    }
+
+    #[test]
+    fn generation_invalidation_discards_only_affected_media() {
+        let mut badges = CacheBadges::default();
+        let entry = |id, name: &str| Entry {
+            id,
+            persistent_id: PlaylistItemId::new(),
+            path: PathBuf::from(name),
+            video: None,
+            audio: Some(0),
+            audio_only: true,
+            directory: PathBuf::from("cache"),
+        };
+        let a = entry(1, "a.mp3");
+        let b = entry(2, "b.mp3");
+        let status = Availability { video: false, audio: true };
+        for entry in [&a, &b] {
+            badges.values.insert(entry.id, (entry.clone(), status));
+            badges
+                .waveforms
+                .insert(entry.id, (entry.clone(), Arc::new(vec![[0, 0]]), image::GrayImage::new(1, 1), false, None));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        badges.worker = Some(rx);
+        badges.invalidate_media(&a.path);
+        assert!(!badges.values.contains_key(&a.id));
+        assert!(!badges.waveforms.contains_key(&a.id));
+        assert_eq!(badges.get(&b), status);
+        assert!(badges.waveforms.contains_key(&b.id));
+        assert!(badges.dirty && badges.refresh);
+        assert!(tx.send((a, status, None)).is_err());
     }
 
     #[test]

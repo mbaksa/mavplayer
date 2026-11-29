@@ -52,6 +52,66 @@ impl Key {
     }
 }
 
+/// A persistent generation token, independent of cache last-use timestamps.
+/// Separate video/audio streams so regenerating one does not invalidate another.
+fn generation_file(directory: &Path, path: &Path, stream: usize, audio: bool) -> anyhow::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    let bytes = serde_json::to_vec(&(canonical, stream, audio))?;
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    Ok(directory.join("generation-v1").join(format!("{hash:016x}.rev")))
+}
+
+pub(crate) fn generation_token(
+    directory: &Path,
+    path: &Path,
+    stream: usize,
+    audio: bool,
+) -> anyhow::Result<Option<uuid::Uuid>> {
+    let file = generation_file(directory, path, stream, audio)?;
+    match fs::read_to_string(file) {
+        Ok(value) => Ok(Some(uuid::Uuid::parse_str(&value)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// A single notification token for all streams in this cache directory.
+/// Individual generation tokens remain the authority for disk record validity.
+pub(crate) fn generation_epoch(directory: &Path) -> anyhow::Result<Option<uuid::Uuid>> {
+    match fs::read_to_string(directory.join("generation-v1").join("epoch")) {
+        Ok(value) => Ok(Some(uuid::Uuid::parse_str(&value)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn mark_regenerated(directory: &Path, path: &Path, stream: usize, audio: bool) -> anyhow::Result<()> {
+    let file = generation_file(directory, path, stream, audio)?;
+    write_generation_token(&file)?;
+    // Publish only after the per-stream revision is visible. Concurrent publishers
+    // use distinct tokens; observers need only detect that the value changed.
+    write_generation_token(&directory.join("generation-v1").join("epoch"))
+}
+
+fn write_generation_token(file: &Path) -> anyhow::Result<()> {
+    let parent = file.parent().context("invalid generation path")?;
+    create_private_dir(parent)?;
+    let token = uuid::Uuid::new_v4();
+    let temp = parent.join(format!(".tmp-{token}"));
+    let result = (|| -> anyhow::Result<()> {
+        let mut handle = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        handle.write_all(token.to_string().as_bytes())?;
+        handle.flush()?;
+        drop(handle);
+        fs::rename(&temp, file)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 pub struct GenerationControl<'a> {
     pub stop: &'a AtomicBool,
     pub generating: &'a AtomicBool,
@@ -95,8 +155,14 @@ pub fn load_or_generate(
         anyhow::ensure!(Key::new(path, spec).ok().as_ref() == Some(key), "source changed during thumbnail generation");
         let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::cancelled(stop)?;
-        if let Err(err) = key.file(directory).and_then(|file| save(&file, key, &thumbnails, stop)) {
-            log::debug!("thumbnail cache: {err}");
+        match key.file(directory).and_then(|file| save(&file, key, &thumbnails, stop)) {
+            Ok(()) if force => {
+                if let Err(err) = mark_regenerated(directory, &key.path, spec.stream, false) {
+                    log::warn!("thumbnail generation marker: {err}");
+                }
+            }
+            Ok(()) => {}
+            Err(err) => log::debug!("thumbnail cache: {err}"),
         }
     }
     super::cancelled(stop)?;
@@ -436,6 +502,28 @@ pub fn maintain(policy: &Policy, clear: bool) -> anyhow::Result<Stats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_epoch_changes_across_streams() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("mavplayer-epoch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let result = (|| -> anyhow::Result<()> {
+            let source = root.join("media.mp4");
+            fs::write(&source, b"media")?;
+            assert_eq!(generation_epoch(&root)?, None);
+            mark_regenerated(&root, &source, 0, false)?;
+            let first = generation_epoch(&root)?;
+            assert!(first.is_some());
+            let video = generation_token(&root, &source, 0, false)?;
+            mark_regenerated(&root, &source, 1, true)?;
+            assert_ne!(generation_epoch(&root)?, first);
+            assert_eq!(generation_token(&root, &source, 0, false)?, video);
+            assert!(generation_token(&root, &source, 1, true)?.is_some());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
 
     #[test]
     fn cache_only_lookup_selects_representative_and_rejects_changed_source() -> anyhow::Result<()> {

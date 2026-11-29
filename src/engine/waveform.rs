@@ -71,8 +71,14 @@ pub fn load_or_generate(
     let peaks = generate(path, cfg, stream, stop, progress)?;
     cancelled(stop)?;
     anyhow::ensure!(Key::new(path, stream)? == key, "audio source changed during generation");
-    if let Err(err) = save(&file, &key, &peaks, stop) {
-        log::debug!("waveform cache: {err}");
+    match save(&file, &key, &peaks, stop) {
+        Ok(()) if force => {
+            if let Err(err) = super::thumbnails::cache::mark_regenerated(directory, &key.path, stream, true) {
+                log::warn!("waveform generation marker: {err}");
+            }
+        }
+        Ok(()) => {}
+        Err(err) => log::debug!("waveform cache: {err}"),
     }
     cancelled(stop)?;
     anyhow::ensure!(Key::new(path, stream)? == key, "audio source changed during generation");
