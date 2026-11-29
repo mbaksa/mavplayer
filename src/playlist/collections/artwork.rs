@@ -36,6 +36,10 @@ impl<'de> Deserialize<'de> for PlaylistArtwork {
 }
 
 impl PlaylistArtwork {
+    pub(crate) fn history_payload_bytes(&self) -> usize {
+        self.0.len()
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.0.is_empty() || self.0.len() > MAX_ENCODED_BYTES {
             return Err("Invalid playlist thumbnail size");

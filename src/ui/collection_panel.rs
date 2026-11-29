@@ -470,6 +470,7 @@ impl PlayerView {
         let name = self.playlist_library.playlist_browse_name(id).unwrap_or("this playlist").to_owned();
         match self.playlist_library.reorder_playlist(id, to) {
             Ok(true) => {
+                self.enforce_history_budget();
                 // All summary and artwork entries are keyed by persistent ID.
                 // Preserve them and the selected/browsed playlist on reorder.
                 self.collection_panel.headers = self.playlist_library.playlist_summary_headers(false);
@@ -481,6 +482,37 @@ impl PlayerView {
             Err(err) => {
                 log::warn!("Could not reorder playlist {id}: {err}");
                 self.osd(format!("Could not change the order of \"{name}\" — {err}."), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn replay_collection_order(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if !self.collection_can_reorder(cx) {
+            self.osd("Unlock playlist order and use unfiltered manual sorting to change the order", cx);
+            return;
+        }
+        match self.playlist_library.replay_collection_order(redo) {
+            Ok(Some(id)) => {
+                self.enforce_history_budget();
+                self.stop_playlist_pan();
+                self.collection_panel.clear_scrub();
+                self.collection_panel.clear_order_drag();
+                self.collection_panel.headers = self.playlist_library.playlist_summary_headers(false);
+                if let Some(selected) = self.collection_panel.selected
+                    && let Some(index) = self.playlist_library.playlist_index(selected)
+                {
+                    self.collection_panel.scroll.scroll_to_item(index, gpui::ScrollStrategy::Bottom);
+                }
+                let name = self.playlist_library.playlist_browse_name(id).unwrap_or("playlist");
+                self.osd(format!("{} order change for \"{name}\"", if redo { "Redo" } else { "Undo" }), cx);
+            }
+            Ok(None) => self.osd(
+                if redo { "Nothing to redo in collection order" } else { "Nothing to undo in collection order" },
+                cx,
+            ),
+            Err(err) => {
+                self.osd(format!("Could not {} collection order — {err}", if redo { "redo" } else { "undo" }), cx)
             }
         }
         cx.notify();

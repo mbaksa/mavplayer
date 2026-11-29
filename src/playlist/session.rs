@@ -29,6 +29,19 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn history_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.sources.capacity() * size_of::<MediaSource>()
+            + self.sources.iter().map(super::history_source_bytes).sum::<usize>()
+            + self.ids.capacity() * size_of::<PlaylistItemId>()
+            // Approximate BTreeMap node overhead conservatively per entry.
+            + self.custom_titles.iter().map(|(_, title)| {
+                size_of::<(usize, String)>() + 64 + title.capacity()
+            }).sum::<usize>()
+            + self.thumbnail_selections.len() * (size_of::<(usize, ThumbnailSelection)>() + 64)
+            + self.artwork.as_ref().map_or(0, |art| art.history_payload_bytes())
+    }
+
     fn normalize(&mut self) {
         let len = self.sources.len();
         debug_assert_eq!(self.ids.len(), len);
@@ -114,6 +127,54 @@ impl Snapshot {
             }
         }
         *self = next;
+    }
+
+    fn entry_at(&self, index: usize) -> PlaylistEntry {
+        PlaylistEntry {
+            id: self.ids[index],
+            source: self.sources[index].clone(),
+            custom_title: self.custom_titles.get(&index).cloned(),
+            thumbnail_selection: self.thumbnail_selections.get(&index).copied(),
+        }
+    }
+
+    /// Merge only the restored entries into the working copy. Surviving draft
+    /// entries keep their order and metadata, including draft-only entries.
+    fn with_restored_entries(&self, saved: &Self, selected: &[PlaylistItemId]) -> io::Result<Self> {
+        if self.ids.iter().any(|id| selected.contains(id)) {
+            return Err(io::Error::other("A restored item already exists in the unsaved playlist"));
+        }
+        let current = self.current.and_then(|i| self.ids.get(i)).copied();
+        let mut entries: Vec<_> = (0..self.ids.len()).map(|i| self.entry_at(i)).collect();
+        for (index, id) in saved.ids.iter().enumerate() {
+            if !selected.contains(id) {
+                continue;
+            }
+            let previous =
+                saved.ids[..index].iter().rev().find_map(|id| entries.iter().position(|entry| entry.id == *id));
+            let following =
+                saved.ids[index + 1..].iter().find_map(|id| entries.iter().position(|entry| entry.id == *id));
+            let at = previous.map(|i| i + 1).or(following).unwrap_or(index.min(entries.len()));
+            entries.insert(at, saved.entry_at(index));
+        }
+        let mut next = Self { artwork: self.artwork.clone(), ..Self::default() };
+        next.append_entries(&entries);
+        next.current = current.and_then(|id| next.ids.iter().position(|candidate| *candidate == id));
+        next.position = next.current.and(self.position);
+        Ok(next)
+    }
+
+    fn check_restore_removal(&self, saved: &Self, ids: &[PlaylistItemId]) -> io::Result<()> {
+        for id in ids {
+            let draft = self.ids.iter().position(|candidate| candidate == id);
+            let stored = saved.ids.iter().position(|candidate| candidate == id);
+            if !matches!((draft, stored), (Some(a), Some(b)) if self.entry_at(a) == saved.entry_at(b)) {
+                return Err(io::Error::other(
+                    "A restored item has unsaved changes; save or revert those changes first",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn needs_autosave(&self, saved: &Self) -> bool {
@@ -274,7 +335,17 @@ pub(crate) enum RestoreOutcome {
     Queued(uuid::Uuid),
 }
 
+struct CollectionOrderCommand {
+    id: PlaylistId,
+    from: usize,
+    to: usize,
+    before: Vec<PlaylistId>,
+    after: Vec<PlaylistId>,
+}
+
 pub(crate) struct Library {
+    collection_order_undo: std::collections::VecDeque<CollectionOrderCommand>,
+    collection_order_redo: std::collections::VecDeque<CollectionOrderCommand>,
     storage: Option<CollectionStorage>,
     collection_label: String,
     temporary: bool,
@@ -288,6 +359,8 @@ pub(crate) struct Library {
 impl Library {
     fn empty(writable: bool) -> Self {
         Self {
+            collection_order_undo: Default::default(),
+            collection_order_redo: Default::default(),
             storage: None,
             collection_label: "Temporary collection (memory only)".into(),
             temporary: false,
@@ -555,6 +628,8 @@ impl Library {
         let collection_label =
             if read_only { format!("Read-only: {}", collection.name) } else { collection.name.clone() };
         Ok(Self {
+            collection_order_undo: Default::default(),
+            collection_order_redo: Default::default(),
             storage: lock.map(|lock| CollectionStorage {
                 paths,
                 collection,
@@ -753,6 +828,95 @@ impl Library {
     /// Change the order of already stored playlists without saving their drafts
     /// or switching the currently playing workspace. `to` is the final index.
     pub(crate) fn reorder_playlist(&mut self, id: PlaylistId, to: usize) -> io::Result<bool> {
+        let from = self.playlist_index(id).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
+        let before: Vec<_> = self.slots.iter().map(|slot| slot.id).collect();
+        if !self.write_playlist_order(id, to)? {
+            return Ok(false);
+        }
+        self.collection_order_redo.clear();
+        if before.len() > 4096 {
+            self.collection_order_undo.clear();
+            return Ok(true);
+        }
+        if self.collection_order_undo.back().is_some_and(|entry| entry.after != before) {
+            self.collection_order_undo.clear();
+        }
+        if self.collection_order_undo.len() == 32 {
+            self.collection_order_undo.pop_front();
+        }
+        self.collection_order_undo.push_back(CollectionOrderCommand {
+            id,
+            from,
+            to,
+            before,
+            after: self.slots.iter().map(|slot| slot.id).collect(),
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn collection_history_bytes(&self) -> usize {
+        use std::mem::size_of;
+        (self.collection_order_undo.capacity() + self.collection_order_redo.capacity())
+            * size_of::<CollectionOrderCommand>()
+            + self
+                .collection_order_undo
+                .iter()
+                .chain(self.collection_order_redo.iter())
+                .map(|entry| (entry.before.capacity() + entry.after.capacity()) * size_of::<PlaylistId>())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn trim_collection_history_to(&mut self, budget: usize) {
+        if self.collection_history_bytes() <= budget {
+            return;
+        }
+        self.collection_order_undo.shrink_to_fit();
+        self.collection_order_redo.shrink_to_fit();
+        while self.collection_history_bytes() > budget {
+            if self.collection_order_redo.len() > self.collection_order_undo.len()
+                || self.collection_order_undo.is_empty()
+            {
+                if self.collection_order_redo.is_empty() {
+                    break;
+                }
+                self.collection_order_redo.pop_front();
+                self.collection_order_redo.shrink_to_fit();
+            } else {
+                self.collection_order_undo.pop_front();
+                self.collection_order_undo.shrink_to_fit();
+            }
+        }
+    }
+
+    pub(crate) fn replay_collection_order(&mut self, redo: bool) -> io::Result<Option<PlaylistId>> {
+        let history = if redo { &self.collection_order_redo } else { &self.collection_order_undo };
+        let Some(entry) = history.back() else { return Ok(None) };
+        let expected = if redo { &entry.before } else { &entry.after };
+        if !self.slots.iter().map(|slot| slot.id).eq(expected.iter().copied()) {
+            if redo {
+                self.collection_order_redo = Default::default();
+            } else {
+                self.collection_order_undo = Default::default();
+            }
+            return Err(io::Error::other(
+                "The collection membership or order has changed; this history is no longer available",
+            ));
+        }
+        let id = entry.id;
+        let to = if redo { entry.to } else { entry.from };
+        if !self.write_playlist_order(id, to)? {
+            return Err(io::Error::other("The playlist order has not changed"));
+        }
+        let (source, target) = if redo {
+            (&mut self.collection_order_redo, &mut self.collection_order_undo)
+        } else {
+            (&mut self.collection_order_undo, &mut self.collection_order_redo)
+        };
+        target.push_back(source.pop_back().expect("Order history was checked before writing"));
+        Ok(Some(id))
+    }
+
+    fn write_playlist_order(&mut self, id: PlaylistId, to: usize) -> io::Result<bool> {
         if !self.writable {
             return Err(io::Error::other("This collection is open for viewing only"));
         }
@@ -809,6 +973,10 @@ impl Library {
 
     pub(crate) fn playlist_browse_snapshot(&self, id: PlaylistId) -> Option<&Snapshot> {
         self.slots.get(self.playlist_index(id)?).map(Slot::snapshot)
+    }
+
+    pub(crate) fn playlist_saved_order(&self, id: PlaylistId) -> Option<&[PlaylistItemId]> {
+        Some(&self.slots.get(self.playlist_index(id)?)?.saved.ids)
     }
 
     pub(crate) fn playlist_browse_name(&self, id: PlaylistId) -> Option<&str> {
@@ -1079,8 +1247,56 @@ impl Library {
         slot.draft = Some(snapshot);
     }
 
+    /// Addition history is not a user deletion and must never create Trash.
+    pub(crate) fn replay_addition(
+        &mut self,
+        before: Snapshot,
+        after: Snapshot,
+        ids: &[PlaylistItemId],
+    ) -> io::Result<()> {
+        self.replay_local_edit(before, after, Some(ids))
+    }
+
+    /// Persist local history edits before the runtime history is advanced.
+    /// A pure reorder affects the whole playlist; title edits and additions
+    /// identify their affected items. None of these operations creates Trash.
+    pub(crate) fn replay_local_edit(
+        &mut self,
+        before: Snapshot,
+        after: Snapshot,
+        ids: Option<&[PlaylistItemId]>,
+    ) -> io::Result<()> {
+        if !self.writable || self.storage.is_none() {
+            return Err(io::Error::other("This playlist is not writable"));
+        }
+        if !self.temporary {
+            self.check_move_source(self.slots[self.active].id, ids)?;
+        }
+        // Flush the current state first, using the existing conflict checks.
+        self.capture(before, true, false);
+        if let Err(err) = self.flush() {
+            self.writable = false;
+            return Err(io::Error::other(format!("{err}; reopen the collection before further changes")));
+        }
+        let previous_draft = self.snapshot().clone();
+        self.capture(after, true, false);
+        if let Err(err) = self.flush() {
+            // A pending manifest write may already have reached disk. Do not
+            // allow the unchanged runtime playlist to overwrite it. Keep the
+            // working view consistent with the still unchanged runtime list.
+            self.slots[self.active].draft = Some(previous_draft);
+            self.writable = false;
+            return Err(io::Error::other(format!("{err}; reopen the collection before further changes")));
+        }
+        Ok(())
+    }
+
     pub(crate) fn can_undo_draft_deletion(&self) -> bool {
         self.writable && !self.temporary && self.storage.is_some() && !self.autosave()
+    }
+
+    pub(crate) fn draft_history_context(&self) -> Option<&[PlaylistItemId]> {
+        self.can_undo_draft_deletion().then(|| self.slots[self.active].draft_deleted.as_slice())
     }
 
     pub(crate) fn undo_draft_deletion(&mut self, ids: &[PlaylistItemId]) -> io::Result<()> {
@@ -1111,8 +1327,8 @@ impl Library {
         ids: &[PlaylistItemId],
     ) -> io::Result<()> {
         use super::collections::trash::{TrashContent, TrashState, TrashStore};
-        if !self.can_undo_saved_deletion() {
-            return Err(io::Error::other("Autosave deletion undo is unavailable"));
+        if !self.can_track_saved_restore() {
+            return Err(io::Error::other("Saved deletion undo is unavailable"));
         }
         self.capture(snapshot, true, false);
         self.flush()?;
@@ -1127,7 +1343,8 @@ impl Library {
             return Err(io::Error::other("The original deletion is no longer available"));
         };
         if before.id != slot.id
-            || removed.len() != ids.len()
+            || ids.is_empty()
+            || (!record.is_draft_save() && removed.len() != ids.len())
             || !ids.iter().all(|id| removed.contains(id))
             || !before.entries.iter().filter(|entry| !removed.contains(&entry.id)).map(|entry| entry.id).eq(slot
                 .saved
@@ -1137,7 +1354,29 @@ impl Library {
         {
             return Err(io::Error::other("The original deletion or playlist order has changed"));
         }
-        self.trash_restore_selected_items(deletion, Some(ids), None).map(|_| ())
+        self.trash_restore_selected_items_impl(deletion, Some(ids), None).map(|_| ())
+    }
+
+    /// A redo of an already saved deletion is durable even with Autosave off.
+    pub(crate) fn redo_manual_saved_deletion(
+        &mut self,
+        snapshot: Snapshot,
+        ids: &[PlaylistItemId],
+    ) -> io::Result<Option<uuid::Uuid>> {
+        if !self.can_undo_draft_deletion() {
+            return Err(io::Error::other("Saved deletion redo is unavailable"));
+        }
+        let playlist = self.slots[self.active].id;
+        self.check_move_source(playlist, Some(ids))?;
+        if ids.is_empty() || !ids.iter().all(|id| snapshot.ids.contains(id)) {
+            return Err(io::Error::other("The deleted items have changed"));
+        }
+        snapshot.check_restore_removal(&self.slots[self.active].saved, ids).map_err(|_| {
+            io::Error::other("An item to be deleted has unsaved changes; save or revert those changes first")
+        })?;
+        self.capture(snapshot, true, false);
+        self.flush()?;
+        self.delete_saved_items_from(playlist, ids, None, true)
     }
 
     pub(crate) fn trash_delete_items_tracked(
@@ -1145,7 +1384,6 @@ impl Library {
         snapshot: Snapshot,
         ids: &[PlaylistItemId],
     ) -> io::Result<Option<uuid::Uuid>> {
-        use super::collections::trash::{TrashContent, TrashRecord, TrashStore};
         if !self.writable || self.temporary || self.storage.is_none() || ids.is_empty() {
             return Ok(None);
         }
@@ -1162,19 +1400,32 @@ impl Library {
         }
         self.capture(snapshot, true, false);
         self.flush()?;
+        self.delete_saved_items_from(playlist, ids, None, false)
+    }
+
+    fn delete_saved_items_from(
+        &mut self,
+        playlist: PlaylistId,
+        ids: &[PlaylistItemId],
+        origin: Option<super::collections::trash::RestoreOrigin>,
+        preserve_draft: bool,
+    ) -> io::Result<Option<uuid::Uuid>> {
+        use super::collections::trash::{TrashContent, TrashRecord, TrashStore};
+        let index = self.playlist_index(playlist).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
         let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
         let store = PlaylistStore::new(&storage.paths, storage.collection.id, playlist);
         let trash = TrashStore::new(&storage.paths, storage.collection.id);
-        let slot = &mut self.slots[self.active];
+        let slot = &mut self.slots[index];
         let mut loaded = store.load()?;
-        if !slot.stored.as_ref().is_some_and(|old| old.same_disk_version(&loaded)) {
+        if loaded.externally_edited || !slot.stored.as_ref().is_some_and(|old| old.same_disk_version(&loaded)) {
             return Err(io::Error::other("Playlist changed on disk; reload before deleting"));
         }
         trash.recover_items(&loaded.manifest)?;
-        let record = TrashRecord::new(
+        let mut record = TrashRecord::new(
             storage.collection.id,
             TrashContent::Items { before: loaded.manifest.clone(), removed: ids.to_vec() },
         )?;
+        record.restore_origin = origin;
         trash.prepare(&record)?;
         loaded.manifest.entries.retain(|entry| !ids.contains(&entry.id));
         if loaded.manifest.current.is_some_and(|id| ids.contains(&id)) {
@@ -1199,15 +1450,139 @@ impl Library {
             loaded = recovered;
         }
         let saved = Snapshot::from_manifest(&loaded.manifest);
-        slot.saved = saved.clone();
-        slot.draft = Some(saved);
+        let mut working = saved.clone();
+        if preserve_draft {
+            working = slot.snapshot().clone();
+            working.remove_entries(ids);
+        }
+        slot.saved = saved;
+        slot.draft = Some(working);
         slot.stored = Some(loaded);
+        slot.draft_deleted.retain(|id| !ids.contains(id));
         // The deletion is already durable. A failed Trash rename must not
         // cause the UI to resurrect the removed items on the next autosave.
         if let Err(err) = trash.commit(record.id) {
             log::warn!("Could not finalize trash record {}: {err}", record.id);
         }
         Ok(Some(record.id))
+    }
+
+    pub(crate) fn can_track_saved_restore(&self) -> bool {
+        self.writable && !self.temporary && self.storage.is_some()
+    }
+
+    pub(crate) fn can_track_inactive_restore(&self, destination: PlaylistId) -> bool {
+        self.can_track_saved_restore()
+            && self.active_playlist_id() != Some(destination)
+            && self.playlist_index(destination).is_some()
+    }
+
+    /// An explicit Restore is durable even with Autosave off. Do not route
+    /// its Undo through the ordinary draft-delete mechanism. Update the saved
+    /// version and the working copy independently.
+    pub(crate) fn replay_active_restore(
+        &mut self,
+        snapshot: Snapshot,
+        restore: &super::InactiveRestoreHistory,
+        redo: bool,
+    ) -> io::Result<Option<uuid::Uuid>> {
+        if !self.can_track_saved_restore() || self.active_playlist_id() != Some(restore.destination) {
+            return Err(io::Error::other("The destination playlist is no longer available for Undo/Redo"));
+        }
+        self.capture(snapshot, true, false);
+        if self.autosave() {
+            self.flush()?;
+        }
+        self.replay_saved_restore(restore, redo, true)
+    }
+
+    pub(crate) fn replay_inactive_restore(
+        &mut self,
+        restore: &super::InactiveRestoreHistory,
+        redo: bool,
+    ) -> io::Result<Option<uuid::Uuid>> {
+        if !self.can_track_inactive_restore(restore.destination) {
+            return Err(io::Error::other("The destination playlist is no longer available for Undo/Redo"));
+        }
+        self.replay_saved_restore(restore, redo, false)
+    }
+
+    fn replay_saved_restore(
+        &mut self,
+        restore: &super::InactiveRestoreHistory,
+        redo: bool,
+        active: bool,
+    ) -> io::Result<Option<uuid::Uuid>> {
+        use super::collections::trash::{TrashContent, TrashState, TrashStore};
+        let destination = restore.destination;
+        self.check_move_source(destination, None)?;
+        let index = self
+            .playlist_index(destination)
+            .ok_or_else(|| io::Error::other("The destination playlist is unavailable"))?;
+        let slot = &self.slots[index];
+        if slot.dirty || (slot.autosave && !slot.snapshot().same_contents(&slot.saved)) {
+            return Err(io::Error::other("The destination playlist has pending saved changes; save them first"));
+        }
+        let selected: std::collections::HashSet<_> = restore.ids.iter().copied().collect();
+        if selected.is_empty()
+            || selected.len() != restore.ids.len()
+            || !selected.iter().all(|id| restore.after.contains(id))
+        {
+            return Err(io::Error::other("Invalid restoration history"));
+        }
+        let before: Vec<_> = restore.after.iter().copied().filter(|id| !selected.contains(id)).collect();
+        let expected = if redo { &before } else { &restore.after };
+        if &slot.saved.ids != expected {
+            return Err(io::Error::other("The destination playlist order has changed"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let trash = TrashStore::new(&storage.paths, storage.collection.id);
+        let disk = PlaylistStore::new(&storage.paths, storage.collection.id, destination).load()?;
+        if disk.externally_edited || !slot.stored.as_ref().is_some_and(|old| old.same_disk_version(&disk)) {
+            return Err(io::Error::other("Playlist changed on disk; reload before Undo/Redo"));
+        }
+        if trash.pending_restores()?.iter().any(|(_, target)| *target == destination) {
+            return Err(io::Error::other("A previous restoration needs to finish first"));
+        }
+        trash.recover_items(&disk.manifest)?;
+        if trash
+            .list()?
+            .iter()
+            .any(|(state, record)| *state == TrashState::Prepared && record.playlist().id == destination)
+        {
+            return Err(io::Error::other("A previous deletion needs to finish first"));
+        }
+        if redo {
+            let deletion =
+                restore.deletion.ok_or_else(|| io::Error::other("The restoration undo record is unavailable"))?;
+            let record = trash.read(deletion, TrashState::Committed)?;
+            let TrashContent::Items { before: original, removed } = &record.content else {
+                return Err(io::Error::other("The restoration undo record has changed"));
+            };
+            // A linked ordinary Delete can replace the compensating record when
+            // replaying Delete -> Restore. Only the active, original destination
+            // may accept that exact ordinary record; all identity/order checks remain.
+            let origin_matches = record.restore_origin == Some(restore.origin)
+                || (active && restore.origin.playlist == destination && record.restore_origin.is_none());
+            if !origin_matches
+                || original.id != destination
+                || removed.len() != restore.ids.len()
+                || !restore.ids.iter().all(|id| removed.contains(id))
+                || !original.entries.iter().map(|entry| entry.id).eq(restore.after.iter().copied())
+            {
+                return Err(io::Error::other("The restoration undo record has changed"));
+            }
+            // Verify insertion would produce the original order before writing.
+            let next = record.restore_selected_into(&disk.manifest, &restore.ids)?;
+            if !next.entries.iter().map(|entry| entry.id).eq(restore.after.iter().copied()) {
+                return Err(io::Error::other("The restored item positions have changed"));
+            }
+            self.trash_restore_selected_items_impl(deletion, Some(&restore.ids), Some(destination))?;
+            Ok(None)
+        } else {
+            slot.snapshot().check_restore_removal(&slot.saved, &restore.ids)?;
+            self.delete_saved_items_from(destination, &restore.ids, Some(restore.origin), true)
+        }
     }
 
     pub(crate) fn trash_records(&self) -> io::Result<Vec<super::collections::trash::TrashRecord>> {
@@ -1245,19 +1620,20 @@ impl Library {
             .purge_selected(deletion, selected)
     }
 
-    pub(crate) fn trash_expire(&self, days: u32) -> io::Result<usize> {
+    pub(crate) fn trash_expire(&self, days: u32, removed: &mut Vec<uuid::Uuid>) -> io::Result<()> {
         if days == 0 || !self.writable || self.temporary {
-            return Ok(0);
+            return Ok(());
         }
         let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
         let store = super::collections::trash::TrashStore::new(&storage.paths, storage.collection.id);
         let now =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_secs();
         let ids = store.expired_ids(now, days)?;
-        for id in &ids {
-            store.purge(*id)?;
+        for id in ids {
+            store.purge(id)?;
+            removed.push(id);
         }
-        Ok(ids.len())
+        Ok(())
     }
 
     /// Restore a committed deletion to its original saved playlist. The caller
@@ -1268,6 +1644,15 @@ impl Library {
 
     /// Restore a subset, optionally appending to another playlist in this collection.
     pub(crate) fn trash_restore_selected_items(
+        &mut self,
+        deletion: uuid::Uuid,
+        selection: Option<&[PlaylistItemId]>,
+        destination: Option<PlaylistId>,
+    ) -> io::Result<usize> {
+        self.trash_restore_selected_items_impl(deletion, selection, destination)
+    }
+
+    fn trash_restore_selected_items_impl(
         &mut self,
         deletion: uuid::Uuid,
         selection: Option<&[PlaylistItemId]>,
@@ -1285,11 +1670,9 @@ impl Library {
         };
         let selected = selection.unwrap_or(removed);
         let destination = destination.unwrap_or(before.id);
-        if self
-            .slots
-            .iter()
-            .any(|slot| slot.id != destination && slot.snapshot().ids.iter().any(|id| selected.contains(id)))
-        {
+        if self.slots.iter().any(|slot| {
+            slot.id != destination && slot.saved.ids.iter().chain(&slot.snapshot().ids).any(|id| selected.contains(id))
+        }) {
             return Err(io::Error::other("A selected item already exists in another playlist"));
         }
         let index = self
@@ -1299,8 +1682,9 @@ impl Library {
             .ok_or_else(|| io::Error::other("The destination playlist is unavailable"))?;
         self.check_move_source(destination, None)?;
         let slot = &mut self.slots[index];
-        if slot.dirty || !slot.snapshot().same_contents(&slot.saved) {
-            return Err(io::Error::other("Save or discard playlist edits before restoring deleted items"));
+        // A manual-save draft is independent of the authoritative saved version.
+        if slot.dirty || (slot.autosave && !slot.snapshot().same_contents(&slot.saved)) {
+            return Err(io::Error::other("Save pending playlist changes before restoring deleted items"));
         }
         let store = PlaylistStore::new(&storage.paths, storage.collection.id, destination);
         let mut loaded = store.load()?;
@@ -1308,6 +1692,7 @@ impl Library {
             return Err(io::Error::other("Playlist changed on disk; reload before restoring"));
         }
         let next = record.restore_selected_into(&loaded.manifest, selected)?;
+        let working = slot.snapshot().with_restored_entries(&Snapshot::from_manifest(&next), selected)?;
         trash.prepare_selected_restore(&record, &loaded.manifest, &next, selected)?;
         loaded.manifest = next.clone();
         if let Err(err) = store.save(&mut loaded) {
@@ -1321,13 +1706,6 @@ impl Library {
             }
         }
         let mut saved = Snapshot::from_manifest(&loaded.manifest);
-        // Keep the live draft's playback position and current item, translated
-        // to the restored order, without persisting unrelated draft changes.
-        let draft = slot.snapshot();
-        let current = draft.current.and_then(|i| draft.ids.get(i));
-        let mut working = saved.clone();
-        working.current = current.and_then(|id| working.ids.iter().position(|candidate| candidate == id));
-        working.position = working.current.and(draft.position);
         saved.normalize();
         slot.saved = saved;
         slot.draft = Some(working);
@@ -1633,6 +2011,113 @@ impl Library {
         Ok(before.id)
     }
 
+    pub(crate) fn whole_restore_history(
+        &self,
+        id: PlaylistId,
+        deletion: uuid::Uuid,
+    ) -> Option<super::WholeRestoreHistory> {
+        let index = self.playlist_index(id)?;
+        let stored = self.slots[index].stored.as_ref()?;
+        Some(super::WholeRestoreHistory {
+            playlist: id,
+            name: stored.manifest.name.clone(),
+            revision: stored.manifest.revision,
+            index,
+            origin: super::collections::trash::RestoreOrigin { playlist: id, deletion },
+            deletion: None,
+        })
+    }
+
+    /// Compensate a whole-playlist restoration without switching the active
+    /// workspace or deleting the retained playlist files.
+    pub(crate) fn replay_whole_restore(
+        &mut self,
+        history: &super::WholeRestoreHistory,
+        redo: bool,
+    ) -> io::Result<Option<uuid::Uuid>> {
+        use super::collections::trash::{TrashContent, TrashRecord, TrashState, TrashStore};
+        if !self.can_track_saved_restore() {
+            return Err(io::Error::other("This collection cannot undo or redo playlist restoration"));
+        }
+        let id = history.playlist;
+        let active = self.active_playlist_id().ok_or_else(|| io::Error::other("The active playlist is missing"))?;
+        self.check_move_source(id, None)?;
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        if self.slots.iter().map(|slot| slot.id).collect::<Vec<_>>() != storage.collection.playlist_order
+            || Self::read_collection(&storage.paths, storage.collection.id)? != storage.collection
+            || storage.paths.index().with_file_name("playlist-move.pending.json").try_exists()?
+        {
+            return Err(io::Error::other("The collection changed or a playlist transfer needs to finish"));
+        }
+        let trash = TrashStore::new(&storage.paths, storage.collection.id);
+        if trash.has_pending_cross_restore()?
+            || !super::collections::trash::pending_queued_requests(&storage.paths, storage.collection.id)?.is_empty()
+            || trash.pending_restores()?.iter().any(|(_, target)| *target == id)
+            || trash.pending_playlist_restores()?.iter().any(|intent| intent.record.playlist().id == id)
+            || trash.list()?.iter().any(|(state, record)| *state == TrashState::Prepared && record.playlist().id == id)
+        {
+            return Err(io::Error::other("A previous deletion or restoration needs to finish first"));
+        }
+        if redo {
+            let deletion =
+                history.deletion.ok_or_else(|| io::Error::other("The restoration undo record is unavailable"))?;
+            let record = trash.read(deletion, TrashState::Committed)?;
+            let TrashContent::Playlist { before, original_index } = &record.content else {
+                return Err(io::Error::other("The restoration undo record has changed"));
+            };
+            if record.restore_origin != Some(history.origin)
+                || before.id != id
+                || before.revision != history.revision
+                || before.name != history.name
+                || *original_index != history.index
+                || history.index > self.slots.len()
+            {
+                return Err(io::Error::other("The restored playlist or its position has changed"));
+            }
+            self.trash_restore_playlist_as(deletion, None)?;
+            return Ok(None);
+        }
+        let index = self.playlist_index(id).ok_or_else(|| io::Error::other("The restored playlist is unavailable"))?;
+        if id == active || storage.collection.active_playlist == Some(id) || self.slots.len() <= 1 {
+            return Err(io::Error::other("The active or last playlist cannot be removed"));
+        }
+        let slot = &self.slots[index];
+        let loaded = PlaylistStore::new(&storage.paths, storage.collection.id, id).load()?;
+        if index != history.index
+            || slot.dirty
+            || slot.draft.is_some()
+            || !slot.draft_deleted.is_empty()
+            || loaded.externally_edited
+            || !slot.stored.as_ref().is_some_and(|old| old.same_disk_version(&loaded))
+            || loaded.manifest.revision != history.revision
+            || loaded.manifest.name != history.name
+        {
+            return Err(io::Error::other("The restored playlist has changed since restoration"));
+        }
+        let mut record = TrashRecord::new(
+            storage.collection.id,
+            TrashContent::Playlist { before: loaded.manifest, original_index: index },
+        )?;
+        record.restore_origin = Some(history.origin);
+        let mut updated = storage.collection.clone();
+        updated.playlist_order.remove(index);
+        updated.validate().map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec_pretty(&updated)?;
+        trash.prepare(&record)?;
+        if let Err(err) = write_atomic(&storage.paths.collection_manifest(updated.id), &bytes) {
+            self.writable = false;
+            return Err(err);
+        }
+        self.storage.as_mut().unwrap().collection = updated;
+        self.slots.remove(index);
+        self.active = self.playlist_index(active).expect("Undo preserves the active playlist");
+        if let Err(err) = trash.commit(record.id) {
+            self.writable = false;
+            log::warn!("Could not finalize playlist restoration undo {}: {err}", record.id);
+        }
+        Ok(Some(record.id))
+    }
+
     /// Restore the retained playlist pair without activating it or saving drafts.
     pub(crate) fn trash_restore_playlist(&mut self, deletion: uuid::Uuid) -> io::Result<PlaylistId> {
         self.trash_restore_playlist_as(deletion, None)
@@ -1774,6 +2259,36 @@ impl Library {
             self.slots[self.active].autosave = enabled;
             self.slots[self.active].dirty = true;
             self.dirty = true;
+        }
+    }
+
+    /// Enabling Autosave is a Save boundary, including the Trash receipt for
+    /// explicitly deleted draft items. Disabling it retains the saved state.
+    pub(crate) fn change_autosave(
+        &mut self,
+        snapshot: Snapshot,
+        enabled: bool,
+    ) -> io::Result<Option<super::collections::trash::TrashRecord>> {
+        if !self.writable {
+            return Err(io::Error::other("This playlist is open for viewing only"));
+        }
+        if self.autosave() == enabled {
+            return Ok(None);
+        }
+        if !enabled {
+            // Capture the last autosaved state before turning Autosave off.
+            self.capture(snapshot.clone(), true, false);
+        }
+        self.set_autosave(enabled);
+        self.capture(snapshot, true, false);
+        match self.flush_with_draft_deletion() {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                // The playlist or Trash intent may already be durable. Do not
+                // roll back in memory or allow further writes over recovery.
+                self.writable = false;
+                Err(io::Error::other(format!("{err}; reopen the collection before further changes")))
+            }
         }
     }
 
@@ -1931,6 +2446,16 @@ impl Library {
         self.dirty = true;
         self.flush()?;
         Ok(copies.len())
+    }
+
+    pub(crate) fn check_title_edit(&self, id: PlaylistItemId) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::other("This playlist is read-only"));
+        }
+        if self.temporary {
+            return Ok(());
+        }
+        self.check_move_source(self.slots[self.active].id, Some(&[id]))
     }
 
     fn check_move_source(&self, playlist: PlaylistId, selected: Option<&[PlaylistItemId]>) -> io::Result<()> {
@@ -3232,6 +3757,76 @@ impl Library {
         Ok(name)
     }
 
+    /// Persist only the playlist name, leaving saved content and its draft alone.
+    pub(crate) fn rename_active_recorded(&mut self, expected: &str, name: &str) -> io::Result<bool> {
+        if !self.writable || self.name() != expected || !self.valid_name(name, true) {
+            return Err(io::Error::other("The playlist name changed, is unavailable or is already in use"));
+        }
+        let name = name.trim();
+        if name == expected {
+            return Ok(false);
+        }
+        let id = self.slots[self.active].id;
+        if !self.temporary && self.storage.is_some() {
+            self.check_move_source(id, None)?;
+            use super::collections::trash::{TrashState, TrashStore};
+            let storage = self.storage.as_ref().unwrap();
+            let trash = TrashStore::new(&storage.paths, storage.collection.id);
+            if storage.paths.index().with_file_name("playlist-move.pending.json").try_exists()?
+                || trash.has_pending_cross_restore()?
+                || trash.pending_restores()?.iter().any(|(_, target)| *target == id)
+                || trash.pending_playlist_restores()?.iter().any(|intent| intent.record.playlist().id == id)
+                || trash
+                    .list()?
+                    .iter()
+                    .any(|(state, record)| *state == TrashState::Prepared && record.playlist().id == id)
+            {
+                return Err(io::Error::other("A previous deletion or restoration needs to finish first"));
+            }
+        }
+        // New workspaces need their initial manifest before a name-only update.
+        if self.slots[self.active].stored.is_none() {
+            if self.storage.is_none() {
+                self.rename(name.to_owned());
+                return Ok(true);
+            }
+            self.slots[self.active].dirty = true;
+            self.dirty = true;
+            self.flush()?;
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let slot = &mut self.slots[self.active];
+        let store = PlaylistStore::new(&storage.paths, storage.collection.id, id);
+        let mut disk = store.load()?;
+        if disk.externally_edited
+            || disk.manifest.name != expected
+            || !slot.stored.as_ref().is_some_and(|old| old.same_disk_version(&disk))
+        {
+            return Err(io::Error::other("The playlist changed on disk; reload before renaming"));
+        }
+        disk.manifest.name = name.to_owned();
+        if let Err(err) = store.save(&mut disk) {
+            // Resolve an interrupted name-only commit before updating history.
+            let mut intended = disk.manifest.clone();
+            intended.revision =
+                intended.revision.checked_add(1).ok_or_else(|| io::Error::other("Playlist revision overflow"))?;
+            let recovered = store.recover().and_then(|_| store.load());
+            match recovered {
+                Ok(next) if next.manifest == intended => disk = next,
+                Ok(next) if slot.stored.as_ref().is_some_and(|old| old.same_disk_version(&next)) => return Err(err),
+                _ => {
+                    self.writable = false;
+                    return Err(io::Error::other(format!(
+                        "Could not confirm the saved playlist name; reopen the collection — {err}"
+                    )));
+                }
+            }
+        }
+        slot.stored = Some(disk);
+        slot.name = name.to_owned();
+        Ok(true)
+    }
+
     pub fn rename(&mut self, name: String) {
         self.slots[self.active].name = name;
         self.slots[self.active].dirty = true;
@@ -3251,10 +3846,25 @@ impl Library {
     }
 
     pub fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_inner(None)
+    }
+
+    /// Return only the active playlist's newly committed draft deletion.
+    pub(crate) fn flush_with_draft_deletion(&mut self) -> io::Result<Option<super::collections::trash::TrashRecord>> {
+        let mut receipt = None;
+        self.flush_inner(Some(&mut receipt))?;
+        Ok(receipt)
+    }
+
+    fn flush_inner(
+        &mut self,
+        mut receipt: Option<&mut Option<super::collections::trash::TrashRecord>>,
+    ) -> io::Result<()> {
         if !self.writable || !self.dirty {
             return Ok(());
         }
         let storage = self.storage.as_mut().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let active_id = self.slots[self.active].id;
         for slot in self.slots.iter_mut().filter(|slot| slot.dirty) {
             if slot.saved.sources.len() != slot.saved.ids.len() {
                 return Err(io::Error::other("Playlist source and ID counts differ"));
@@ -3325,8 +3935,14 @@ impl Library {
                     }
                     *loaded = next;
                     slot.draft_deleted.retain(|id| !removed.contains(id));
-                    if let Err(err) = trash.commit(record.id) {
-                        log::warn!("Could not finalize trash record {}: {err}", record.id);
+                    match trash.commit(record.id) {
+                        Ok(()) if slot.id == active_id => {
+                            if let Some(output) = receipt.as_deref_mut() {
+                                *output = Some(record);
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(err) => log::warn!("Could not finalize trash record {}: {err}", record.id),
                     }
                 } else {
                     loaded.manifest = manifest;
@@ -3378,6 +3994,12 @@ mod tests {
         assert_eq!(library.active_playlist_id(), Some(first));
         assert_eq!(library.snapshot(), &draft);
         assert_eq!(library.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), vec![second, third, first]);
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), vec![first, second, third]);
+        assert_eq!(library.replay_collection_order(false).unwrap(), None);
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(first));
+        assert_eq!(library.snapshot(), &draft);
+        assert_eq!(library.active_playlist_id(), Some(first));
         assert!(!library.reorder_playlist(first, 2).unwrap());
         assert!(library.reorder_playlist(first, 3).is_err());
         drop(library);
@@ -3388,6 +4010,88 @@ mod tests {
         restored.writable = false;
         assert!(restored.reorder_playlist(first, 0).is_err());
         drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_history_budget_keeps_nearest_order_change() {
+        let root = std::env::temp_dir().join(format!("mavplayer-order-budget-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
+        library.copy_playlist("Third", false, snapshot("third.mp4", 0.)).unwrap();
+        assert!(library.reorder_playlist(first, 1).unwrap());
+        assert!(library.reorder_playlist(first, 2).unwrap());
+        let entry = library.collection_order_undo.back().unwrap();
+        let budget = std::mem::size_of::<CollectionOrderCommand>()
+            + (entry.before.capacity() + entry.after.capacity()) * std::mem::size_of::<PlaylistId>();
+        library.trim_collection_history_to(budget);
+        assert!(library.collection_history_bytes() <= budget);
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.playlist_index(first), Some(1));
+        assert_eq!(library.replay_collection_order(false).unwrap(), None);
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(first));
+        library.trim_collection_history_to(0);
+        assert_eq!(library.collection_history_bytes(), 0);
+        assert_eq!(library.playlist_index(first), Some(2));
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_history_budget_counts_owned_text() {
+        let mut draft = snapshot("example.mp4", 0.);
+        let before = draft.history_bytes();
+        draft.custom_titles.insert(0, "x".repeat(4096));
+        assert!(draft.history_bytes() >= before + 4096);
+    }
+
+    #[test]
+    fn collection_playlist_reorder_history_scope_survives_workspace_switch() {
+        let root = std::env::temp_dir().join(format!("mavplayer-order-scope-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
+        let second = library.slots[1].id;
+        assert!(library.reorder_playlist(first, 1).unwrap());
+        assert!(library.switch(library.playlist_index(second).unwrap()));
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.active_playlist_id(), Some(second));
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(first));
+        assert_eq!(library.active_playlist_id(), Some(second));
+        library.flush().unwrap();
+        drop(library);
+        let mut reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.active_playlist_id(), Some(second));
+        assert_eq!(reopened.playlist_index(first), Some(1));
+        assert_eq!(reopened.replay_collection_order(false).unwrap(), None);
+        assert_eq!(reopened.replay_collection_order(true).unwrap(), None);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_playlist_reorder_history_conflict_and_redo_branch() {
+        let root = std::env::temp_dir().join(format!("mavplayer-reorder-history-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
+        library.copy_playlist("Third", false, snapshot("third.mp4", 0.)).unwrap();
+        let second = library.slots[1].id;
+        assert!(library.reorder_playlist(first, 2).unwrap());
+        assert!(library.reorder_playlist(second, 2).unwrap());
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(second));
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(first));
+        assert!(library.reorder_playlist(first, 0).unwrap());
+        assert_eq!(library.replay_collection_order(true).unwrap(), None);
+        library.copy_playlist("Fourth", false, snapshot("fourth.mp4", 0.)).unwrap();
+        assert!(library.replay_collection_order(false).is_err());
+        assert_eq!(library.replay_collection_order(false).unwrap(), None);
+        assert!(library.reorder_playlist(first, 3).unwrap());
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.replay_collection_order(false).unwrap(), None);
+        drop(library);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3595,6 +4299,27 @@ mod tests {
         assert!(next.remove_collection(&root).is_err());
         drop(first);
         drop(next);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn playlist_history_lifecycle_create_duplicate_keep_original_draft() {
+        let root = std::env::temp_dir().join(format!("mavplayer-history-create-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let original = library.active_playlist_id().unwrap();
+        library.set_autosave(false);
+        let draft = snapshot("draft.mp4", 0.0);
+        library.capture(draft.clone(), true, false);
+        library.create("New playlist".into());
+        assert!(library.switch(library.playlist_index(original).unwrap()));
+        assert_eq!(library.snapshot(), &draft);
+        assert!(library.duplicate("Duplicate".into(), draft.clone()));
+        assert_ne!(library.active_playlist_id(), Some(original));
+        assert_ne!(library.snapshot().ids, draft.ids);
+        assert!(library.switch(library.playlist_index(original).unwrap()));
+        assert_eq!(library.snapshot(), &draft);
+        assert!(!library.can_leave());
+        drop(library);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4288,6 +5013,34 @@ mod tests {
     }
 
     #[test]
+    fn trash_history_expiry_reports_only_removed_records() {
+        use crate::playlist::collections::trash::{TrashContent, TrashRecord, TrashStore};
+        let root = std::env::temp_dir().join(format!("mavplayer-history-expiry-{}", uuid::Uuid::new_v4()));
+        let lib = Library::open(&root).unwrap();
+        let collection = lib.collection_id().unwrap();
+        let paths = CollectionPaths::new(&root);
+        let store = TrashStore::new(&paths, collection);
+        let mut original = crate::playlist::collections::PlaylistManifest::new("Expired".into());
+        original.entries.push(crate::playlist::collections::PlaylistEntry::new(MediaSource::File(root.join("a.mp4"))));
+        let content = TrashContent::Items { removed: vec![original.entries[0].id], before: original };
+        let mut old = TrashRecord::new(collection, content.clone()).unwrap();
+        old.deleted_at_unix_secs = 1;
+        let fresh = TrashRecord::new(collection, content).unwrap();
+        for record in [&old, &fresh] {
+            store.prepare(record).unwrap();
+            store.commit(record.id).unwrap();
+        }
+        let mut removed = Vec::new();
+        lib.trash_expire(0, &mut removed).unwrap();
+        assert!(removed.is_empty());
+        lib.trash_expire(90, &mut removed).unwrap();
+        assert_eq!(removed, vec![old.id]);
+        assert_eq!(lib.trash_records().unwrap(), vec![fresh]);
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_autosaved_item_deletion_survives_reopen() {
         use crate::playlist::collections::trash::{TrashState, TrashStore};
         let root = std::env::temp_dir().join(format!("mavplayer-trash-{}", uuid::Uuid::new_v4()));
@@ -4433,6 +5186,304 @@ mod tests {
     }
 
     #[test]
+    fn trash_inactive_restore_history_preserves_partial_record_and_active_draft() {
+        check_inactive_restore_history(true);
+        check_inactive_restore_history(false);
+    }
+
+    fn check_inactive_restore_history(autosave: bool) {
+        use crate::playlist::collections::trash::RestoreOrigin;
+        let root = std::env::temp_dir().join(format!("mavplayer-inactive-restore-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(true);
+        let source = lib.active_playlist_id().unwrap();
+        let mut original = snapshot("first.mp4", 10.0);
+        let first = original.ids[0];
+        let second = PlaylistItemId::new();
+        original.ids.push(second);
+        original.sources.push(MediaSource::File(root.join("second.mp4")));
+        original.custom_titles.insert(0, "Restored title".into());
+        lib.capture(original.clone(), true, true);
+        lib.flush().unwrap();
+        let deletion = lib.trash_delete_items_tracked(original, &[first, second]).unwrap().unwrap();
+        lib.copy_playlist("Destination", autosave, snapshot("existing.mp4", 4.0)).unwrap();
+        let destination = lib.slots[1].id;
+        let existing = lib.slots[1].saved.ids[0];
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let draft = snapshot("unsaved.mp4", 7.0);
+        lib.capture(draft.clone(), false, false);
+        if !autosave {
+            let mut working = lib.slots[1].snapshot().clone();
+            working.ids.push(PlaylistItemId::new());
+            working.sources.push(MediaSource::File(root.join("draft-only.mp4")));
+            lib.slots[1].draft = Some(working);
+        }
+        assert_eq!(lib.trash_restore_selected_items(deletion, Some(&[first]), Some(destination)).unwrap(), 1);
+        let mut history = crate::playlist::InactiveRestoreHistory {
+            destination,
+            origin: RestoreOrigin { playlist: source, deletion },
+            ids: vec![first],
+            after: vec![existing, first],
+            deletion: None,
+        };
+        if !autosave {
+            let clean = lib.slots[1].snapshot().clone();
+            let mut dirty = clean.clone();
+            dirty.custom_titles.insert(1, "Conflicting restored title".into());
+            lib.slots[1].draft = Some(dirty.clone());
+            assert!(lib.replay_inactive_restore(&history, false).is_err());
+            assert_eq!(lib.slots[1].snapshot(), &dirty);
+            assert_eq!(lib.slots[1].saved.ids, vec![existing, first]);
+            assert_eq!(lib.snapshot(), &draft);
+            let mut unrelated = clean;
+            unrelated.custom_titles.insert(0, "Unsaved title".into());
+            lib.slots[1].draft = Some(unrelated);
+        }
+        for _ in 0..2 {
+            history.deletion = lib.replay_inactive_restore(&history, false).unwrap();
+            assert!(history.deletion.is_some());
+            assert_eq!(lib.slots[1].saved.ids, vec![existing]);
+            assert_eq!(lib.snapshot(), &draft);
+            let records = lib.trash_records().unwrap();
+            let compensation = records.iter().find(|r| Some(r.id) == history.deletion).unwrap();
+            assert_eq!(compensation.restore_origin, Some(history.origin));
+            assert_eq!(compensation.playlist().id, destination);
+            assert_eq!(records.len(), 2);
+            assert!(lib.replay_inactive_restore(&history, false).is_err());
+            assert_eq!(lib.replay_inactive_restore(&history, true).unwrap(), None);
+            history.deletion = None;
+            assert_eq!(lib.slots[1].saved.ids, vec![existing, first]);
+            assert_eq!(lib.slots[1].saved.custom_titles.get(&1).map(String::as_str), Some("Restored title"));
+            if !autosave {
+                let working = lib.slots[1].snapshot();
+                assert_eq!(working.ids.len(), 3);
+                assert_eq!(working.ids[..2], [existing, first]);
+                assert_eq!(working.custom_titles.get(&0).map(String::as_str), Some("Unsaved title"));
+                assert!(!lib.slots[1].saved.custom_titles.contains_key(&0));
+            }
+            assert_eq!(lib.snapshot(), &draft);
+        }
+        let records = lib.trash_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, deletion);
+        let crate::playlist::collections::trash::TrashContent::Items { removed, .. } = &records[0].content else {
+            panic!("Expected remaining item deletion");
+        };
+        assert_eq!(removed, &vec![second]);
+        history.deletion = lib.replay_inactive_restore(&history, false).unwrap();
+        lib.trash_purge(history.deletion.unwrap()).unwrap();
+        assert!(lib.replay_inactive_restore(&history, true).is_err());
+        assert_eq!(lib.slots[1].saved.ids, vec![existing]);
+        assert_eq!(lib.slots[1].autosave, autosave);
+        assert_eq!(lib.active_playlist_id(), Some(source));
+        assert_eq!(lib.snapshot(), &draft);
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.playlist_browse_snapshot(destination).unwrap().ids, vec![existing]);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_structural_draft_restore_preserves_saved_and_working_order() {
+        use crate::playlist::collections::trash::RestoreOrigin;
+        let root = std::env::temp_dir().join(format!("mavplayer-structural-restore-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(true);
+        let destination = lib.active_playlist_id().unwrap();
+        let mut original = snapshot("a.mp4", 10.0);
+        for name in ["b.mp4", "c.mp4", "d.mp4"] {
+            original.sources.push(MediaSource::File(root.join(name)));
+            original.ids.push(PlaylistItemId::new());
+        }
+        let (a, b, c, d) = (original.ids[0], original.ids[1], original.ids[2], original.ids[3]);
+        lib.capture(original.clone(), true, true);
+        lib.flush().unwrap();
+        let deletion = lib.trash_delete_items_tracked(original, &[b]).unwrap().unwrap();
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let saved = lib.snapshot().clone();
+        assert_eq!(lib.trash_delete_items_tracked(saved.clone(), &[c]).unwrap(), None);
+        let mut draft = Snapshot { artwork: saved.artwork.clone(), ..Snapshot::default() };
+        draft.append_entries(&[saved.entry_at(2), saved.entry_at(0)]);
+        let extra = PlaylistItemId::new();
+        draft.ids.push(extra);
+        draft.sources.push(MediaSource::File(root.join("extra.mp4")));
+        draft.custom_titles.insert(0, "Unsaved D".into());
+        draft.current = Some(2);
+        draft.position = Some(17.0);
+        lib.capture(draft.clone(), true, false);
+        assert_eq!(lib.trash_restore_items(deletion).unwrap(), 1);
+        assert_eq!(lib.playlist_saved_order(destination), Some(&[a, b, c, d][..]));
+        assert_eq!(lib.snapshot().ids, vec![d, a, b, extra]);
+        assert_eq!(lib.snapshot().current, Some(3));
+        assert_eq!(lib.snapshot().position, Some(17.0));
+        assert_eq!(lib.slots[lib.active].draft_deleted, vec![c]);
+        let mut history = crate::playlist::InactiveRestoreHistory {
+            destination,
+            origin: RestoreOrigin { playlist: destination, deletion },
+            ids: vec![b],
+            after: lib.playlist_saved_order(destination).unwrap().to_vec(),
+            deletion: None,
+        };
+        for _ in 0..2 {
+            let working = lib.snapshot().clone();
+            history.deletion = lib.replay_active_restore(working, &history, false).unwrap();
+            assert!(history.deletion.is_some());
+            assert_eq!(lib.snapshot(), &draft);
+            assert_eq!(lib.playlist_saved_order(destination), Some(&[a, c, d][..]));
+            assert_eq!(lib.slots[lib.active].draft_deleted, vec![c]);
+            let working = lib.snapshot().clone();
+            assert_eq!(lib.replay_active_restore(working, &history, true).unwrap(), None);
+            history.deletion = None;
+            assert_eq!(lib.snapshot().ids, vec![d, a, b, extra]);
+            assert_eq!(lib.snapshot().custom_titles.get(&0).map(String::as_str), Some("Unsaved D"));
+            assert_eq!(lib.snapshot().current, Some(3));
+            assert_eq!(lib.playlist_saved_order(destination), Some(&[a, b, c, d][..]));
+            assert_eq!(lib.slots[lib.active].draft_deleted, vec![c]);
+            assert!(lib.trash_records().unwrap().is_empty());
+        }
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.snapshot().ids, vec![a, b, c, d]);
+        assert!(reopened.snapshot().custom_titles.is_empty());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_manual_restore_history_is_durable_without_saving_draft() {
+        use crate::playlist::collections::trash::RestoreOrigin;
+        let root = std::env::temp_dir().join(format!("mavplayer-manual-restore-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(true);
+        let destination = lib.active_playlist_id().unwrap();
+        let mut original = snapshot("restored.mp4", 10.0);
+        let id = original.ids[0];
+        let survivor = PlaylistItemId::new();
+        original.ids.push(survivor);
+        original.sources.push(MediaSource::File(root.join("survivor.mp4")));
+        original.custom_titles.insert(0, "Restored title".into());
+        original.current = Some(1);
+        lib.capture(original.clone(), true, true);
+        lib.flush().unwrap();
+        let deletion = lib.trash_delete_items_tracked(original, &[id]).unwrap().unwrap();
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let mut initial_draft = lib.snapshot().clone();
+        initial_draft.custom_titles.insert(0, "Unsaved survivor".into());
+        lib.capture(initial_draft, true, false);
+        assert_eq!(lib.trash_restore_items(deletion).unwrap(), 1);
+        assert_eq!(lib.snapshot().custom_titles.get(&1).map(String::as_str), Some("Unsaved survivor"));
+        assert!(!lib.slots[lib.active].saved.custom_titles.contains_key(&1));
+        let mut history = crate::playlist::InactiveRestoreHistory {
+            destination,
+            origin: RestoreOrigin { playlist: destination, deletion },
+            ids: vec![id],
+            after: vec![id, survivor],
+            deletion: None,
+        };
+        let mut live = lib.snapshot().clone();
+        live.current = Some(1);
+        live.position = Some(23.0);
+        let mut dirty = live.clone();
+        dirty.custom_titles.insert(0, "Conflicting restored title".into());
+        assert!(lib.replay_active_restore(dirty.clone(), &history, false).is_err());
+        assert_eq!(lib.snapshot(), &dirty);
+        assert_eq!(lib.slots[lib.active].saved.ids, vec![id, survivor]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        live.custom_titles.insert(1, "Unsaved survivor".into());
+        for _ in 0..2 {
+            history.deletion = lib.replay_active_restore(live.clone(), &history, false).unwrap();
+            assert!(history.deletion.is_some());
+            assert_eq!(lib.snapshot().ids, vec![survivor]);
+            assert_eq!(lib.snapshot().current, Some(0));
+            assert_eq!(lib.snapshot().position, Some(23.0));
+            assert_eq!(lib.slots[lib.active].saved.ids, vec![survivor]);
+            assert!(lib.slots[lib.active].draft_deleted.is_empty());
+            let records = lib.trash_records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].restore_origin, Some(history.origin));
+            let working = lib.snapshot().clone();
+            assert_eq!(working.custom_titles.get(&0).map(String::as_str), Some("Unsaved survivor"));
+            assert!(!lib.slots[lib.active].saved.custom_titles.contains_key(&0));
+            assert_eq!(lib.replay_active_restore(working, &history, true).unwrap(), None);
+            history.deletion = None;
+            assert_eq!(lib.snapshot().ids, vec![id, survivor]);
+            assert_eq!(lib.snapshot().current, Some(1));
+            assert_eq!(lib.snapshot().position, Some(23.0));
+            assert_eq!(lib.snapshot().custom_titles.get(&0).map(String::as_str), Some("Restored title"));
+            assert_eq!(lib.snapshot().custom_titles.get(&1).map(String::as_str), Some("Unsaved survivor"));
+            assert!(!lib.slots[lib.active].saved.custom_titles.contains_key(&1));
+            assert!(lib.trash_records().unwrap().is_empty());
+            live = lib.snapshot().clone();
+        }
+        assert!(!lib.autosave());
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert!(!reopened.autosave());
+        assert_eq!(reopened.snapshot().ids, vec![id, survivor]);
+        assert_eq!(reopened.snapshot().custom_titles.get(&0).map(String::as_str), Some("Restored title"));
+        assert!(!reopened.snapshot().custom_titles.contains_key(&1));
+        assert_ne!(reopened.snapshot().position, Some(23.0));
+        assert!(reopened.trash_records().unwrap().is_empty());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_history_integration_restore_across_autosave_modes() {
+        use crate::playlist::collections::trash::RestoreOrigin;
+        let root = std::env::temp_dir().join(format!("mavplayer-restore-mode-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(true);
+        let destination = lib.active_playlist_id().unwrap();
+        let original = snapshot("restored.mp4", 10.0);
+        let id = original.ids[0];
+        lib.capture(original.clone(), true, true);
+        lib.flush().unwrap();
+        let deletion = lib.trash_delete_items_tracked(original, &[id]).unwrap().unwrap();
+        lib.trash_restore_items(deletion).unwrap();
+        let mut history = crate::playlist::InactiveRestoreHistory {
+            destination,
+            origin: RestoreOrigin { playlist: destination, deletion },
+            ids: vec![id],
+            after: vec![id],
+            deletion: None,
+        };
+        let live = lib.snapshot().clone();
+        history.deletion = lib.replay_active_restore(live, &history, false).unwrap();
+        assert_eq!(lib.trash_records().unwrap()[0].restore_origin, Some(history.origin));
+        let live = lib.snapshot().clone();
+        lib.change_autosave(live, false).unwrap();
+        let live = lib.snapshot().clone();
+        assert_eq!(lib.replay_active_restore(live, &history, true).unwrap(), None);
+        assert_eq!(lib.snapshot().ids, vec![id]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        // Undo Restore again, then undo and redo the linked ordinary Delete.
+        let live = lib.snapshot().clone();
+        history.deletion = lib.replay_active_restore(live, &history, false).unwrap();
+        let live = lib.snapshot().clone();
+        lib.undo_saved_deletion(live, history.deletion.unwrap(), &[id]).unwrap();
+        let live = lib.snapshot().clone();
+        history.deletion = lib.redo_manual_saved_deletion(live, &[id]).unwrap();
+        assert_eq!(lib.trash_records().unwrap()[0].restore_origin, None);
+        let live = lib.snapshot().clone();
+        lib.change_autosave(live, true).unwrap();
+        let live = lib.snapshot().clone();
+        assert_eq!(lib.replay_active_restore(live, &history, true).unwrap(), None);
+        assert_eq!(lib.snapshot().ids, vec![id]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.snapshot().ids, vec![id]);
+        assert!(reopened.trash_records().unwrap().is_empty());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_saved_delete_undo_redo_tracks_exact_record() {
         let root = std::env::temp_dir().join(format!("mavplayer-saved-undo-{}", uuid::Uuid::new_v4()));
         let mut lib = Library::open(&root).unwrap();
@@ -4471,6 +5522,186 @@ mod tests {
     }
 
     #[test]
+    fn trash_saved_draft_delete_history_replays_with_autosave_off() {
+        let root = std::env::temp_dir().join(format!("mavplayer-saved-draft-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(false);
+        let mut before = snapshot("first.mp4", 10.0);
+        let id = before.ids[0];
+        let survivor = PlaylistItemId::new();
+        before.ids.push(survivor);
+        before.sources.push(MediaSource::File(root.join("second.mp4")));
+        lib.capture(before.clone(), true, true);
+        lib.flush().unwrap();
+        assert_eq!(lib.trash_delete_items_tracked(before.clone(), &[id]).unwrap(), None);
+        let mut after = before;
+        after.remove_entries(&[id]);
+        lib.capture(after.clone(), true, true);
+        let receipt = lib.flush_with_draft_deletion().unwrap().unwrap();
+        let mut dirty = after.clone();
+        dirty.custom_titles.insert(0, "Unsaved title".into());
+        lib.undo_saved_deletion(dirty, receipt.id, &[id]).unwrap();
+        assert_eq!(lib.snapshot().custom_titles.get(&1).map(String::as_str), Some("Unsaved title"));
+        assert!(lib.slots[lib.active].saved.custom_titles.is_empty());
+        assert_eq!(lib.snapshot().ids, vec![id, survivor]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        let restored = lib.snapshot().clone();
+        let mut conflict = restored.clone();
+        conflict.custom_titles.insert(0, "Unsaved removed title".into());
+        assert!(lib.redo_manual_saved_deletion(conflict, &[id]).is_err());
+        assert_eq!(lib.snapshot(), &restored);
+        let second = lib.redo_manual_saved_deletion(restored, &[id]).unwrap().unwrap();
+        assert_eq!(lib.snapshot().custom_titles.get(&0).map(String::as_str), Some("Unsaved title"));
+        assert_ne!(receipt.id, second);
+        assert_eq!(lib.snapshot().ids, vec![survivor]);
+        assert_eq!(lib.trash_records().unwrap()[0].id, second);
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert!(!reopened.autosave());
+        assert_eq!(reopened.snapshot().ids, vec![survivor]);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_autosave_history_boundary_returns_committed_deletion() {
+        let root = std::env::temp_dir().join(format!("mavplayer-autosave-history-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(false);
+        let mut before = snapshot("first.mp4", 10.0);
+        let a = before.ids[0];
+        let b = PlaylistItemId::new();
+        let c = PlaylistItemId::new();
+        before.ids.extend([b, c]);
+        before.sources.extend([MediaSource::File(root.join("second.mp4")), MediaSource::File(root.join("third.mp4"))]);
+        lib.capture(before.clone(), true, true);
+        lib.flush().unwrap();
+        lib.trash_delete_items_tracked(before.clone(), &[a]).unwrap();
+        let mut after = before;
+        after.remove_entries(&[a]);
+        lib.trash_delete_items_tracked(after.clone(), &[b]).unwrap();
+        after.remove_entries(&[b]);
+        let receipt = lib.change_autosave(after.clone(), true).unwrap().unwrap();
+        assert!(lib.autosave());
+        assert_eq!(lib.snapshot().ids, vec![c]);
+        assert_eq!(lib.trash_records().unwrap()[0].id, receipt.id);
+        assert!(lib.change_autosave(after.clone(), false).unwrap().is_none());
+        assert!(!lib.autosave());
+        lib.undo_saved_deletion(after, receipt.id, &[b]).unwrap();
+        let working = lib.snapshot().clone();
+        lib.undo_saved_deletion(working, receipt.id, &[a]).unwrap();
+        assert_eq!(lib.snapshot().ids, vec![a, b, c]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        let working = lib.snapshot().clone();
+        lib.change_autosave(working.clone(), true).unwrap();
+        let replacement = lib.trash_delete_items_tracked(working, &[a]).unwrap().unwrap();
+        assert_ne!(replacement, receipt.id);
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert!(reopened.autosave());
+        assert_eq!(reopened.snapshot().ids, vec![b, c]);
+        assert_eq!(reopened.trash_records().unwrap()[0].id, replacement);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_multiple_saved_draft_deletes_replay_separately() {
+        let root = std::env::temp_dir().join(format!("mavplayer-multiple-draft-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(false);
+        let mut before = snapshot("first.mp4", 10.0);
+        let a = before.ids[0];
+        let b = PlaylistItemId::new();
+        let c = PlaylistItemId::new();
+        before.ids.extend([b, c]);
+        before.sources.extend([MediaSource::File(root.join("second.mp4")), MediaSource::File(root.join("third.mp4"))]);
+        lib.capture(before.clone(), true, true);
+        lib.flush().unwrap();
+        lib.trash_delete_items_tracked(before.clone(), &[a]).unwrap();
+        let mut after = before;
+        after.remove_entries(&[a]);
+        lib.trash_delete_items_tracked(after.clone(), &[b]).unwrap();
+        after.remove_entries(&[b]);
+        lib.capture(after.clone(), true, true);
+        let receipt = lib.flush_with_draft_deletion().unwrap().unwrap();
+        lib.undo_saved_deletion(after, receipt.id, &[b]).unwrap();
+        assert_eq!(lib.snapshot().ids, vec![b, c]);
+        let working = lib.snapshot().clone();
+        lib.undo_saved_deletion(working, receipt.id, &[a]).unwrap();
+        assert_eq!(lib.snapshot().ids, vec![a, b, c]);
+        assert!(lib.trash_records().unwrap().is_empty());
+        let working = lib.snapshot().clone();
+        let first = lib.redo_manual_saved_deletion(working, &[a]).unwrap().unwrap();
+        let working = lib.snapshot().clone();
+        let second = lib.redo_manual_saved_deletion(working, &[b]).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(lib.snapshot().ids, vec![c]);
+        let working = lib.snapshot().clone();
+        lib.undo_saved_deletion(working, second, &[b]).unwrap();
+        let working = lib.snapshot().clone();
+        lib.undo_saved_deletion(working, first, &[a]).unwrap();
+        assert_eq!(lib.snapshot().ids, vec![a, b, c]);
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.snapshot().ids, vec![a, b, c]);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_saved_delete_structural_draft_replay() {
+        let root = std::env::temp_dir().join(format!("mavplayer-saved-delete-draft-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        lib.set_autosave(true);
+        let mut original = snapshot("a.mp4", 10.0);
+        for name in ["b.mp4", "c.mp4", "d.mp4"] {
+            original.ids.push(PlaylistItemId::new());
+            original.sources.push(MediaSource::File(root.join(name)));
+        }
+        let (a, b, c, d) = (original.ids[0], original.ids[1], original.ids[2], original.ids[3]);
+        lib.capture(original.clone(), true, true);
+        lib.flush().unwrap();
+        let mut deletion = lib.trash_delete_items_tracked(original, &[b]).unwrap().unwrap();
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let saved = lib.snapshot().clone();
+        assert_eq!(lib.trash_delete_items_tracked(saved.clone(), &[c]).unwrap(), None);
+        let mut draft = Snapshot::default();
+        draft.append_entries(&[saved.entry_at(2), saved.entry_at(0)]);
+        let extra = PlaylistItemId::new();
+        draft.ids.push(extra);
+        draft.sources.push(MediaSource::File(root.join("extra.mp4")));
+        draft.custom_titles.insert(0, "Unsaved D".into());
+        draft.current = Some(2);
+        draft.position = Some(17.0);
+        for _ in 0..2 {
+            lib.undo_saved_deletion(draft.clone(), deletion, &[b]).unwrap();
+            assert_eq!(lib.slots[lib.active].saved.ids, vec![a, b, c, d]);
+            assert_eq!(lib.snapshot().ids, vec![d, a, b, extra]);
+            assert_eq!(lib.snapshot().current, Some(3));
+            assert_eq!(lib.snapshot().position, Some(17.0));
+            assert_eq!(lib.slots[lib.active].draft_deleted, vec![c]);
+            assert!(lib.trash_records().unwrap().is_empty());
+            let restored = lib.snapshot().clone();
+            deletion = lib.redo_manual_saved_deletion(restored, &[b]).unwrap().unwrap();
+            assert_eq!(lib.snapshot(), &draft);
+            assert_eq!(lib.slots[lib.active].saved.ids, vec![a, c, d]);
+            assert_eq!(lib.slots[lib.active].draft_deleted, vec![c]);
+            let records = lib.trash_records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, deletion);
+            assert!(records[0].restore_origin.is_none());
+        }
+        drop(lib);
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.snapshot().ids, vec![a, c, d]);
+        assert!(reopened.snapshot().custom_titles.is_empty());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_draft_delete_undo_redo_does_not_create_spurious_trash() {
         let root = std::env::temp_dir().join(format!("mavplayer-draft-undo-{}", uuid::Uuid::new_v4()));
         let mut lib = Library::open(&root).unwrap();
@@ -4501,6 +5732,32 @@ mod tests {
         let records = lib.trash_records().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].playlist().entries[0].id, saved_id);
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_draft_delete_history_context_survives_switch() {
+        let root = std::env::temp_dir().join(format!("mavplayer-draft-history-switch-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        let original = lib.active_playlist_id().unwrap();
+        lib.set_autosave(false);
+        let saved = snapshot("saved.mp4", 0.0);
+        let id = saved.ids[0];
+        lib.capture(saved.clone(), true, true);
+        lib.flush().unwrap();
+        assert!(!lib.trash_delete_items(saved.clone(), &[id]).unwrap());
+        let mut after = saved.clone();
+        after.remove_entries(&[id]);
+        lib.capture(after.clone(), true, false);
+        lib.create("Other".into());
+        assert!(lib.switch(lib.playlist_index(original).unwrap()));
+        assert_eq!(lib.snapshot(), &after);
+        assert_eq!(lib.draft_history_context(), Some([id].as_slice()));
+        lib.undo_draft_deletion(&[id]).unwrap();
+        lib.capture(saved, true, false);
+        assert_eq!(lib.draft_history_context(), Some([].as_slice()));
+        assert!(lib.trash_records().unwrap().is_empty());
         drop(lib);
         fs::remove_dir_all(root).unwrap();
     }
@@ -5046,6 +6303,56 @@ mod tests {
     }
 
     #[test]
+    fn trash_whole_restore_history_preserves_identity_and_active_draft() {
+        let root = std::env::temp_dir().join(format!("mavplayer-whole-undo-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        let first = lib.active_playlist_id().unwrap();
+        lib.create("Second".into());
+        lib.capture(snapshot("second.mp4", 20.0), true, true);
+        lib.flush().unwrap();
+        let id = lib.active_playlist_id().unwrap();
+        let saved = lib.snapshot().clone();
+        assert!(lib.delete_active().unwrap());
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let draft = snapshot("unsaved.mp4", 12.0);
+        lib.capture(draft.clone(), true, false);
+        let original = lib.trash_records().unwrap().remove(0);
+        assert_eq!(lib.trash_restore_playlist_as(original.id, Some("Renamed")).unwrap(), id);
+        let mut history = lib.whole_restore_history(id, original.id).unwrap();
+        for _ in 0..2 {
+            history.deletion = lib.replay_whole_restore(&history, false).unwrap();
+            assert!(lib.playlist_index(id).is_none());
+            let records = lib.trash_records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, history.deletion.unwrap());
+            assert_eq!(records[0].restore_origin, Some(history.origin));
+            assert_eq!(lib.active_playlist_id(), Some(first));
+            assert_eq!(lib.snapshot(), &draft);
+            history.deletion = lib.replay_whole_restore(&history, true).unwrap();
+            assert!(history.deletion.is_none());
+            assert_eq!(lib.playlist_index(id), Some(history.index));
+            assert_eq!(lib.playlist_browse_name(id), Some("Renamed"));
+            assert_eq!(lib.playlist_browse_snapshot(id), Some(&saved));
+            assert_eq!(lib.snapshot(), &draft);
+        }
+        // A modified restored playlist must not be removed by stale history.
+        lib.slots[history.index].draft = Some(snapshot("modified.mp4", 0.0));
+        assert!(lib.replay_whole_restore(&history, false).is_err());
+        lib.slots[history.index].draft = None;
+        history.deletion = lib.replay_whole_restore(&history, false).unwrap();
+        drop(lib);
+        let mut reopened = Library::open(&root).unwrap();
+        assert_eq!(reopened.active_playlist_id(), Some(first));
+        assert!(reopened.playlist_index(id).is_none());
+        assert!(reopened.trash_records().unwrap().iter().any(|r| Some(r.id) == history.deletion));
+        assert_eq!(reopened.replay_whole_restore(&history, true).unwrap(), None);
+        assert_eq!(reopened.playlist_browse_snapshot(id), Some(&saved));
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn deleted_playlist_is_not_reopened() {
         let root = std::env::temp_dir().join(format!("mavplayer-session-{}", uuid::Uuid::new_v4()));
         let mut lib = Library::open(&root).unwrap();
@@ -5069,6 +6376,108 @@ mod tests {
         assert_eq!(restored.slots.len(), 1);
         assert_eq!(restored.snapshot(), &first);
         drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn playlist_add_history_does_not_create_trash() {
+        for autosave in [true, false] {
+            let root = std::env::temp_dir().join(format!("mavplayer-session-{}", uuid::Uuid::new_v4()));
+            let mut lib = Library::open(&root).unwrap();
+            let base = snapshot("first.mp4", 10.0);
+            lib.capture(base.clone(), true, true);
+            lib.flush().unwrap();
+            lib.set_autosave(autosave);
+            lib.flush().unwrap();
+            let mut added = base.clone();
+            let entry = snapshot("second.mp4", 0.0).entry_at(0);
+            let ids = [entry.id];
+            added.append_entries(&[entry]);
+            lib.replay_addition(added.clone(), base.clone(), &ids).unwrap();
+            assert_eq!(lib.snapshot(), &base);
+            lib.replay_addition(base.clone(), added.clone(), &ids).unwrap();
+            assert_eq!(lib.snapshot(), &added);
+            assert!(lib.trash_records().unwrap().is_empty());
+            drop(lib);
+            let lib = Library::open(&root).unwrap();
+            assert_eq!(lib.snapshot(), if autosave { &added } else { &base });
+            assert!(lib.trash_records().unwrap().is_empty());
+            drop(lib);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn playlist_rename_history_preserves_manual_draft() {
+        let root = std::env::temp_dir().join(format!("mavplayer-session-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        let saved = snapshot("first.mp4", 10.0);
+        lib.capture(saved.clone(), true, true);
+        lib.flush().unwrap();
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let old = lib.name().to_owned();
+        let id = lib.active_playlist_id();
+        let mut draft = saved.clone();
+        draft.custom_titles.insert(0, "Unsaved".into());
+        lib.capture(draft.clone(), true, false);
+        assert!(lib.rename_active_recorded(&old, "Renamed").unwrap());
+        assert!(!lib.rename_active_recorded("Renamed", "Renamed").unwrap());
+        assert!(lib.rename_active_recorded(&old, "Wrong").is_err());
+        assert!(lib.rename_active_recorded("Renamed", &old).unwrap());
+        assert!(lib.rename_active_recorded(&old, "Renamed").unwrap());
+        assert_eq!(lib.snapshot(), &draft);
+        assert_eq!(lib.active_playlist_id(), id);
+        drop(lib);
+        let lib = Library::open(&root).unwrap();
+        assert_eq!(lib.name(), "Renamed");
+        assert_eq!(lib.snapshot(), &saved);
+        assert_eq!(lib.active_playlist_id(), id);
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_integration_local_edit_respects_autosave() {
+        for autosave in [true, false] {
+            let root = std::env::temp_dir().join(format!("mavplayer-local-history-{}", uuid::Uuid::new_v4()));
+            let mut lib = Library::open(&root).unwrap();
+            let base = snapshot("first.mp4", 10.0);
+            lib.capture(base.clone(), true, true);
+            lib.flush().unwrap();
+            lib.change_autosave(base.clone(), autosave).unwrap();
+            let mut titled = base.clone();
+            titled.custom_titles.insert(0, "Edited".into());
+            lib.replay_local_edit(base.clone(), titled.clone(), Some(&base.ids)).unwrap();
+            assert_eq!(lib.snapshot(), &titled);
+            assert_eq!(&lib.slots[lib.active].saved, if autosave { &titled } else { &base });
+            lib.replay_local_edit(titled, base.clone(), Some(&base.ids)).unwrap();
+            assert_eq!(lib.snapshot(), &base);
+            assert!(lib.trash_records().unwrap().is_empty());
+            drop(lib);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn history_integration_local_edit_rejects_external_change() {
+        let root = std::env::temp_dir().join(format!("mavplayer-local-conflict-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        let base = snapshot("first.mp4", 10.0);
+        lib.capture(base.clone(), true, true);
+        lib.flush().unwrap();
+        lib.change_autosave(base.clone(), true).unwrap();
+        let storage = lib.storage.as_ref().unwrap();
+        let path = storage.paths.playlist_m3u8(storage.collection.id, lib.slots[lib.active].id);
+        let external = b"#EXTM3U\n# external edit\n";
+        fs::write(&path, external).unwrap();
+        let mut titled = base.clone();
+        titled.custom_titles.insert(0, "Edited".into());
+        assert!(lib.replay_local_edit(base.clone(), titled, Some(&base.ids)).is_err());
+        assert!(!lib.writable);
+        assert_eq!(lib.snapshot(), &base);
+        assert_eq!(fs::read(&path).unwrap().as_slice(), external);
+        drop(lib);
         fs::remove_dir_all(root).unwrap();
     }
 

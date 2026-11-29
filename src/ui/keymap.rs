@@ -232,8 +232,10 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, Vec<String>>) {
         KeyBinding::new("delete", PlaylistDelete, playlist),
         KeyBinding::new("enter", PlaylistPlay, playlist),
         KeyBinding::new("secondary-a", PlaylistSelectAll, playlist),
-        KeyBinding::new("secondary-z", PlaylistUndoReorder, Some("PlaylistVisible")),
-        KeyBinding::new("secondary-shift-z", PlaylistRedoReorder, Some("PlaylistVisible")),
+        KeyBinding::new("secondary-z", PlaylistUndoReorder, playlist),
+        KeyBinding::new("secondary-shift-z", PlaylistRedoReorder, playlist),
+        KeyBinding::new("secondary-z", PlaylistUndoReorder, Some("CollectionBrowser")),
+        KeyBinding::new("secondary-shift-z", PlaylistRedoReorder, Some("CollectionBrowser")),
     ]);
     // A DVD menu's buttons take the arrow keys and Enter (after the rest,
     // so they win over seeking and volume while it shows).

@@ -22,6 +22,12 @@ pub(crate) enum TrashContent {
     Playlist { before: PlaylistManifest, original_index: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RestoreOrigin {
+    pub playlist: PlaylistId,
+    pub deletion: Uuid,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TrashRecord {
     version: u32,
@@ -31,6 +37,8 @@ pub(crate) struct TrashRecord {
     pub content: TrashContent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_after: Option<PlaylistManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_origin: Option<RestoreOrigin>,
 }
 
 /// A playlist restore may explicitly choose a new name. The old journal
@@ -70,6 +78,7 @@ impl TrashRecord {
             deleted_at_unix_secs,
             content,
             expected_after: None,
+            restore_origin: None,
         };
         record.validate()?;
         Ok(record)
@@ -81,6 +90,10 @@ impl TrashRecord {
         self.expected_after = Some(after);
         self.validate()?;
         Ok(self)
+    }
+
+    pub(crate) fn is_draft_save(&self) -> bool {
+        self.expected_after.is_some()
     }
 
     pub fn playlist(&self) -> &PlaylistManifest {

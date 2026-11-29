@@ -10,6 +10,7 @@ use crate::fuzzy::{SearchField, SearchQuery};
 use crate::settings::{PlaylistItemSort, PlaylistLabels, RepeatMode};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 pub const VIDEO_EXTS: &[&str] = &[
@@ -294,17 +295,220 @@ impl Selection {
     }
 }
 
-// Local history tracks reorder and explicit deletions.
+// Local history tracks explicit edits, additions, deletions and restorations.
 // Untracked membership changes invalidate the history.
 const REORDER_HISTORY_LIMIT: usize = 32;
 const REORDER_HISTORY_MAX_ITEMS: usize = 16_384;
 
+#[derive(Clone)]
+pub(crate) struct InactiveRestoreHistory {
+    pub destination: collections::PlaylistId,
+    pub origin: collections::trash::RestoreOrigin,
+    pub ids: Vec<collections::PlaylistItemId>,
+    pub after: Vec<collections::PlaylistItemId>,
+    pub deletion: Option<uuid::Uuid>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WholeRestoreHistory {
+    pub playlist: collections::PlaylistId,
+    pub name: String,
+    pub revision: u64,
+    pub index: usize,
+    pub origin: collections::trash::RestoreOrigin,
+    pub deletion: Option<uuid::Uuid>,
+}
+
+#[derive(Clone)]
+struct TitleHistory {
+    id: u64,
+    persistent_id: collections::PlaylistItemId,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PlaylistRenameHistory {
+    pub playlist: collections::PlaylistId,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone)]
 struct ReorderCommand {
+    addition: bool,
+    rename: Option<PlaylistRenameHistory>,
+    title: Option<TitleHistory>,
+    whole_restore: Option<WholeRestoreHistory>,
+    inactive_restore: Option<InactiveRestoreHistory>,
     before: Vec<u64>,
     after: Vec<u64>,
     removed: Vec<PlaylistItem>,
     deletion: Option<uuid::Uuid>,
     restoration: bool,
+    source_deletion: Option<uuid::Uuid>,
+    restoration_origin: Option<collections::trash::RestoreOrigin>,
+    restoration_saved_order: Option<Vec<collections::PlaylistItemId>>,
+}
+
+/// Parked history contains no live playback or probe state.
+pub(crate) struct ParkedPlaylistHistory {
+    ids: Vec<(u64, collections::PlaylistItemId)>,
+    draft_deleted: Option<Vec<collections::PlaylistItemId>>,
+    undo: std::collections::VecDeque<ReorderCommand>,
+    redo: Vec<ReorderCommand>,
+}
+
+// Estimate retained heap payloads, not allocator bookkeeping or process RSS.
+// Capacity is used for owned buffers; shared artwork is charged conservatively.
+pub(crate) const HISTORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn history_source_bytes(source: &MediaSource) -> usize {
+    match source {
+        MediaSource::File(path) => path.capacity(),
+        MediaSource::Url(url) => url.capacity(),
+        MediaSource::Dvd { path, .. } => path.capacity(),
+        MediaSource::Cd { device, .. } => device.capacity(),
+    }
+}
+
+fn history_string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+impl ReorderCommand {
+    fn heap_bytes(&self) -> usize {
+        (self.before.capacity() + self.after.capacity()) * size_of::<u64>()
+            + self
+                .restoration_saved_order
+                .as_ref()
+                .map_or(0, |order| order.capacity() * size_of::<collections::PlaylistItemId>())
+            + self.removed.capacity() * size_of::<PlaylistItem>()
+            + self
+                .removed
+                .iter()
+                .map(|item| {
+                    history_source_bytes(&item.source)
+                        + history_string_bytes(&item.title)
+                        + history_string_bytes(&item.custom_title)
+                        + history_string_bytes(&item.artist)
+                })
+                .sum::<usize>()
+            + self
+                .title
+                .as_ref()
+                .map_or(0, |title| history_string_bytes(&title.before) + history_string_bytes(&title.after))
+            + self.rename.as_ref().map_or(0, |rename| rename.before.capacity() + rename.after.capacity())
+            + self.whole_restore.as_ref().map_or(0, |restore| restore.name.capacity())
+            + self.inactive_restore.as_ref().map_or(0, |restore| {
+                (restore.ids.capacity() + restore.after.capacity()) * size_of::<collections::PlaylistItemId>()
+            })
+    }
+}
+
+fn command_history_bytes(undo: &std::collections::VecDeque<ReorderCommand>, redo: &Vec<ReorderCommand>) -> usize {
+    (undo.capacity() + redo.capacity()) * size_of::<ReorderCommand>()
+        + undo.iter().chain(redo.iter()).map(ReorderCommand::heap_bytes).sum::<usize>()
+}
+
+/// A point-in-time set of cache references retained by undo and redo.
+/// Whole playlists protect their complete packed cache and retained manifests.
+/// This is only one input to future compaction, not a complete liveness scan.
+#[derive(Default)]
+#[allow(dead_code)] // Consumed by the compaction phase.
+pub(crate) struct HistoryCacheProtection {
+    pub(crate) playlists: HashSet<collections::PlaylistId>,
+    pub(crate) items: HashSet<(collections::PlaylistId, collections::PlaylistItemId)>,
+}
+
+impl ReorderCommand {
+    fn collect_cache_protection(&self, owner: collections::PlaylistId, protection: &mut HistoryCacheProtection) {
+        for item in &self.removed {
+            protection.items.insert((owner, item.persistent_id));
+            if let Some(origin) = self.restoration_origin {
+                protection.items.insert((origin.playlist, item.persistent_id));
+            }
+        }
+        if let Some(restore) = &self.inactive_restore {
+            for &id in &restore.ids {
+                protection.items.insert((restore.destination, id));
+                protection.items.insert((restore.origin.playlist, id));
+            }
+        }
+        if let Some(restore) = &self.whole_restore {
+            protection.playlists.insert(restore.playlist);
+            protection.playlists.insert(restore.origin.playlist);
+        }
+    }
+}
+
+/// Keep only the contiguous history nearest the current state on each side.
+/// Never jump across a command whose Trash record has been removed.
+fn prune_expired_history(
+    undo: &mut std::collections::VecDeque<ReorderCommand>,
+    redo: &mut Vec<ReorderCommand>,
+    deletion: uuid::Uuid,
+) {
+    let affected = |command: &ReorderCommand| {
+        command.deletion == Some(deletion)
+            || command.source_deletion == Some(deletion)
+            || command.inactive_restore.as_ref().is_some_and(|r| r.deletion == Some(deletion))
+            || command.whole_restore.as_ref().is_some_and(|r| r.deletion == Some(deletion))
+    };
+    if let Some(index) = undo.iter().rposition(affected) {
+        undo.drain(..=index);
+    }
+    if let Some(index) = redo.iter().rposition(affected) {
+        redo.drain(..=index);
+    }
+}
+
+impl ParkedPlaylistHistory {
+    pub(crate) fn prune_expired_deletion(&mut self, deletion: uuid::Uuid) {
+        prune_expired_history(&mut self.undo, &mut self.redo, deletion);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
+
+    pub(crate) fn collect_cache_protection(
+        &self,
+        owner: collections::PlaylistId,
+        protection: &mut HistoryCacheProtection,
+    ) {
+        for command in self.undo.iter().chain(self.redo.iter()) {
+            command.collect_cache_protection(owner, protection);
+        }
+    }
+
+    pub(crate) fn matches_draft_context(&self, current: Option<&[collections::PlaylistItemId]>) -> bool {
+        self.draft_deleted.as_deref().is_none_or(|expected| current == Some(expected))
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.draft_deleted.as_ref().map_or(0, |ids| ids.capacity() * size_of::<collections::PlaylistItemId>())
+            + self.ids.capacity() * size_of::<(u64, collections::PlaylistItemId)>()
+            + command_history_bytes(&self.undo, &self.redo)
+    }
+
+    pub(crate) fn references_restore_destination(&self, playlist: collections::PlaylistId) -> bool {
+        self.undo.iter().chain(self.redo.iter()).any(|command| {
+            command.inactive_restore.as_ref().is_some_and(|r| r.destination == playlist)
+                || command.whole_restore.as_ref().is_some_and(|r| r.playlist == playlist)
+        })
+    }
+
+    /// A successful external mutation of a referenced Trash record invalidates
+    /// the entire parked chronology, even if only part of the record was used.
+    pub(crate) fn references_deletion(&self, deletion: uuid::Uuid) -> bool {
+        self.undo.iter().chain(self.redo.iter()).any(|command| {
+            command.deletion == Some(deletion)
+                || command.source_deletion == Some(deletion)
+                || command.inactive_restore.as_ref().is_some_and(|r| r.deletion == Some(deletion))
+                || command.whole_restore.as_ref().is_some_and(|r| r.deletion == Some(deletion))
+        })
+    }
 }
 
 pub struct Playlist {
@@ -381,6 +585,89 @@ impl Playlist {
     /// the indices they now occupy.
     pub fn insert(&mut self, at: usize, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
         self.insert_impl(at, sources, false)
+    }
+
+    /// Record only explicit user additions, not imports or runtime hydration.
+    pub(crate) fn insert_recorded(&mut self, at: usize, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
+        let before = self.item_order();
+        let range = self.insert_impl(at, sources, true);
+        if !range.is_empty() {
+            if self.items.len() > REORDER_HISTORY_MAX_ITEMS {
+                self.clear_reorder_history();
+            } else {
+                self.push_history(ReorderCommand {
+                    addition: true,
+                    rename: None,
+                    title: None,
+                    whole_restore: None,
+                    inactive_restore: None,
+                    before,
+                    after: self.item_order(),
+                    removed: self.items[range.clone()].to_vec(),
+                    deletion: None,
+                    restoration: false,
+                    source_deletion: None,
+                    restoration_origin: None,
+                    restoration_saved_order: None,
+                });
+            }
+        }
+        range
+    }
+
+    pub(crate) fn history_is_addition(&self, redo: bool) -> bool {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.is_some_and(|command| command.addition)
+    }
+
+    /// Preview only the top command, without cloning the remaining history.
+    pub(crate) fn preview_addition(&self, redo: bool) -> Option<Self> {
+        if !self.history_is_addition(redo) {
+            return None;
+        }
+        self.preview_local_history(redo)
+    }
+
+    /// Preview an addition, title edit or pure reorder before persisting it.
+    /// Deletions and restorations need their own Trash transactions.
+    pub(crate) fn preview_local_history(&self, redo: bool) -> Option<Self> {
+        if !self.history_matches(redo) {
+            return None;
+        }
+        let command = if redo { self.redo_order.last()? } else { self.undo_order.back()? };
+        if command.rename.is_some()
+            || command.inactive_restore.is_some()
+            || command.whole_restore.is_some()
+            || command.restoration
+            || (!command.addition && !command.removed.is_empty())
+        {
+            return None;
+        }
+        let title = command.title.is_some();
+        let mut next = Self {
+            items: self.items.clone(),
+            current: self.current,
+            repeat: self.repeat,
+            shuffle: self.shuffle,
+            order: self.order.clone(),
+            next_id: self.next_id,
+            rng: self.rng,
+            undo_order: Default::default(),
+            redo_order: Vec::new(),
+        };
+        if redo {
+            next.redo_order.push(command.clone());
+        } else {
+            next.undo_order.push_back(command.clone());
+        }
+        let changed = if title {
+            next.replay_title_history(redo)
+        } else if redo {
+            next.redo_reorder()
+        } else {
+            next.undo_reorder()
+        };
+        changed.then_some(next)
     }
 
     pub(crate) fn insert_restored(&mut self, at: usize, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
@@ -494,9 +781,140 @@ impl Playlist {
         self.order = self.order.iter().filter_map(|&x| map.get(x).copied().flatten()).collect();
     }
 
+    pub(crate) fn collect_cache_protection(
+        &self,
+        owner: collections::PlaylistId,
+        protection: &mut HistoryCacheProtection,
+    ) {
+        for command in self.undo_order.iter().chain(self.redo_order.iter()) {
+            command.collect_cache_protection(owner, protection);
+        }
+    }
+
+    pub(crate) fn history_bytes(&self) -> usize {
+        command_history_bytes(&self.undo_order, &self.redo_order)
+    }
+
+    /// Drop the most distant steps first, keeping a contiguous chronology.
+    pub(crate) fn trim_history_to(&mut self, budget: usize) {
+        if self.history_bytes() <= budget {
+            return;
+        }
+        self.undo_order.shrink_to_fit();
+        self.redo_order.shrink_to_fit();
+        while self.history_bytes() > budget {
+            if self.redo_order.len() > self.undo_order.len() || self.undo_order.is_empty() {
+                if self.redo_order.is_empty() {
+                    break;
+                }
+                self.redo_order.remove(0);
+                self.redo_order.shrink_to_fit();
+            } else {
+                self.undo_order.pop_front();
+                self.undo_order.shrink_to_fit();
+            }
+        }
+    }
+
     pub(crate) fn clear_reorder_history(&mut self) {
-        self.undo_order.clear();
-        self.redo_order.clear();
+        self.undo_order = Default::default();
+        self.redo_order = Vec::new();
+    }
+
+    pub(crate) fn has_history(&self, redo: bool) -> bool {
+        if redo { !self.redo_order.is_empty() } else { !self.undo_order.is_empty() }
+    }
+
+    /// The nearest command is incompatible with the current state. Older
+    /// commands on that side cannot be reached without crossing this gap.
+    pub(crate) fn discard_history_branch(&mut self, redo: bool) {
+        if redo {
+            self.redo_order = Vec::new();
+        } else {
+            self.undo_order = Default::default();
+        }
+    }
+
+    /// Park local edits and durable restoration commands, including other
+    /// destinations. Draft deletions require a matching manual-save context.
+    /// Never retain a partial chronology.
+    pub(crate) fn park_history(
+        &mut self,
+        draft_context: Option<&[collections::PlaylistItemId]>,
+    ) -> Option<ParkedPlaylistHistory> {
+        if self.undo_order.is_empty() && self.redo_order.is_empty() {
+            return None;
+        }
+        let has_draft_delete = self
+            .undo_order
+            .iter()
+            .chain(self.redo_order.iter())
+            .any(|c| !c.addition && !c.restoration && !c.removed.is_empty() && c.deletion.is_none());
+        if has_draft_delete && draft_context.is_none() {
+            self.clear_reorder_history();
+            return None;
+        }
+        Some(ParkedPlaylistHistory {
+            ids: self.items.iter().map(|item| (item.id, item.persistent_id)).collect(),
+            draft_deleted: if has_draft_delete { draft_context.map(|ids| ids.to_vec()) } else { None },
+            undo: std::mem::take(&mut self.undo_order),
+            redo: std::mem::take(&mut self.redo_order),
+        })
+    }
+
+    /// Remap history to newly allocated runtime IDs. Absent items also get
+    /// fresh IDs, so a delayed probe from a previous activation cannot alias them.
+    pub(crate) fn resume_history(&mut self, mut history: ParkedPlaylistHistory) -> bool {
+        use std::collections::HashMap;
+        if !self.items.iter().map(|item| item.persistent_id).eq(history.ids.iter().map(|(_, id)| *id)) {
+            return false;
+        }
+        let mut identities: HashMap<u64, collections::PlaylistItemId> = history.ids.iter().copied().collect();
+        let mut runtime: HashMap<_, _> = self.items.iter().map(|item| (item.persistent_id, item.id)).collect();
+        if runtime.len() != self.items.len() || identities.len() != history.ids.len() {
+            return false;
+        }
+        for c in history.undo.iter().chain(history.redo.iter()) {
+            for (old, persistent) in c
+                .removed
+                .iter()
+                .map(|item| (item.id, item.persistent_id))
+                .chain(c.title.iter().map(|title| (title.id, title.persistent_id)))
+            {
+                if identities.insert(old, persistent).is_some_and(|previous| previous != persistent) {
+                    return false;
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = runtime.entry(persistent) {
+                    entry.insert(self.next_id);
+                    self.next_id += 1;
+                }
+            }
+        }
+        let remap = |old: u64| identities.get(&old).and_then(|id| runtime.get(id)).copied();
+        for c in history.undo.iter_mut().chain(history.redo.iter_mut()) {
+            for id in c.before.iter_mut().chain(c.after.iter_mut()) {
+                let Some(new) = remap(*id) else { return false };
+                *id = new;
+            }
+            for item in &mut c.removed {
+                let Some(new) = remap(item.id) else { return false };
+                item.id = new;
+                item.probed = false;
+            }
+            if let Some(title) = &mut c.title {
+                let Some(new) = remap(title.id) else { return false };
+                title.id = new;
+            }
+        }
+        let order = self.item_order();
+        if history.undo.back().is_some_and(|c| c.after != order)
+            || history.redo.last().is_some_and(|c| c.before != order)
+        {
+            return false;
+        }
+        self.undo_order = history.undo;
+        self.redo_order = history.redo;
+        true
     }
 
     fn item_order(&self) -> Vec<u64> {
@@ -517,11 +935,19 @@ impl Playlist {
             return;
         }
         self.push_history(ReorderCommand {
+            addition: false,
+            rename: None,
+            title: None,
+            whole_restore: None,
+            inactive_restore: None,
             before,
             after: order.to_vec(),
             removed: Vec::new(),
             deletion: None,
             restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
         });
     }
 
@@ -529,7 +955,14 @@ impl Playlist {
         self.redo_order.clear();
         self.undo_order.push_back(command);
         while self.undo_order.len() > REORDER_HISTORY_LIMIT
-            || self.undo_order.iter().map(|command| command.removed.len()).sum::<usize>() > REORDER_HISTORY_MAX_ITEMS
+            || self
+                .undo_order
+                .iter()
+                .map(|command| {
+                    command.removed.len() + command.inactive_restore.as_ref().map_or(0, |r| r.after.len() + r.ids.len())
+                })
+                .sum::<usize>()
+                > REORDER_HISTORY_MAX_ITEMS
         {
             self.undo_order.pop_front();
         }
@@ -547,27 +980,330 @@ impl Playlist {
         let before = self.item_order();
         self.remove_ids_inner(ids);
         self.push_history(ReorderCommand {
+            addition: false,
+            rename: None,
+            title: None,
+            whole_restore: None,
+            inactive_restore: None,
             before,
             after: self.item_order(),
             removed,
             deletion: None,
             restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
         });
     }
 
-    // A save boundary turns draft deletions into durable Trash operations.
-    // Save-mode boundaries discard deletion history rather than converting commands.
+    /// Bind a contiguous suffix of pure draft deletions to the committed
+    /// record. Each command consumes only its own subset during replay.
+    pub(crate) fn reconcile_saved_draft_deletion(&mut self, record: Option<&collections::trash::TrashRecord>) {
+        let is_draft =
+            |c: &ReorderCommand| !c.addition && !c.restoration && !c.removed.is_empty() && c.deletion.is_none();
+        let count = self.undo_order.iter().filter(|c| is_draft(c)).count();
+        if count == 0 && !self.redo_order.iter().any(is_draft) {
+            return;
+        }
+        let matched = record.and_then(|record| {
+            if count == 0 || !self.redo_order.is_empty() {
+                return None;
+            }
+            let commands: Vec<_> = self.undo_order.iter().skip(self.undo_order.len() - count).collect();
+            if !commands.iter().all(|c| is_draft(c)) {
+                return None;
+            }
+            let collections::trash::TrashContent::Items { before, removed } = &record.content else {
+                return None;
+            };
+            let ids: std::collections::HashMap<_, _> = self
+                .items
+                .iter()
+                .chain(commands.iter().flat_map(|c| c.removed.iter()))
+                .map(|item| (item.id, item.persistent_id))
+                .collect();
+            if !commands
+                .first()?
+                .before
+                .iter()
+                .map(|id| ids.get(id).copied())
+                .eq(before.entries.iter().map(|e| Some(e.id)))
+                || !commands.last()?.after.iter().copied().eq(self.items.iter().map(|item| item.id))
+                || commands.windows(2).any(|pair| pair[0].after != pair[1].before)
+            {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            for command in commands {
+                let runtime: HashSet<_> = command.removed.iter().map(|item| item.id).collect();
+                if !command.before.iter().filter(|id| !runtime.contains(id)).copied().eq(command.after.iter().copied())
+                {
+                    return None;
+                }
+                for item in &command.removed {
+                    if !seen.insert(item.persistent_id)
+                        || !removed.contains(&item.persistent_id)
+                        || !before.entries.iter().any(|e| {
+                            e.id == item.persistent_id
+                                && e.source == item.source
+                                && e.custom_title == item.custom_title
+                                && e.thumbnail_selection == item.thumbnail_selection
+                        })
+                    {
+                        return None;
+                    }
+                }
+            }
+            if seen.len() != removed.len() {
+                return None;
+            }
+            Some(record.id)
+        });
+        if let Some(id) = matched {
+            for command in self.undo_order.iter_mut().rev().take(count) {
+                command.deletion = Some(id);
+            }
+        } else {
+            self.clear_draft_delete_history();
+        }
+    }
+
+    // Saving can consolidate draft deletions into a new Trash record. Keep
+    // durable commands intact unless a draft deletion makes the chain unsafe.
     pub(crate) fn clear_draft_delete_history(&mut self) {
-        if self.undo_order.iter().chain(self.redo_order.iter()).any(|command| !command.removed.is_empty()) {
+        if self.undo_order.iter().chain(self.redo_order.iter()).any(|command| {
+            !command.addition && !command.restoration && !command.removed.is_empty() && command.deletion.is_none()
+        }) {
             self.clear_reorder_history();
         }
+    }
+
+    pub(crate) fn prune_expired_deletion(&mut self, deletion: uuid::Uuid) {
+        prune_expired_history(&mut self.undo_order, &mut self.redo_order, deletion);
+    }
+
+    /// A restore outside the active playlist may consume an earlier deletion.
+    /// A compensating record belongs to the destination and cannot safely be
+    /// substituted into an older deletion command for the source playlist.
+    pub(crate) fn invalidate_consumed_deletion_history(&mut self, deletion: uuid::Uuid) {
+        if self.undo_order.iter().chain(self.redo_order.iter()).any(|command| {
+            command.deletion == Some(deletion)
+                || command.inactive_restore.as_ref().is_some_and(|r| r.deletion == Some(deletion))
+                || command.whole_restore.as_ref().is_some_and(|r| r.deletion == Some(deletion))
+        }) {
+            self.clear_reorder_history();
+        }
+    }
+
+    pub(crate) fn record_whole_restore(&mut self, restore: WholeRestoreHistory) {
+        if self.items.len() > REORDER_HISTORY_MAX_ITEMS {
+            self.clear_reorder_history();
+            return;
+        }
+        let order = self.item_order();
+        self.push_history(ReorderCommand {
+            addition: false,
+            rename: None,
+            title: None,
+            whole_restore: Some(restore),
+            inactive_restore: None,
+            before: order.clone(),
+            after: order,
+            removed: Vec::new(),
+            deletion: None,
+            restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
+        });
+    }
+
+    pub(crate) fn whole_restore_history(&self, redo: bool) -> Option<WholeRestoreHistory> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.and_then(|command| command.whole_restore.clone())
+    }
+
+    pub(crate) fn finish_whole_restore_history(&mut self, redo: bool, deletion: Option<uuid::Uuid>) {
+        if redo {
+            if let Some(mut command) = self.redo_order.pop() {
+                if let Some(restore) = &mut command.whole_restore {
+                    restore.deletion = deletion;
+                }
+                self.undo_order.push_back(command);
+            }
+        } else if let Some(mut command) = self.undo_order.pop_back() {
+            if let Some(restore) = &mut command.whole_restore {
+                restore.deletion = deletion;
+            }
+            self.redo_order.push(command);
+        }
+    }
+
+    pub(crate) fn record_inactive_restore(&mut self, restore: InactiveRestoreHistory) {
+        if restore.after.len() + restore.ids.len() > REORDER_HISTORY_MAX_ITEMS
+            || self.items.len() > REORDER_HISTORY_MAX_ITEMS
+        {
+            self.clear_reorder_history();
+            return;
+        }
+        let order = self.item_order();
+        self.push_history(ReorderCommand {
+            addition: false,
+            rename: None,
+            title: None,
+            whole_restore: None,
+            inactive_restore: Some(restore),
+            before: order.clone(),
+            after: order,
+            removed: Vec::new(),
+            deletion: None,
+            restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
+        });
+    }
+
+    pub(crate) fn inactive_restore_history(&self, redo: bool) -> Option<InactiveRestoreHistory> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.and_then(|command| command.inactive_restore.clone())
+    }
+
+    pub(crate) fn finish_inactive_restore_history(&mut self, redo: bool, deletion: Option<uuid::Uuid>) {
+        // The caller has validated the top command and committed the disk operation.
+        if redo {
+            if let Some(mut command) = self.redo_order.pop() {
+                if let Some(restore) = &mut command.inactive_restore {
+                    restore.deletion = deletion;
+                }
+                self.undo_order.push_back(command);
+            }
+        } else if let Some(mut command) = self.undo_order.pop_back() {
+            if let Some(restore) = &mut command.inactive_restore {
+                restore.deletion = deletion;
+            }
+            self.redo_order.push(command);
+        }
+    }
+
+    pub(crate) fn record_playlist_rename(&mut self, change: PlaylistRenameHistory) {
+        if change.before == change.after {
+            return;
+        }
+        if self.items.len() > REORDER_HISTORY_MAX_ITEMS {
+            self.clear_reorder_history();
+            return;
+        }
+        let order = self.item_order();
+        self.push_history(ReorderCommand {
+            addition: false,
+            rename: Some(change),
+            title: None,
+            whole_restore: None,
+            inactive_restore: None,
+            before: order.clone(),
+            after: order,
+            removed: Vec::new(),
+            deletion: None,
+            restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
+        });
+    }
+
+    pub(crate) fn playlist_rename_history(&self, redo: bool) -> Option<PlaylistRenameHistory> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.and_then(|command| command.rename.clone())
+    }
+
+    pub(crate) fn finish_playlist_rename_history(&mut self, redo: bool) {
+        if redo {
+            if let Some(command) = self.redo_order.pop() {
+                self.undo_order.push_back(command);
+            }
+        } else if let Some(command) = self.undo_order.pop_back() {
+            self.redo_order.push(command);
+        }
+    }
+
+    pub(crate) fn set_item_title_recorded(&mut self, id: u64, title: &str) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else { return false };
+        let title = title.trim();
+        if item.custom_title.is_none() && title == item.display_title() {
+            return false;
+        }
+        let after = (!title.is_empty()).then(|| title.to_owned());
+        if item.custom_title == after {
+            return false;
+        }
+        let change = TitleHistory {
+            id,
+            persistent_id: item.persistent_id,
+            before: item.custom_title.clone(),
+            after: after.clone(),
+        };
+        item.custom_title = after;
+        if self.items.len() > REORDER_HISTORY_MAX_ITEMS {
+            self.clear_reorder_history();
+            return true;
+        }
+        let order = self.item_order();
+        self.push_history(ReorderCommand {
+            addition: false,
+            rename: None,
+            title: Some(change),
+            whole_restore: None,
+            inactive_restore: None,
+            before: order.clone(),
+            after: order,
+            removed: Vec::new(),
+            deletion: None,
+            restoration: false,
+            source_deletion: None,
+            restoration_origin: None,
+            restoration_saved_order: None,
+        });
+        true
+    }
+
+    pub(crate) fn history_title_item(&self, redo: bool) -> Option<collections::PlaylistItemId> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.and_then(|command| command.title.as_ref().map(|title| title.persistent_id))
+    }
+
+    pub(crate) fn replay_title_history(&mut self, redo: bool) -> bool {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        let Some(change) = command.and_then(|command| command.title.clone()) else { return false };
+        if !self.history_matches(redo) {
+            return false;
+        }
+        let Some(item) =
+            self.items.iter_mut().find(|item| item.id == change.id && item.persistent_id == change.persistent_id)
+        else {
+            return false;
+        };
+        let (expected, replacement) = if redo { (change.before, change.after) } else { (change.after, change.before) };
+        if item.custom_title != expected {
+            return false;
+        }
+        item.custom_title = replacement;
+        if redo {
+            if let Some(command) = self.redo_order.pop() {
+                self.undo_order.push_back(command);
+            }
+        } else if let Some(command) = self.undo_order.pop_back() {
+            self.redo_order.push(command);
+        }
+        true
     }
 
     pub(crate) fn runtime_item_order(&self) -> Vec<u64> {
         self.item_order()
     }
 
-    pub(crate) fn record_restoration(&mut self, before: Vec<u64>) {
+    pub(crate) fn record_restoration(&mut self, before: Vec<u64>, origin: collections::trash::RestoreOrigin) {
+        let source_deletion = origin.deletion;
         let after = self.item_order();
         if before == after {
             return;
@@ -579,8 +1315,90 @@ impl Playlist {
             self.clear_reorder_history();
             return;
         }
-        let removed = self.items.iter().filter(|item| !old.contains(&item.id)).cloned().collect();
-        self.push_history(ReorderCommand { before, after, removed, deletion: None, restoration: true });
+        let removed: Vec<_> = self.items.iter().filter(|item| !old.contains(&item.id)).cloned().collect();
+        // An older deletion can only be replayed if this restore used its entire
+        // record. A partial restore consumes the same Trash UUID but changes
+        // its contents, making the old undo command unsafe.
+        if self.undo_order.iter().any(|command| {
+            command.deletion == Some(source_deletion)
+                && !command.restoration
+                && command.removed.iter().map(|item| item.persistent_id).collect::<HashSet<_>>()
+                    != removed.iter().map(|item| item.persistent_id).collect::<HashSet<_>>()
+        }) {
+            self.clear_reorder_history();
+        }
+        self.push_history(ReorderCommand {
+            addition: false,
+            rename: None,
+            title: None,
+            whole_restore: None,
+            inactive_restore: None,
+            before,
+            after,
+            removed,
+            deletion: None,
+            restoration: true,
+            source_deletion: Some(source_deletion),
+            restoration_origin: Some(origin),
+            restoration_saved_order: None,
+        });
+    }
+
+    pub(crate) fn record_restoration_saved_order(&mut self, order: Vec<collections::PlaylistItemId>) {
+        if let Some(command) = self.undo_order.back_mut().filter(|command| command.restoration) {
+            command.restoration_saved_order = Some(order);
+        }
+    }
+
+    /// Once the compensating deletion is durable, keep an earlier Delete and
+    /// its corresponding Restore pointing at the replacement Trash record.
+    /// A replayed Redo Delete must likewise update a pending Redo Restore.
+    pub(crate) fn rebind_history_deletion(
+        &mut self,
+        old: uuid::Uuid,
+        new: uuid::Uuid,
+        ids: &[collections::PlaylistItemId],
+    ) {
+        let expected: HashSet<_> = ids.iter().copied().collect();
+        for command in self.undo_order.iter_mut().chain(self.redo_order.iter_mut()) {
+            if (command.deletion == Some(old) || command.restoration && command.source_deletion == Some(old))
+                && command.removed.iter().map(|item| item.persistent_id).collect::<HashSet<_>>() == expected
+            {
+                command.deletion = Some(new);
+                if command.restoration {
+                    command.source_deletion = Some(new);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn history_source_deletion(&self, redo: bool) -> Option<uuid::Uuid> {
+        let command = if redo { self.redo_order.last() } else { self.undo_order.back() };
+        command.filter(|command| command.restoration).and_then(|command| command.source_deletion)
+    }
+
+    /// Reconstruct the persistent order for an active restoration. Runtime IDs
+    /// remain in the existing command history; removed entries supply IDs on Redo.
+    pub(crate) fn manual_restore_history(
+        &self,
+        destination: collections::PlaylistId,
+        redo: bool,
+    ) -> Option<InactiveRestoreHistory> {
+        let command = if redo { self.redo_order.last()? } else { self.undo_order.back()? };
+        let origin = command.restoration_origin?;
+        let persistent: std::collections::HashMap<_, _> =
+            command.removed.iter().chain(self.items.iter()).map(|item| (item.id, item.persistent_id)).collect();
+        let after = match &command.restoration_saved_order {
+            Some(order) => order.clone(),
+            None => command.after.iter().map(|id| persistent.get(id).copied()).collect::<Option<Vec<_>>>()?,
+        };
+        Some(InactiveRestoreHistory {
+            destination,
+            origin,
+            ids: command.removed.iter().map(|item| item.persistent_id).collect(),
+            after,
+            deletion: command.deletion,
+        })
     }
 
     pub(crate) fn history_is_restoration(&self, redo: bool) -> bool {
@@ -620,12 +1438,17 @@ impl Playlist {
 
     /// Replay against the expected membership/order, without replacing surviving items.
     pub(crate) fn undo_reorder(&mut self) -> bool {
+        if self.undo_order.back().is_some_and(|c| {
+            c.inactive_restore.is_some() || c.whole_restore.is_some() || c.title.is_some() || c.rename.is_some()
+        }) {
+            return false;
+        }
         let Some(mut command) = self.undo_order.pop_back() else { return false };
         if !self.items.iter().map(|item| item.id).eq(command.after.iter().copied()) {
             self.clear_reorder_history();
             return false;
         }
-        if command.restoration {
+        if command.restoration || command.addition {
             let ids: HashSet<_> = command.removed.iter().map(|item| item.id).collect();
             command.removed = self.items.iter().filter(|item| ids.contains(&item.id)).cloned().collect();
             self.remove_ids_inner(&ids);
@@ -644,12 +1467,17 @@ impl Playlist {
     }
 
     pub(crate) fn redo_reorder(&mut self) -> bool {
+        if self.redo_order.last().is_some_and(|c| {
+            c.inactive_restore.is_some() || c.whole_restore.is_some() || c.title.is_some() || c.rename.is_some()
+        }) {
+            return false;
+        }
         let Some(mut command) = self.redo_order.pop() else { return false };
         if !self.items.iter().map(|item| item.id).eq(command.before.iter().copied()) {
             self.clear_reorder_history();
             return false;
         }
-        if command.restoration {
+        if command.restoration || command.addition {
             let start = self.items.len();
             self.items.extend(command.removed.iter().cloned().map(|mut item| {
                 item.probed = false;
@@ -1081,6 +1909,27 @@ mod tests {
     }
 
     #[test]
+    fn playlist_add_history_preserves_identity_and_order() {
+        let mut p = pl(&["a", "c"]);
+        p.current = Some(1);
+        let current = p.items[1].id;
+        let range = p.insert_recorded(1, vec![MediaSource::File(PathBuf::from("b"))]);
+        let id = p.items[range.start].persistent_id;
+        assert!(p.history_is_addition(false));
+        assert_eq!(names(&p.preview_addition(false).unwrap()), ["a", "c"]);
+        assert_eq!(names(&p), ["a", "b", "c"]);
+        assert!(p.undo_reorder());
+        assert_eq!(p.items[p.current.unwrap()].id, current);
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["a", "b", "c"]);
+        assert_eq!(p.items[1].persistent_id, id);
+        assert_eq!(p.items[p.current.unwrap()].id, current);
+        assert!(p.undo_reorder());
+        p.insert_recorded(0, vec![MediaSource::File(PathBuf::from("d"))]);
+        assert!(!p.redo_reorder());
+    }
+
+    #[test]
     fn moving_duplicate_sources_preserves_persistent_item_ids() {
         let mut p = pl(&["first.mp4", "first.mp4"]);
         let first = p.items[0].persistent_id;
@@ -1204,6 +2053,88 @@ mod tests {
     }
 
     #[test]
+    fn playlist_rename_history_chronology() {
+        let mut p = pl(&["a", "b"]);
+        let playlist = collections::PlaylistId::new();
+        let id = p.items[0].id;
+        assert!(p.set_item_title_recorded(id, "Edited"));
+        p.record_playlist_rename(PlaylistRenameHistory { playlist, before: "Old".into(), after: "New".into() });
+        assert_eq!(p.playlist_rename_history(false).unwrap().playlist, playlist);
+        assert!(!p.undo_reorder());
+        p.finish_playlist_rename_history(false);
+        assert!(p.replay_title_history(false));
+        assert!(p.replay_title_history(true));
+        assert_eq!(p.playlist_rename_history(true).unwrap().after, "New");
+        p.finish_playlist_rename_history(true);
+        assert_eq!(p.playlist_rename_history(false).unwrap().before, "Old");
+    }
+
+    #[test]
+    fn playlist_title_history_rename_reset_and_reorder() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[1].id;
+        let persistent = p.items[1].persistent_id;
+        p.current = Some(1);
+        assert!(p.set_item_title_recorded(id, "Edited"));
+        p.move_selected(&[id], true);
+        assert!(p.set_item_title_recorded(id, ""));
+        assert_eq!(p.history_title_item(false), Some(persistent));
+        assert!(p.replay_title_history(false));
+        assert_eq!(p.items[0].custom_title.as_deref(), Some("Edited"));
+        assert!(p.undo_reorder());
+        assert!(p.replay_title_history(false));
+        assert_eq!(p.items[1].custom_title, None);
+        assert_eq!(p.current, Some(1));
+        assert!(p.replay_title_history(true));
+        assert!(p.redo_reorder());
+        assert!(p.replay_title_history(true));
+        assert_eq!(p.items[0].persistent_id, persistent);
+        assert_eq!(p.items[0].custom_title, None);
+        assert_eq!(p.current, Some(0));
+    }
+
+    #[test]
+    fn history_integration_preview_preserves_mixed_chronology() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[1].id;
+        let persistent = p.items[1].persistent_id;
+        p.current = Some(1);
+        assert!(p.set_item_title_recorded(id, "Edited"));
+        p.move_selected(&[id], true);
+        let preview = p.preview_local_history(false).unwrap();
+        assert_eq!(names(&preview), ["a", "b", "c"]);
+        assert_eq!(names(&p), ["b", "a", "c"]);
+        assert_eq!(preview.items[preview.current.unwrap()].persistent_id, persistent);
+        assert!(p.undo_reorder());
+        let preview = p.preview_local_history(false).unwrap();
+        assert_eq!(preview.items[1].custom_title, None);
+        assert_eq!(p.items[1].custom_title.as_deref(), Some("Edited"));
+        assert!(p.replay_title_history(false));
+        assert_eq!(p.preview_local_history(true).unwrap().items[1].custom_title.as_deref(), Some("Edited"));
+        assert!(p.replay_title_history(true));
+        assert_eq!(names(&p.preview_local_history(true).unwrap()), ["b", "a", "c"]);
+        assert!(p.redo_reorder());
+        p.remove_ids_recorded(&HashSet::from([id]));
+        assert!(p.preview_local_history(false).is_none());
+    }
+
+    #[test]
+    fn playlist_title_history_conflict_and_redo_branch() {
+        let mut p = pl(&["a", "b"]);
+        let id = p.items[0].id;
+        assert!(p.set_item_title_recorded(id, "One"));
+        p.items[0].custom_title = Some("External".into());
+        assert!(!p.replay_title_history(false));
+        assert_eq!(p.items[0].custom_title.as_deref(), Some("External"));
+        p.items[0].custom_title = Some("One".into());
+        assert!(p.replay_title_history(false));
+        assert!(!p.set_item_title_recorded(id, ""));
+        assert!(p.history_title_item(true).is_some());
+        assert!(p.set_item_title_recorded(id, "Two"));
+        assert!(p.history_title_item(true).is_none());
+    }
+
+    #[test]
     fn playlist_reorder_undo_redo_preserves_current_metadata_and_shuffle() {
         let mut p = pl(&["a", "b", "c"]);
         p.current = Some(1);
@@ -1247,6 +2178,109 @@ mod tests {
     }
 
     #[test]
+    fn playlist_inactive_restore_history_shares_reorder_chronology() {
+        let mut p = pl(&["a", "b"]);
+        let id = p.items[1].id;
+        p.move_selected(&[id], true);
+        let restored = collections::PlaylistItemId::new();
+        p.record_inactive_restore(InactiveRestoreHistory {
+            destination: collections::PlaylistId::new(),
+            origin: collections::trash::RestoreOrigin {
+                playlist: collections::PlaylistId::new(),
+                deletion: uuid::Uuid::new_v4(),
+            },
+            ids: vec![restored],
+            after: vec![restored],
+            deletion: None,
+        });
+        assert!(p.history_matches(false));
+        assert!(!p.undo_reorder()); // Disk operation must commit first.
+        let deletion = uuid::Uuid::new_v4();
+        p.finish_inactive_restore_history(false, Some(deletion));
+        assert_eq!(names(&p), ["b", "a"]);
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "b"]);
+        assert!(p.redo_reorder());
+        assert_eq!(p.inactive_restore_history(true).unwrap().deletion, Some(deletion));
+        p.finish_inactive_restore_history(true, None);
+        assert_eq!(names(&p), ["b", "a"]);
+        assert!(p.inactive_restore_history(false).unwrap().deletion.is_none());
+    }
+
+    #[test]
+    fn playlist_whole_restore_history_shares_reorder_chronology() {
+        let mut p = pl(&["a", "b"]);
+        let id = p.items[1].id;
+        p.move_selected(&[id], true);
+        let playlist = collections::PlaylistId::new();
+        p.record_whole_restore(WholeRestoreHistory {
+            playlist,
+            name: "Restored".into(),
+            revision: 1,
+            index: 1,
+            origin: collections::trash::RestoreOrigin { playlist, deletion: uuid::Uuid::new_v4() },
+            deletion: None,
+        });
+        assert!(p.history_matches(false));
+        assert!(!p.undo_reorder());
+        let deletion = uuid::Uuid::new_v4();
+        p.finish_whole_restore_history(false, Some(deletion));
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "b"]);
+        assert!(p.redo_reorder());
+        assert!(!p.redo_reorder());
+        assert_eq!(p.whole_restore_history(true).unwrap().deletion, Some(deletion));
+        p.finish_whole_restore_history(true, None);
+        assert_eq!(names(&p), ["b", "a"]);
+        assert!(p.whole_restore_history(false).unwrap().deletion.is_none());
+    }
+
+    #[test]
+    fn playlist_structural_draft_restore_history_uses_saved_order() {
+        let mut p = pl(&["d", "a", "draft-only"]);
+        let destination = collections::PlaylistId::new();
+        let origin = collections::trash::RestoreOrigin { playlist: destination, deletion: uuid::Uuid::new_v4() };
+        let before = p.runtime_item_order();
+        let at = p.insert_restored(2, vec![MediaSource::File(PathBuf::from("b"))]).start;
+        let b = p.items[at].persistent_id;
+        let c = collections::PlaylistItemId::new();
+        let saved = vec![p.items[1].persistent_id, b, c, p.items[0].persistent_id];
+        p.record_restoration(before, origin);
+        p.record_restoration_saved_order(saved.clone());
+        assert_eq!(p.manual_restore_history(destination, false).unwrap().after, saved);
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["d", "a", "draft-only"]);
+        assert_eq!(p.manual_restore_history(destination, true).unwrap().after, saved);
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["d", "a", "b", "draft-only"]);
+    }
+
+    #[test]
+    fn playlist_manual_restore_history_preserves_persistent_order() {
+        let mut p = pl(&["a", "c"]);
+        let destination = collections::PlaylistId::new();
+        let origin = collections::trash::RestoreOrigin { playlist: destination, deletion: uuid::Uuid::new_v4() };
+        let before = p.runtime_item_order();
+        let at = p.insert_restored(1, vec![MediaSource::File(PathBuf::from("b"))]).start;
+        let id = p.items[at].persistent_id;
+        let order: Vec<_> = p.items.iter().map(|item| item.persistent_id).collect();
+        p.record_restoration(before, origin);
+        let undo = p.manual_restore_history(destination, false).unwrap();
+        assert_eq!(undo.after, order);
+        assert_eq!(undo.ids, vec![id]);
+        assert_eq!(undo.origin, origin);
+        assert!(p.undo_reorder());
+        let deletion = uuid::Uuid::new_v4();
+        p.set_redo_restoration_deletion(deletion);
+        let redo = p.manual_restore_history(destination, true).unwrap();
+        assert_eq!(redo.after, order);
+        assert_eq!(redo.ids, vec![id]);
+        assert_eq!(redo.origin, origin);
+        assert_eq!(redo.deletion, Some(deletion));
+        assert!(p.redo_reorder());
+    }
+
+    #[test]
     fn playlist_restore_history_preserves_prior_reorder_and_identity() {
         let mut p = pl(&["a", "c"]);
         let id = p.items[1].id;
@@ -1254,7 +2288,13 @@ mod tests {
         let before = p.runtime_item_order();
         let at = p.insert_restored(1, vec![MediaSource::File(PathBuf::from("b"))]).start;
         let persistent = p.items[at].persistent_id;
-        p.record_restoration(before);
+        p.record_restoration(
+            before,
+            collections::trash::RestoreOrigin {
+                playlist: collections::PlaylistId::new(),
+                deletion: uuid::Uuid::new_v4(),
+            },
+        );
         assert!(p.history_is_restoration(false));
         assert!(p.undo_reorder());
         assert_eq!(names(&p), ["c", "a"]);
@@ -1267,6 +2307,174 @@ mod tests {
         assert!(p.redo_reorder());
         assert_eq!(names(&p), ["c", "b", "a"]);
         assert_eq!(p.items[1].persistent_id, persistent);
+    }
+
+    #[test]
+    fn playlist_delete_restore_history_rebinds_consumed_trash_ids() {
+        let mut p = pl(&["a", "b", "c"]);
+        let deleted = p.items[1].clone();
+        let original = uuid::Uuid::new_v4();
+        let after_undo_restore = uuid::Uuid::new_v4();
+        let after_redo_delete = uuid::Uuid::new_v4();
+        p.remove_ids_recorded(&HashSet::from([deleted.id]));
+        p.set_latest_history_deletion(Some(original));
+        let before = p.runtime_item_order();
+        // A successful persistent Restore inserts the item with its original ID.
+        p.items.insert(1, deleted.clone());
+        p.rebuild_order();
+        p.record_restoration(
+            before,
+            collections::trash::RestoreOrigin { playlist: collections::PlaylistId::new(), deletion: original },
+        );
+        assert!(p.undo_reorder()); // Undo Restore: durable delete created B.
+        p.set_redo_restoration_deletion(after_undo_restore);
+        p.rebind_history_deletion(original, after_undo_restore, &[deleted.persistent_id]);
+        assert_eq!(p.history_deletion(false), Some(after_undo_restore));
+        assert!(p.undo_reorder()); // Undo original Delete: restore B.
+        assert_eq!(names(&p), ["a", "b", "c"]);
+        assert!(p.redo_reorder()); // Redo Delete: durable delete created C.
+        p.set_latest_history_deletion(Some(after_redo_delete));
+        p.rebind_history_deletion(after_undo_restore, after_redo_delete, &[deleted.persistent_id]);
+        assert_eq!(p.history_deletion(true), Some(after_redo_delete));
+        assert!(p.redo_reorder()); // Redo Restore: restore C.
+        assert_eq!(names(&p), ["a", "b", "c"]);
+        assert_eq!(p.items[1].persistent_id, deleted.persistent_id);
+    }
+
+    #[test]
+    fn playlist_partial_restore_invalidates_incompatible_delete_history() {
+        let mut p = pl(&["a", "b", "c"]);
+        let removed = [p.items[1].clone(), p.items[2].clone()];
+        let deletion = uuid::Uuid::new_v4();
+        p.remove_ids_recorded(&HashSet::from([removed[0].id, removed[1].id]));
+        p.set_latest_history_deletion(Some(deletion));
+        let before = p.runtime_item_order();
+        p.items.push(removed[0].clone());
+        p.rebuild_order();
+        p.record_restoration(
+            before,
+            collections::trash::RestoreOrigin { playlist: collections::PlaylistId::new(), deletion },
+        );
+        assert_eq!(p.undo_order.len(), 1);
+        assert!(p.history_is_restoration(false));
+    }
+
+    #[test]
+    fn playlist_history_lifecycle_converts_exact_draft_delete() {
+        let mut p = pl(&["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"]);
+        let mut before = collections::PlaylistManifest::new("Test".into());
+        before.entries = p
+            .items
+            .iter()
+            .map(|item| collections::PlaylistEntry {
+                id: item.persistent_id,
+                source: item.source.clone(),
+                custom_title: item.custom_title.clone(),
+                thumbnail_selection: item.thumbnail_selection,
+            })
+            .collect();
+        let id = p.items[1].id;
+        let removed = vec![p.items[1].persistent_id];
+        let record = collections::trash::TrashRecord::new(
+            collections::CollectionId::new(),
+            collections::trash::TrashContent::Items { before, removed },
+        )
+        .unwrap();
+        p.remove_ids_recorded(&HashSet::from([id]));
+        p.reconcile_saved_draft_deletion(Some(&record));
+        assert_eq!(p.history_deletion(false), Some(record.id));
+        assert!(p.undo_reorder());
+        assert_eq!(p.history_deletion(true), Some(record.id));
+        assert!(p.redo_reorder());
+    }
+
+    #[test]
+    fn playlist_history_lifecycle_multiple_draft_deletes() {
+        let mut p = pl(&["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"]);
+        let mut before = collections::PlaylistManifest::new("Test".into());
+        before.entries = p
+            .items
+            .iter()
+            .map(|item| collections::PlaylistEntry {
+                id: item.persistent_id,
+                source: item.source.clone(),
+                custom_title: item.custom_title.clone(),
+                thumbnail_selection: item.thumbnail_selection,
+            })
+            .collect();
+        let first = p.items[0].id;
+        let second = p.items[1].id;
+        let removed = vec![p.items[0].persistent_id, p.items[1].persistent_id];
+        let record = collections::trash::TrashRecord::new(
+            collections::CollectionId::new(),
+            collections::trash::TrashContent::Items { before, removed },
+        )
+        .unwrap();
+        p.remove_ids_recorded(&HashSet::from([first]));
+        p.remove_ids_recorded(&HashSet::from([second]));
+        p.reconcile_saved_draft_deletion(Some(&record));
+        assert_eq!(p.history_deletion(false), Some(record.id));
+        assert!(p.undo_reorder());
+        assert_eq!(p.history_deletion(false), Some(record.id));
+        assert!(p.undo_reorder());
+        assert_eq!(p.items.len(), 3);
+        assert!(p.redo_reorder());
+        let replacement = uuid::Uuid::new_v4();
+        p.set_latest_history_deletion(Some(replacement));
+        assert_eq!(p.history_deletion(false), Some(replacement));
+        assert_eq!(p.history_deletion(true), Some(record.id));
+    }
+
+    #[test]
+    fn playlist_history_lifecycle_rejects_consolidated_draft_deletes() {
+        let mut p = pl(&["a", "b", "c"]);
+        let first = p.items[0].id;
+        let second = p.items[1].id;
+        p.remove_ids_recorded(&HashSet::from([first]));
+        p.remove_ids_recorded(&HashSet::from([second]));
+        p.reconcile_saved_draft_deletion(None);
+        assert!(!p.undo_reorder());
+    }
+
+    #[test]
+    fn playlist_history_lifecycle_manual_save_preserves_durable_delete() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[1].id;
+        let deletion = uuid::Uuid::new_v4();
+        p.remove_ids_recorded(&HashSet::from([id]));
+        p.set_latest_history_deletion(Some(deletion));
+        p.clear_draft_delete_history();
+        assert_eq!(p.history_deletion(false), Some(deletion));
+        assert!(p.undo_reorder());
+        p.clear_draft_delete_history();
+        assert_eq!(p.history_deletion(true), Some(deletion));
+        p.reconcile_saved_draft_deletion(None);
+        assert_eq!(p.history_deletion(true), Some(deletion));
+        assert!(p.redo_reorder());
+    }
+
+    #[test]
+    fn playlist_history_lifecycle_restore_survives_boundaries() {
+        let mut p = pl(&["a", "c"]);
+        let before = p.runtime_item_order();
+        p.insert_restored(1, vec![MediaSource::File(PathBuf::from("b"))]);
+        p.record_restoration(
+            before,
+            collections::trash::RestoreOrigin {
+                playlist: collections::PlaylistId::new(),
+                deletion: uuid::Uuid::new_v4(),
+            },
+        );
+        p.clear_draft_delete_history();
+        p.reconcile_saved_draft_deletion(None);
+        assert!(p.history_is_restoration(false));
+        assert!(p.undo_reorder());
+        let deletion = uuid::Uuid::new_v4();
+        p.set_redo_restoration_deletion(deletion);
+        p.clear_draft_delete_history();
+        p.reconcile_saved_draft_deletion(None);
+        assert_eq!(p.history_deletion(true), Some(deletion));
+        assert!(p.redo_reorder());
     }
 
     #[test]
@@ -1302,6 +2510,356 @@ mod tests {
         assert!(!p.undo_reorder());
         p.clear();
         assert!(!p.redo_reorder());
+    }
+
+    #[test]
+    fn history_cache_protection_redo_and_parked_addition() {
+        let owner = collections::PlaylistId::new();
+        let mut p = pl(&["a"]);
+        p.insert_recorded(1, vec![MediaSource::File(PathBuf::from("b"))]);
+        let added = p.items[1].persistent_id;
+        assert!(p.undo_reorder());
+        let mut protection = HistoryCacheProtection::default();
+        p.collect_cache_protection(owner, &mut protection);
+        assert_eq!(protection.items, HashSet::from([(owner, added)]));
+        let parked = p.park_history(None).unwrap();
+        let mut protection = HistoryCacheProtection::default();
+        parked.collect_cache_protection(owner, &mut protection);
+        assert_eq!(protection.items, HashSet::from([(owner, added)]));
+        assert!(p.resume_history(parked));
+        p.clear_reorder_history();
+        let mut protection = HistoryCacheProtection::default();
+        p.collect_cache_protection(owner, &mut protection);
+        assert!(protection.items.is_empty());
+    }
+
+    #[test]
+    fn history_cache_protection_restore_destinations_and_origins() {
+        let owner = collections::PlaylistId::new();
+        let source = collections::PlaylistId::new();
+        let destination = collections::PlaylistId::new();
+        let whole = collections::PlaylistId::new();
+        let origin = collections::trash::RestoreOrigin { playlist: source, deletion: uuid::Uuid::new_v4() };
+        let mut p = pl(&["a"]);
+        let before = p.runtime_item_order();
+        let at = p.insert_restored(1, vec![MediaSource::File(PathBuf::from("b"))]).start;
+        let local = p.items[at].persistent_id;
+        p.record_restoration(before, origin);
+        let remote = collections::PlaylistItemId::new();
+        p.record_inactive_restore(InactiveRestoreHistory {
+            destination,
+            origin,
+            ids: vec![remote],
+            after: vec![remote],
+            deletion: None,
+        });
+        p.record_whole_restore(WholeRestoreHistory {
+            playlist: whole,
+            name: "Restored".into(),
+            revision: 1,
+            index: 1,
+            origin: collections::trash::RestoreOrigin { playlist: whole, deletion: uuid::Uuid::new_v4() },
+            deletion: None,
+        });
+        p.finish_whole_restore_history(false, Some(uuid::Uuid::new_v4()));
+        let mut protection = HistoryCacheProtection::default();
+        p.collect_cache_protection(owner, &mut protection);
+        assert_eq!(
+            protection.items,
+            HashSet::from([(owner, local), (source, local), (destination, remote), (source, remote)])
+        );
+        assert_eq!(protection.playlists, HashSet::from([whole]));
+    }
+
+    #[test]
+    fn playlist_history_scope_park_and_remap_addition_and_reorder() {
+        let mut p = pl(&["a", "c"]);
+        p.insert_recorded(1, vec![MediaSource::File(PathBuf::from("b"))]);
+        let added = p.items[1].persistent_id;
+        let runtime_id = p.items[1].id;
+        p.move_selected(&[runtime_id], true);
+        assert!(p.undo_reorder());
+        assert!(p.undo_reorder());
+        let ids: Vec<_> = p.items.iter().map(|item| item.persistent_id).collect();
+        let old_max = p.next_id;
+        let history = p.park_history(None).unwrap();
+        p.clear();
+        p.add(vec![MediaSource::File(PathBuf::from("other"))]);
+        p.clear();
+        p.add(["a", "c"].into_iter().map(|n| MediaSource::File(PathBuf::from(n))).collect());
+        for (item, id) in p.items.iter_mut().zip(ids) {
+            item.persistent_id = id;
+        }
+        assert!(p.resume_history(history));
+        assert!(p.redo_reorder());
+        assert_eq!(p.items[1].persistent_id, added);
+        assert!(p.items[1].id >= old_max);
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["b", "a", "c"]);
+        assert!(p.undo_reorder());
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "c"]);
+    }
+
+    #[test]
+    fn playlist_history_expiry_preserves_nearest_commands() {
+        let mut p = pl(&["a", "b", "c"]);
+        let a = p.items[0].id;
+        let b = p.items[1].id;
+        assert!(p.set_item_title_recorded(a, "Old edit"));
+        p.remove_ids_recorded(&HashSet::from([b]));
+        let deletion = uuid::Uuid::new_v4();
+        p.set_latest_history_deletion(Some(deletion));
+        assert!(p.set_item_title_recorded(a, "New edit"));
+        p.prune_expired_deletion(uuid::Uuid::new_v4());
+        assert_eq!(p.undo_order.len(), 3);
+        p.prune_expired_deletion(deletion);
+        assert_eq!(p.undo_order.len(), 1);
+        assert!(p.replay_title_history(false));
+        assert!(p.undo_order.is_empty());
+        assert!(p.replay_title_history(true));
+    }
+
+    #[test]
+    fn playlist_history_conflict_discards_only_unreachable_branch() {
+        let mut p = pl(&["a", "b"]);
+        let a = p.items[0].id;
+        let b = p.items[1].id;
+        assert!(p.set_item_title_recorded(a, "First"));
+        assert!(p.set_item_title_recorded(b, "Second"));
+        assert!(p.replay_title_history(false));
+        p.items[0].custom_title = Some("External".into());
+        assert!(!p.replay_title_history(false));
+        p.discard_history_branch(false);
+        assert!(!p.has_history(false));
+        assert!(p.has_history(true));
+        assert!(p.replay_title_history(true));
+        assert_eq!(p.items[0].custom_title.as_deref(), Some("External"));
+        assert_eq!(p.items[1].custom_title.as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn playlist_history_purge_partial_preserves_newer_edits() {
+        let mut p = pl(&["a", "b", "c", "d"]);
+        let a = p.items[0].id;
+        let b = p.items[1].id;
+        let c = p.items[2].id;
+        assert!(p.set_item_title_recorded(a, "Old edit"));
+        p.remove_ids_recorded(&HashSet::from([b, c]));
+        let deletion = uuid::Uuid::new_v4();
+        p.set_latest_history_deletion(Some(deletion));
+        assert!(p.set_item_title_recorded(a, "New edit"));
+        // Purging only one member still makes exact deletion replay unsafe.
+        p.prune_expired_deletion(deletion);
+        assert_eq!(p.undo_order.len(), 1);
+        assert!(p.replay_title_history(false));
+        assert!(p.undo_order.is_empty());
+        assert_eq!(names(&p), ["a", "d"]);
+    }
+
+    #[test]
+    fn playlist_history_expiry_prunes_parked_redo_without_crossing_gap() {
+        let mut p = pl(&["a", "b", "c"]);
+        let a = p.items[0].id;
+        let b = p.items[1].id;
+        assert!(p.set_item_title_recorded(a, "Old edit"));
+        p.remove_ids_recorded(&HashSet::from([b]));
+        let deletion = uuid::Uuid::new_v4();
+        p.set_latest_history_deletion(Some(deletion));
+        assert!(p.set_item_title_recorded(a, "New edit"));
+        assert!(p.replay_title_history(false));
+        assert!(p.undo_reorder());
+        assert!(p.replay_title_history(false));
+        let mut history = p.park_history(None).unwrap();
+        history.prune_expired_deletion(deletion);
+        assert_eq!(history.redo.len(), 1);
+        assert!(!history.is_empty());
+        assert!(p.resume_history(history));
+        assert!(p.replay_title_history(true));
+        assert!(p.redo_order.is_empty());
+    }
+
+    #[test]
+    fn playlist_history_scope_park_durable_delete_and_restore() {
+        let mut p = pl(&["a", "b", "c"]);
+        let item = p.items[1].clone();
+        let deletion = uuid::Uuid::new_v4();
+        p.remove_ids_recorded(&HashSet::from([item.id]));
+        p.set_latest_history_deletion(Some(deletion));
+        let ids: Vec<_> = p.items.iter().map(|item| item.persistent_id).collect();
+        let history = p.park_history(None).unwrap();
+        assert!(history.references_deletion(deletion));
+        assert!(!history.references_deletion(uuid::Uuid::new_v4()));
+        p.clear();
+        p.add(["a", "c"].into_iter().map(|n| MediaSource::File(PathBuf::from(n))).collect());
+        for (item, id) in p.items.iter_mut().zip(ids) {
+            item.persistent_id = id;
+        }
+        assert!(p.resume_history(history));
+        assert_eq!(p.history_deletion(false), Some(deletion));
+        assert!(p.undo_reorder());
+        assert_eq!(p.items[1].persistent_id, item.persistent_id);
+        assert_ne!(p.items[1].id, item.id);
+        let history = p.park_history(None).unwrap();
+        assert!(history.references_deletion(deletion));
+        assert!(p.resume_history(history));
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["a", "c"]);
+    }
+
+    #[test]
+    fn playlist_history_scope_park_restoration_redo_and_reject_draft_delete() {
+        let mut p = pl(&["a", "c"]);
+        let before = p.runtime_item_order();
+        let at = p.insert_restored(1, vec![MediaSource::File(PathBuf::from("b"))]).start;
+        let item = p.items[at].persistent_id;
+        let source = uuid::Uuid::new_v4();
+        let deletion = uuid::Uuid::new_v4();
+        p.record_restoration(
+            before,
+            collections::trash::RestoreOrigin { playlist: collections::PlaylistId::new(), deletion: source },
+        );
+        assert!(p.undo_reorder());
+        p.set_redo_restoration_deletion(deletion);
+        let history = p.park_history(None).unwrap();
+        assert!(history.references_deletion(source));
+        assert!(history.references_deletion(deletion));
+        assert!(p.resume_history(history));
+        assert!(p.redo_reorder());
+        assert_eq!(p.items[1].persistent_id, item);
+        let id = p.items[1].id;
+        p.remove_ids_recorded(&HashSet::from([id]));
+        assert!(p.park_history(None).is_none());
+        assert!(!p.undo_reorder());
+    }
+
+    #[test]
+    fn playlist_history_scope_park_draft_delete_with_context() {
+        let mut p = pl(&["a", "b", "c"]);
+        let deleted = p.items[1].persistent_id;
+        let runtime = p.items[1].id;
+        p.remove_ids_recorded(&HashSet::from([runtime]));
+        let ids: Vec<_> = p.items.iter().map(|item| item.persistent_id).collect();
+        let history = p.park_history(Some(&[deleted])).unwrap();
+        assert!(history.matches_draft_context(Some(&[deleted])));
+        assert!(!history.matches_draft_context(Some(&[])));
+        assert!(!history.matches_draft_context(None));
+        p.clear();
+        p.add(["a", "c"].into_iter().map(|n| MediaSource::File(PathBuf::from(n))).collect());
+        for (item, id) in p.items.iter_mut().zip(ids) {
+            item.persistent_id = id;
+        }
+        assert!(p.resume_history(history));
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["a", "b", "c"]);
+        assert_eq!(p.items[1].persistent_id, deleted);
+        assert_ne!(p.items[1].id, runtime);
+        let history = p.park_history(Some(&[])).unwrap();
+        assert!(history.matches_draft_context(Some(&[])));
+        assert!(p.resume_history(history));
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["a", "c"]);
+    }
+
+    #[test]
+    fn playlist_history_scope_park_external_restore_commands() {
+        let mut p = pl(&["a", "b"]);
+        let destination = collections::PlaylistId::new();
+        let origin = collections::trash::RestoreOrigin { playlist: destination, deletion: uuid::Uuid::new_v4() };
+        let item = collections::PlaylistItemId::new();
+        p.record_inactive_restore(InactiveRestoreHistory {
+            destination,
+            origin,
+            ids: vec![item],
+            after: vec![item],
+            deletion: None,
+        });
+        p.record_whole_restore(WholeRestoreHistory {
+            playlist: destination,
+            name: "Restored".into(),
+            revision: 1,
+            index: 1,
+            origin,
+            deletion: None,
+        });
+        let whole_deletion = uuid::Uuid::new_v4();
+        p.finish_whole_restore_history(false, Some(whole_deletion));
+        let ids: Vec<_> = p.items.iter().map(|item| item.persistent_id).collect();
+        let history = p.park_history(None).unwrap();
+        assert!(history.references_deletion(whole_deletion));
+        assert!(history.references_restore_destination(destination));
+        assert!(!history.references_restore_destination(collections::PlaylistId::new()));
+        p.clear();
+        p.add(["a", "b"].into_iter().map(|n| MediaSource::File(PathBuf::from(n))).collect());
+        for (item, id) in p.items.iter_mut().zip(ids) {
+            item.persistent_id = id;
+        }
+        assert!(p.resume_history(history));
+        assert!(p.history_matches(false));
+        assert_eq!(p.inactive_restore_history(false).unwrap().destination, destination);
+        assert_eq!(p.whole_restore_history(true).unwrap().deletion, Some(whole_deletion));
+        let item_deletion = uuid::Uuid::new_v4();
+        p.finish_inactive_restore_history(false, Some(item_deletion));
+        let history = p.park_history(None).unwrap();
+        assert!(history.references_deletion(item_deletion));
+        assert!(history.references_deletion(whole_deletion));
+        assert!(!history.references_deletion(uuid::Uuid::new_v4()));
+        assert!(p.resume_history(history));
+        assert_eq!(p.inactive_restore_history(true).unwrap().deletion, Some(item_deletion));
+    }
+
+    #[test]
+    fn playlist_history_scope_park_rejects_changed_identity() {
+        let mut p = pl(&["a", "b"]);
+        let runtime_id = p.items[0].id;
+        p.move_selected(&[runtime_id], false);
+        let history = p.park_history(None).unwrap();
+        p.items[0].persistent_id = collections::PlaylistItemId::new();
+        assert!(!p.resume_history(history));
+        assert!(!p.undo_reorder());
+    }
+
+    #[test]
+    fn playlist_history_scope_workspace_reload_does_not_reuse_runtime_ids() {
+        let mut p = pl(&["a", "b"]);
+        let id = p.items[0].id;
+        p.move_selected(&[id], false);
+        assert!(p.undo_reorder());
+        let previous_max = p.items.iter().map(|item| item.id).max().unwrap();
+        p.clear();
+        p.add(vec![MediaSource::File(PathBuf::from("c"))]);
+        assert!(p.items[0].id > previous_max);
+        assert!(!p.undo_reorder());
+        assert!(!p.redo_reorder());
+        assert_eq!(names(&p), ["c"]);
+    }
+
+    #[test]
+    fn playlist_history_budget_preserves_nearest_steps() {
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[0].id;
+        assert!(p.set_item_title_recorded(id, &"x".repeat(4096)));
+        assert!(p.set_item_title_recorded(id, "short"));
+        assert!(p.replay_title_history(false));
+        let bytes = p.history_bytes();
+        assert!(bytes >= 8192);
+        p.trim_history_to(0);
+        assert_eq!(p.history_bytes(), 0);
+        assert_eq!(p.items[0].custom_title.as_deref(), Some("x".repeat(4096).as_str()));
+
+        let mut p = pl(&["a", "b", "c"]);
+        let id = p.items[0].id;
+        p.move_selected(&[id], false);
+        p.move_selected(&[id], false);
+        p.undo_order.shrink_to_fit();
+        let budget = size_of::<ReorderCommand>() + p.undo_order.back().unwrap().heap_bytes();
+        p.trim_history_to(budget);
+        assert_eq!(p.undo_order.len(), 1);
+        assert!(p.undo_reorder());
+        assert_eq!(names(&p), ["b", "a", "c"]);
+        assert!(!p.undo_reorder());
+        assert!(p.redo_reorder());
+        assert_eq!(names(&p), ["b", "c", "a"]);
     }
 
     #[test]
