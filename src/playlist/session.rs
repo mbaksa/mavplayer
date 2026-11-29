@@ -82,7 +82,7 @@ impl Snapshot {
         }
     }
 
-    fn same_contents(&self, other: &Self) -> bool {
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
         self.ids == other.ids
             && self.sources == other.sources
             && self.custom_titles == other.custom_titles
@@ -335,18 +335,43 @@ pub(crate) enum RestoreOutcome {
     Queued(uuid::Uuid),
 }
 
-struct CollectionOrderCommand {
+// One collection-wide chronology for order and (later) membership edits.
+// Keep the membership snapshots independent of the action-specific payload.
+#[derive(Clone)]
+enum CollectionHistoryAction {
+    Reorder {
+        id: PlaylistId,
+        from: usize,
+        to: usize,
+    },
+    Delete {
+        restore: bool,
+        id: PlaylistId,
+        name: String,
+        deletion: Option<uuid::Uuid>,
+        snapshot: Box<Snapshot>,
+        autosave: bool,
+    },
+    Create {
+        id: PlaylistId,
+        name: String,
+        deletion: Option<uuid::Uuid>,
+        duplicate: Option<Box<Snapshot>>,
+        playback_origin: Option<(PlaylistId, Vec<PlaylistItemId>)>,
+        autosave: bool,
+    },
+}
+
+struct CollectionHistoryCommand {
     sequence: u64,
-    id: PlaylistId,
-    from: usize,
-    to: usize,
+    action: CollectionHistoryAction,
     before: Vec<PlaylistId>,
     after: Vec<PlaylistId>,
 }
 
 pub(crate) struct Library {
-    collection_order_undo: std::collections::VecDeque<CollectionOrderCommand>,
-    collection_order_redo: std::collections::VecDeque<CollectionOrderCommand>,
+    collection_history_undo: std::collections::VecDeque<CollectionHistoryCommand>,
+    collection_history_redo: std::collections::VecDeque<CollectionHistoryCommand>,
     last_history_edit: u64,
     storage: Option<CollectionStorage>,
     collection_label: String,
@@ -382,8 +407,8 @@ pub(crate) fn invalidate_global_redo<'a>(
 impl Library {
     fn empty(writable: bool) -> Self {
         Self {
-            collection_order_undo: Default::default(),
-            collection_order_redo: Default::default(),
+            collection_history_undo: Default::default(),
+            collection_history_redo: Default::default(),
             last_history_edit: 0,
             storage: None,
             collection_label: "Temporary collection (memory only)".into(),
@@ -652,8 +677,8 @@ impl Library {
         let collection_label =
             if read_only { format!("Read-only: {}", collection.name) } else { collection.name.clone() };
         Ok(Self {
-            collection_order_undo: Default::default(),
-            collection_order_redo: Default::default(),
+            collection_history_undo: Default::default(),
+            collection_history_redo: Default::default(),
             last_history_edit: 0,
             storage: lock.map(|lock| CollectionStorage {
                 paths,
@@ -871,20 +896,26 @@ impl Library {
         if !self.write_playlist_order(id, to)? {
             return Ok(false);
         }
-        self.last_history_edit = super::next_history_sequence();
-        self.collection_order_redo.clear();
-        if self.collection_order_undo.back().is_some_and(|entry| entry.after != before) {
-            self.collection_order_undo.clear();
-        }
-        self.collection_order_undo.push_back(CollectionOrderCommand {
-            sequence: self.last_history_edit,
-            id,
-            from,
-            to,
-            before,
-            after: self.slots.iter().map(|slot| slot.id).collect(),
-        });
+        self.record_collection_command(CollectionHistoryAction::Reorder { id, from, to }, before);
         Ok(true)
+    }
+
+    /// Publish only after the storage operation has succeeded. Replays must
+    /// move the existing command between branches instead of calling this.
+    fn record_collection_command(&mut self, action: CollectionHistoryAction, before: Vec<PlaylistId>) {
+        let after = self.slots.iter().map(|slot| slot.id).collect::<Vec<_>>();
+        debug_assert_ne!(before, after);
+        self.last_history_edit = super::next_history_sequence();
+        self.collection_history_redo.clear();
+        if self.collection_history_undo.back().is_some_and(|entry| entry.after != before) {
+            self.collection_history_undo.clear();
+        }
+        self.collection_history_undo.push_back(CollectionHistoryCommand {
+            sequence: self.last_history_edit,
+            action,
+            before,
+            after,
+        });
     }
 
     pub(crate) fn last_history_edit(&self) -> u64 {
@@ -895,39 +926,56 @@ impl Library {
     // Advance the edit sequence so the window also discards its other redo branches.
     fn record_membership_edit(&mut self) {
         self.last_history_edit = super::next_history_sequence();
-        self.collection_order_undo = Default::default();
-        self.collection_order_redo = Default::default();
+        self.collection_history_undo = Default::default();
+        self.collection_history_redo = Default::default();
     }
 
     pub(crate) fn prune_collection_history_boundary(&mut self, boundary: super::HistoryBoundary) {
-        self.collection_order_undo.retain(|command| boundary.keeps(command.sequence, false));
-        self.collection_order_redo.retain(|command| boundary.keeps(command.sequence, true));
+        self.collection_history_undo.retain(|command| boundary.keeps(command.sequence, false));
+        self.collection_history_redo.retain(|command| boundary.keeps(command.sequence, true));
     }
 
     pub(crate) fn clear_collection_redo_history(&mut self) {
-        self.collection_order_redo = Default::default();
+        self.collection_history_redo = Default::default();
     }
 
     pub(crate) fn collection_history_bytes(&self) -> usize {
         use std::mem::size_of;
-        (self.collection_order_undo.capacity() + self.collection_order_redo.capacity())
-            * size_of::<CollectionOrderCommand>()
+        (self.collection_history_undo.capacity() + self.collection_history_redo.capacity())
+            * size_of::<CollectionHistoryCommand>()
             + self
-                .collection_order_undo
+                .collection_history_undo
                 .iter()
-                .chain(self.collection_order_redo.iter())
-                .map(|entry| (entry.before.capacity() + entry.after.capacity()) * size_of::<PlaylistId>())
+                .chain(self.collection_history_redo.iter())
+                .map(|entry| {
+                    (entry.before.capacity() + entry.after.capacity()) * size_of::<PlaylistId>()
+                        + match &entry.action {
+                            CollectionHistoryAction::Delete { name, snapshot, .. } => {
+                                name.capacity() + std::mem::size_of::<Snapshot>() + snapshot.history_bytes()
+                            }
+                            CollectionHistoryAction::Create { name, duplicate, playback_origin, .. } => {
+                                name.capacity()
+                                    + duplicate.as_ref().map_or(0, |snapshot| {
+                                        std::mem::size_of::<Snapshot>() + snapshot.history_bytes()
+                                    })
+                                    + playback_origin
+                                        .as_ref()
+                                        .map_or(0, |(_, ids)| ids.capacity() * std::mem::size_of::<PlaylistItemId>())
+                            }
+                            _ => 0,
+                        }
+                })
                 .sum::<usize>()
     }
 
     pub(crate) fn distant_collection_history_sequence(&self, redo: bool) -> Option<u64> {
-        let history = if redo { &self.collection_order_redo } else { &self.collection_order_undo };
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
         history.front().map(|command| command.sequence)
     }
 
     pub(crate) fn shrink_collection_history_storage(&mut self) {
-        self.collection_order_undo.shrink_to_fit();
-        self.collection_order_redo.shrink_to_fit();
+        self.collection_history_undo.shrink_to_fit();
+        self.collection_history_redo.shrink_to_fit();
     }
 
     #[cfg(test)]
@@ -935,68 +983,199 @@ impl Library {
         if self.collection_history_bytes() <= budget {
             return;
         }
-        self.collection_order_undo.shrink_to_fit();
-        self.collection_order_redo.shrink_to_fit();
+        self.collection_history_undo.shrink_to_fit();
+        self.collection_history_redo.shrink_to_fit();
         while self.collection_history_bytes() > budget {
-            if self.collection_order_redo.len() > self.collection_order_undo.len()
-                || self.collection_order_undo.is_empty()
+            if self.collection_history_redo.len() > self.collection_history_undo.len()
+                || self.collection_history_undo.is_empty()
             {
-                if self.collection_order_redo.is_empty() {
+                if self.collection_history_redo.is_empty() {
                     break;
                 }
-                self.collection_order_redo.pop_front();
-                self.collection_order_redo.shrink_to_fit();
+                self.collection_history_redo.pop_front();
+                self.collection_history_redo.shrink_to_fit();
             } else {
-                self.collection_order_undo.pop_front();
-                self.collection_order_undo.shrink_to_fit();
+                self.collection_history_undo.pop_front();
+                self.collection_history_undo.shrink_to_fit();
             }
         }
     }
 
     #[allow(dead_code)] // Global UI routing.
     pub(crate) fn collection_history_sequence(&self, redo: bool) -> Option<u64> {
-        let history = if redo { &self.collection_order_redo } else { &self.collection_order_undo };
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
         Some(history.back()?.sequence)
     }
 
     pub(crate) fn has_collection_history(&self, redo: bool) -> bool {
-        if redo { !self.collection_order_redo.is_empty() } else { !self.collection_order_undo.is_empty() }
+        if redo { !self.collection_history_redo.is_empty() } else { !self.collection_history_undo.is_empty() }
     }
 
-    /// The next collection-order action, independent of focus or availability.
+    /// The next collection action, independent of focus or availability.
     pub(crate) fn collection_history_action_label(&self, redo: bool) -> Option<String> {
-        let history = if redo { &self.collection_order_redo } else { &self.collection_order_undo };
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
         let entry = history.back()?;
         let verb = if redo { "Redo" } else { "Undo" };
-        let name = self.playlist_browse_name(entry.id).unwrap_or("Unknown playlist");
-        Some(format!("{verb} Move Playlist \"{name}\""))
+        match &entry.action {
+            CollectionHistoryAction::Delete { name, restore, .. } => {
+                let operation = if *restore { "Restore" } else { "Delete" };
+                Some(format!("{verb} {operation} Playlist \"{name}\""))
+            }
+            CollectionHistoryAction::Create { name, duplicate, .. } => {
+                let operation = if duplicate.is_some() { "Duplicate" } else { "Create" };
+                Some(format!("{verb} {operation} Playlist \"{name}\""))
+            }
+            CollectionHistoryAction::Reorder { id, .. } => {
+                let name = self.playlist_browse_name(*id).unwrap_or("Unknown playlist");
+                Some(format!("{verb} Move Playlist \"{name}\""))
+            }
+        }
     }
 
     pub(crate) fn replay_collection_order(&mut self, redo: bool) -> io::Result<Option<PlaylistId>> {
-        let history = if redo { &self.collection_order_redo } else { &self.collection_order_undo };
+        self.replay_collection_order_with_origin(redo, None)
+    }
+
+    pub(crate) fn replay_collection_order_with_origin(
+        &mut self,
+        redo: bool,
+        playback_origin: Option<PlaylistId>,
+    ) -> io::Result<Option<PlaylistId>> {
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
         let Some(entry) = history.back() else { return Ok(None) };
         let expected = if redo { &entry.before } else { &entry.after };
         if !self.slots.iter().map(|slot| slot.id).eq(expected.iter().copied()) {
             if redo {
-                self.collection_order_redo = Default::default();
+                self.collection_history_redo = Default::default();
             } else {
-                self.collection_order_undo = Default::default();
+                self.collection_history_undo = Default::default();
             }
             return Err(io::Error::other(
                 "The collection membership or order has changed; this history is no longer available",
             ));
         }
-        let id = entry.id;
-        let to = if redo { entry.to } else { entry.from };
-        if !self.write_playlist_order(id, to)? {
-            return Err(io::Error::other("The playlist order has not changed"));
+        if !self.writable {
+            return Err(io::Error::other("This collection is open for viewing only"));
         }
-        let (source, target) = if redo {
-            (&mut self.collection_order_redo, &mut self.collection_order_undo)
-        } else {
-            (&mut self.collection_order_undo, &mut self.collection_order_redo)
+        if let Some(origin) = playback_origin {
+            if self.collection_duplicate_playback_origin(redo) != Some(origin) {
+                return Err(io::Error::other("The original playlist has changed or is unavailable"));
+            }
+        }
+        let mut action = entry.action.clone();
+        let mut rebind = None;
+        let id = match &mut action {
+            CollectionHistoryAction::Reorder { id, from, to } => {
+                if !self.write_playlist_order(*id, if redo { *to } else { *from })? {
+                    return Err(io::Error::other("The playlist order has not changed"));
+                }
+                *id
+            }
+            CollectionHistoryAction::Delete { id, name, deletion, snapshot, autosave, restore } => {
+                if redo != *restore {
+                    let index =
+                        self.playlist_index(*id).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
+                    if self.slots.len() <= 1 {
+                        return Err(io::Error::other("The last playlist cannot be removed"));
+                    }
+                    let slot = &self.slots[index];
+                    if slot.name.as_str() != name.as_str()
+                        || slot.autosave != *autosave
+                        || !slot.saved.same_contents(snapshot)
+                        || !slot.snapshot().same_contents(&slot.saved)
+                        || !slot.draft_deleted.is_empty()
+                    {
+                        return Err(io::Error::other(format!("Playlist '{name}' has changed since restoration")));
+                    }
+                    let previous = *deletion;
+                    *deletion = self.delete_playlist_at_impl(index, false)?;
+                    rebind = previous.zip(*deletion);
+                } else {
+                    let record =
+                        deletion.ok_or_else(|| io::Error::other("The playlist deletion record is unavailable"))?;
+                    let storage =
+                        self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+                    use super::collections::trash::{TrashContent, TrashState, TrashStore};
+                    let receipt =
+                        TrashStore::new(&storage.paths, storage.collection.id).read(record, TrashState::Committed)?;
+                    let members = if *restore { &entry.after } else { &entry.before };
+                    let expected_index = members.iter().position(|candidate| candidate == id);
+                    if !matches!(&receipt.content, TrashContent::Playlist { before, original_index }
+                        if before.id == *id && before.name.as_str() == name.as_str()
+                            && before.autosave == *autosave
+                            && Snapshot::from_manifest(before).same_contents(snapshot)
+                            && Some(*original_index) == expected_index)
+                    {
+                        return Err(io::Error::other("The playlist deletion record has changed"));
+                    }
+                    let restored = self.trash_restore_playlist_as(record, None)?;
+                    debug_assert_eq!(restored, *id);
+                    // Keep the consumed receipt ID as a link for later Restore replay.
+                }
+                *id
+            }
+            CollectionHistoryAction::Create { id, name, deletion, duplicate, autosave, .. } => {
+                let empty = Snapshot::default();
+                let original = duplicate.as_deref().unwrap_or(&empty);
+                let matches_original = |snapshot: &Snapshot| {
+                    if duplicate.is_some() { snapshot.same_contents(original) } else { snapshot == original }
+                };
+                if redo {
+                    let record = deletion.ok_or_else(|| io::Error::other("The creation undo record is unavailable"))?;
+                    let storage =
+                        self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+                    use super::collections::trash::{TrashContent, TrashState, TrashStore};
+                    let receipt =
+                        TrashStore::new(&storage.paths, storage.collection.id).read(record, TrashState::Committed)?;
+                    if !matches!(&receipt.content, TrashContent::Playlist { before, original_index }
+                        if before.id == *id && before.name.as_str() == name.as_str()
+                            && before.autosave == *autosave
+                            && matches_original(&Snapshot::from_manifest(before))
+                            && *original_index == self.slots.len())
+                    {
+                        return Err(io::Error::other("The creation undo record has changed"));
+                    }
+                    let restored = self.trash_restore_playlist_as(record, None)?;
+                    debug_assert_eq!(restored, *id);
+                    *deletion = None;
+                } else {
+                    let index =
+                        self.playlist_index(*id).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
+                    let slot = &self.slots[index];
+                    if self.slots.len() <= 1 {
+                        return Err(io::Error::other("The last playlist cannot be removed"));
+                    }
+                    if slot.name.as_str() != name.as_str()
+                        || !matches_original(&slot.saved)
+                        || !matches_original(slot.snapshot())
+                        || !slot.snapshot().same_contents(&slot.saved)
+                        || !slot.draft_deleted.is_empty()
+                        || slot.autosave != *autosave
+                    {
+                        return Err(io::Error::other(format!("Playlist '{name}' has changed since creation")));
+                    }
+                    *deletion = self.delete_playlist_at_with_next(index, false, playback_origin)?;
+                }
+                *id
+            }
         };
-        target.push_back(source.pop_back().expect("Order history was checked before writing"));
+        let (source, target) = if redo {
+            (&mut self.collection_history_redo, &mut self.collection_history_undo)
+        } else {
+            (&mut self.collection_history_undo, &mut self.collection_history_redo)
+        };
+        let mut command = source.pop_back().expect("Collection history was checked before writing");
+        command.action = action;
+        target.push_back(command);
+        if let Some((old, new)) = rebind {
+            for command in self.collection_history_undo.iter_mut().chain(self.collection_history_redo.iter_mut()) {
+                if let CollectionHistoryAction::Delete { deletion, .. } = &mut command.action {
+                    if *deletion == Some(old) {
+                        *deletion = Some(new);
+                    }
+                }
+            }
+        }
         Ok(Some(id))
     }
 
@@ -2529,6 +2708,40 @@ impl Library {
         Ok(id)
     }
 
+    pub(crate) fn trash_restore_playlist_recorded(
+        &mut self,
+        deletion: uuid::Uuid,
+        name: Option<&str>,
+    ) -> io::Result<PlaylistId> {
+        let before = self.slots.iter().map(|slot| slot.id).collect();
+        let original_name = {
+            use super::collections::trash::{TrashState, TrashStore};
+            let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+            TrashStore::new(&storage.paths, storage.collection.id)
+                .read(deletion, TrashState::Committed)?
+                .playlist()
+                .name
+                .clone()
+        };
+        let id = self.trash_restore_playlist_as(deletion, name)?;
+        let index = self.playlist_index(id).expect("Restored playlist exists");
+        let slot = &self.slots[index];
+        let action = CollectionHistoryAction::Delete {
+            restore: true,
+            id,
+            name: slot.name.clone(),
+            deletion: Some(deletion),
+            snapshot: Box::new(slot.saved.clone()),
+            autosave: slot.autosave,
+        };
+        // A renamed receipt cannot be replayed against the older deletion snapshot.
+        if original_name != self.slots[index].name {
+            self.record_membership_edit();
+        }
+        self.record_collection_command(action, before);
+        Ok(id)
+    }
+
     /// Artwork is an explicit user action, independent of the content's autosave
     /// setting. Preserve an unsaved draft while committing only the saved state
     /// plus this artwork. Whole-playlist transfers include it in their snapshot.
@@ -2695,9 +2908,53 @@ impl Library {
         self.delete_playlist_at(index)
     }
 
+    pub(crate) fn delete_playlist_recorded(&mut self, id: PlaylistId) -> io::Result<bool> {
+        let index = self.playlist_index(id).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
+        if !self.can_delete() {
+            return Ok(false);
+        }
+        if !self.can_track_saved_restore() {
+            return if index == self.active { self.delete_active() } else { self.delete_inactive(id) };
+        }
+        self.flush()?;
+        let slot = &self.slots[index];
+        if slot.snapshot() != &slot.saved || !slot.draft_deleted.is_empty() {
+            return Err(io::Error::other("Save the playlist before deleting"));
+        }
+        let before = self.slots.iter().map(|slot| slot.id).collect();
+        let name = slot.name.clone();
+        let snapshot = Box::new(slot.saved.clone());
+        let autosave = slot.autosave;
+        let deletion = self.delete_playlist_at_impl(index, false)?;
+        self.record_collection_command(
+            CollectionHistoryAction::Delete { id, name, deletion, snapshot, autosave, restore: false },
+            before,
+        );
+        Ok(true)
+    }
+
     fn delete_playlist_at(&mut self, index: usize) -> io::Result<bool> {
+        self.delete_playlist_at_impl(index, true).map(|_| true)
+    }
+
+    fn delete_playlist_at_impl(&mut self, index: usize, record_history: bool) -> io::Result<Option<uuid::Uuid>> {
+        self.delete_playlist_at_with_next(index, record_history, None)
+    }
+
+    fn delete_playlist_at_with_next(
+        &mut self,
+        index: usize,
+        record_history: bool,
+        preferred: Option<PlaylistId>,
+    ) -> io::Result<Option<uuid::Uuid>> {
         use super::collections::trash::{TrashContent, TrashRecord, TrashStore};
-        let next = if index == self.active {
+        let next = if let Some(target) = preferred {
+            let target = self
+                .playlist_index(target)
+                .filter(|target| *target != index)
+                .ok_or_else(|| io::Error::other("The original playlist no longer exists"))?;
+            target - usize::from(index < target)
+        } else if index == self.active {
             index.min(self.slots.len() - 2)
         } else {
             self.active - usize::from(index < self.active)
@@ -2706,8 +2963,10 @@ impl Library {
             self.slots.remove(index);
             self.active = next;
             self.dirty = true;
-            self.record_membership_edit();
-            return Ok(true);
+            if record_history {
+                self.record_membership_edit();
+            }
+            return Ok(None);
         }
         let playlist = self.slots[index].id;
         self.check_move_source(playlist, None)?;
@@ -2745,11 +3004,13 @@ impl Library {
         storage.collection = updated;
         self.slots.remove(index);
         self.active = next;
-        self.record_membership_edit();
+        if record_history {
+            self.record_membership_edit();
+        }
         if let Err(err) = trash.commit(record.id) {
             log::warn!("Could not finalize playlist trash record {}: {err}", record.id);
         }
-        Ok(true)
+        Ok(Some(record.id))
     }
 
     pub fn valid_name(&self, name: &str, rename: bool) -> bool {
@@ -2775,6 +3036,124 @@ impl Library {
         self.record_membership_edit();
     }
 
+    pub(crate) fn create_recorded(&mut self, name: String) -> io::Result<()> {
+        if !self.writable || !self.valid_name(&name, false) {
+            return Err(io::Error::other("Choose a unique playlist name in a writable collection"));
+        }
+        if !self.can_track_saved_restore() {
+            self.create(name);
+            return Ok(());
+        }
+        self.flush()?;
+        let storage = self.storage.as_ref().unwrap();
+        if Self::read_collection(&storage.paths, storage.collection.id)? != storage.collection
+            || storage.paths.index().with_file_name("playlist-move.pending.json").try_exists()?
+        {
+            return Err(io::Error::other("The collection changed or a playlist transfer needs to finish"));
+        }
+        let before = self.slots.iter().map(|slot| slot.id).collect();
+        let slot = Slot::new(name.clone(), true);
+        let id = slot.id;
+        self.slots.push(slot);
+        self.active = self.slots.len() - 1;
+        self.dirty = true;
+        if let Err(err) = self.flush() {
+            self.writable = false;
+            self.record_membership_edit();
+            return Err(err);
+        }
+        self.record_collection_command(
+            CollectionHistoryAction::Create {
+                id,
+                name,
+                deletion: None,
+                duplicate: None,
+                playback_origin: None,
+                autosave: true,
+            },
+            before,
+        );
+        Ok(())
+    }
+
+    /// Only an unchanged active duplicate can hand its live queue back to
+    /// its exact original workspace. Position/current are not content edits.
+    pub(crate) fn collection_duplicate_playback_origin(&self, redo: bool) -> Option<PlaylistId> {
+        if redo || !self.writable {
+            return None;
+        }
+        let CollectionHistoryAction::Create { id, duplicate: Some(copy), playback_origin: Some((source, ids)), .. } =
+            &self.collection_history_undo.back()?.action
+        else {
+            return None;
+        };
+        if self.active_playlist_id() != Some(*id) || !self.snapshot().same_contents(copy) {
+            return None;
+        }
+        let original = self.playlist_browse_snapshot(*source)?;
+        if &original.ids != ids {
+            return None;
+        }
+        let mut expected = copy.as_ref().clone();
+        expected.ids = ids.clone();
+        if !original.same_contents(&expected) || self.check_move_source(*source, None).is_err() {
+            return None;
+        }
+        let storage = self.storage.as_ref()?;
+        let slot = self.slots.get(self.playlist_index(*source)?)?;
+        let disk = PlaylistStore::new(&storage.paths, storage.collection.id, *source).load().ok()?;
+        if !slot.stored.as_ref()?.same_disk_version(&disk) {
+            return None;
+        }
+        Some(*source)
+    }
+
+    /// Whether the next replay removes the active workspace. The player must
+    /// protect its live playback and local history before executing it.
+    pub(crate) fn collection_replay_removes_active(&self, redo: bool) -> bool {
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        match history.back().map(|entry| &entry.action) {
+            Some(CollectionHistoryAction::Create { id, .. }) => !redo && Some(*id) == self.active_playlist_id(),
+            Some(CollectionHistoryAction::Delete { id, restore, .. }) => {
+                redo != *restore && Some(*id) == self.active_playlist_id()
+            }
+            _ => false,
+        }
+    }
+
+    /// A missing playlist may retain local history only while a collection
+    /// command can bring that same identity back.
+    pub(crate) fn collection_history_can_restore(&self, id: PlaylistId) -> bool {
+        self.collection_history_undo.iter().any(|entry| entry.before.contains(&id) && !entry.after.contains(&id))
+            || self.collection_history_redo.iter().any(|entry| entry.after.contains(&id) && !entry.before.contains(&id))
+    }
+
+    pub(crate) fn collection_history_is_reorder(&self, redo: bool) -> bool {
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        history.back().is_some_and(|entry| matches!(&entry.action, CollectionHistoryAction::Reorder { .. }))
+    }
+
+    pub(crate) fn collection_deletion_boundary(&self, deletion: uuid::Uuid) -> super::HistoryBoundary {
+        let sequence = self.collection_history_redo.iter().rev().find_map(|entry| match &entry.action {
+            CollectionHistoryAction::Create { deletion: Some(id), .. }
+            | CollectionHistoryAction::Delete { deletion: Some(id), restore: true, .. }
+                if *id == deletion =>
+            {
+                Some(entry.sequence)
+            }
+            _ => None,
+        });
+        let undo_sequence = self.collection_history_undo.iter().rev().find_map(|entry| match &entry.action {
+            CollectionHistoryAction::Delete { deletion: Some(id), restore: false, .. } if *id == deletion => {
+                Some(entry.sequence)
+            }
+            _ => None,
+        });
+        let mut boundary = super::HistoryBoundary::lost_branch(sequence, true);
+        boundary.merge(super::HistoryBoundary::lost_branch(undo_sequence, false));
+        boundary
+    }
+
     pub fn duplicate(&mut self, name: String, mut snapshot: Snapshot) -> bool {
         if !self.writable || !self.valid_name(&name, false) {
             return false;
@@ -2792,9 +3171,28 @@ impl Library {
 
     /// Duplicate the working snapshot without activating either playlist.
     pub(crate) fn duplicate_inactive(&mut self, source: PlaylistId, name: &str) -> io::Result<PlaylistId> {
+        self.duplicate_workspace(source, name, false)
+    }
+
+    /// Duplicate the captured active working snapshot and publish its identity
+    /// before the player transfers its live queue to the new workspace.
+    pub(crate) fn duplicate_active_recorded(&mut self, name: String, snapshot: Snapshot) -> io::Result<PlaylistId> {
+        if !self.can_track_saved_restore() {
+            if !self.duplicate(name, snapshot) {
+                return Err(io::Error::other("Could not duplicate playlist"));
+            }
+            self.flush()?;
+            return Ok(self.slots[self.active].id);
+        }
+        let source = self.active_playlist_id().ok_or_else(|| io::Error::other("The active playlist is missing"))?;
+        self.capture(snapshot, true, false);
+        self.duplicate_workspace(source, &name, true)
+    }
+
+    fn duplicate_workspace(&mut self, source: PlaylistId, name: &str, activate: bool) -> io::Result<PlaylistId> {
         let index = self.playlist_index(source).ok_or_else(|| io::Error::other("Playlist no longer exists"))?;
         let name = name.trim();
-        if !self.writable || index == self.active || !self.valid_name(name, false) {
+        if !self.writable || (index == self.active) != activate || !self.valid_name(name, false) {
             return Err(io::Error::other("Playlist is unavailable or the new name is already in use or empty"));
         }
         if !self.temporary {
@@ -2808,12 +3206,13 @@ impl Library {
         if Self::read_collection(&storage.paths, storage.collection.id)? != storage.collection {
             return Err(io::Error::other("The collection changed on disk; reopen it before duplicating"));
         }
+        let before = self.slots.iter().map(|slot| slot.id).collect();
         let original = &self.slots[index];
         let disk = PlaylistStore::new(&storage.paths, storage.collection.id, source).load()?;
         if !original.stored.as_ref().is_some_and(|saved| saved.same_disk_version(&disk)) {
             return Err(io::Error::other("The playlist changed on disk; reopen it before duplicating"));
         }
-        let mut slot = Slot::new(name.to_owned(), original.autosave);
+        let mut slot = Slot::new(name.to_owned(), activate || original.autosave);
         let mut snapshot = original.snapshot().clone();
         snapshot.normalize();
         snapshot.ids = snapshot.sources.iter().map(|_| PlaylistItemId::new()).collect();
@@ -2841,6 +3240,9 @@ impl Library {
         };
         let mut updated = storage.collection.clone();
         updated.playlist_order.push(slot.id);
+        if activate {
+            updated.active_playlist = Some(slot.id);
+        }
         updated.validate().map_err(io::Error::other)?;
         let bytes = serde_json::to_vec_pretty(&updated)?;
         let store = PlaylistStore::new(&storage.paths, storage.collection.id, slot.id);
@@ -2854,8 +3256,23 @@ impl Library {
         slot.saved = snapshot;
         slot.dirty = false;
         let id = slot.id;
+        let action = CollectionHistoryAction::Create {
+            id,
+            name: slot.name.clone(),
+            deletion: None,
+            duplicate: Some(Box::new(slot.saved.clone())),
+            playback_origin: activate.then(|| (source, original.snapshot().ids.clone())),
+            autosave: slot.autosave,
+        };
         self.slots.push(slot);
-        self.record_membership_edit();
+        if activate {
+            self.active = self.slots.len() - 1;
+        }
+        if self.can_track_saved_restore() {
+            self.record_collection_command(action, before);
+        } else {
+            self.record_membership_edit();
+        }
         Ok(id)
     }
 
@@ -4902,6 +5319,267 @@ mod tests {
     }
 
     #[test]
+    fn collection_lifecycle_active_duplicate_undo_redo() {
+        let root = std::env::temp_dir().join(format!("mavplayer-active-duplicate-history-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let original = library.active_playlist_id().unwrap();
+        let source = snapshot("duplicate.mp4", 12.0);
+        library.capture(source.clone(), true, true);
+        library.flush().unwrap();
+        let duplicate = library.duplicate_active_recorded("Copy".into(), source.clone()).unwrap();
+        assert_eq!(library.active_playlist_id(), Some(duplicate));
+        let copy = library.snapshot().clone();
+        assert_ne!(source.ids, copy.ids);
+        assert_eq!(source.sources, copy.sources);
+        let sequence = library.collection_history_sequence(false);
+        assert!(library.collection_replay_removes_active(false));
+        let mut draft = copy.clone();
+        draft.artwork = None;
+        draft.custom_titles.insert(0, "Unsaved change".into());
+        library.slots[library.active].draft = Some(draft.clone());
+        assert!(library.replay_collection_order(false).is_err());
+        assert_eq!(library.collection_history_sequence(false), sequence);
+        assert_eq!(library.active_playlist_id(), Some(duplicate));
+        assert_eq!(library.snapshot(), &draft);
+        library.slots[library.active].draft = None;
+        for cycle in 0..2 {
+            if cycle != 0 {
+                assert!(library.switch(1));
+            }
+            assert!(library.collection_replay_removes_active(false));
+            assert_eq!(library.replay_collection_order(false).unwrap(), Some(duplicate));
+            assert_eq!(library.active_playlist_id(), Some(original));
+            assert_eq!(library.snapshot(), &source);
+            assert_eq!(library.replay_collection_order(true).unwrap(), Some(duplicate));
+            assert_eq!(library.playlist_browse_snapshot(duplicate), Some(&copy));
+        }
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_lifecycle_duplicate_playback_origin() {
+        let root = std::env::temp_dir().join(format!("mavplayer-duplicate-playback-origin-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let origin = library.active_playlist_id().unwrap();
+        let mut source = snapshot("same.mp4", 12.0);
+        source.sources.push(source.sources[0].clone());
+        source.ids.push(PlaylistItemId::new());
+        source.current = Some(1);
+        library.capture(source.clone(), true, true);
+        library.flush().unwrap();
+        library.create_recorded("Neighbor".into()).unwrap();
+        let neighbor = library.active_playlist_id().unwrap();
+        assert!(library.switch(0));
+        let duplicate = library.duplicate_active_recorded("Copy".into(), source.clone()).unwrap();
+        let copy = library.snapshot().clone();
+        assert_eq!(library.collection_duplicate_playback_origin(false), Some(origin));
+        assert_eq!(library.collection_duplicate_playback_origin(true), None);
+        // A position-only draft must not prevent a handoff during playback.
+        let mut progressed = copy.clone();
+        progressed.position = Some(14.0);
+        library.capture(progressed, false, false);
+        let original_index = library.playlist_index(origin).unwrap();
+        let mut changed = source.clone();
+        changed.ids.swap(0, 1);
+        library.slots[original_index].draft = Some(changed);
+        assert_eq!(library.collection_duplicate_playback_origin(false), None);
+        let sequence = library.collection_history_sequence(false);
+        assert!(library.replay_collection_order_with_origin(false, Some(origin)).is_err());
+        assert_eq!(library.collection_history_sequence(false), sequence);
+        assert_eq!(library.active_playlist_id(), Some(duplicate));
+        library.slots[original_index].draft = Some(source.clone());
+        assert_eq!(library.replay_collection_order_with_origin(false, Some(origin)).unwrap(), Some(duplicate));
+        assert_eq!(library.active_playlist_id(), Some(origin));
+        assert_ne!(library.active_playlist_id(), Some(neighbor));
+        assert_eq!(library.snapshot(), &source);
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(duplicate));
+        assert_eq!(library.playlist_browse_snapshot(duplicate), Some(&copy));
+        assert_eq!(library.active_playlist_id(), Some(origin));
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_lifecycle_mixed_order_history() {
+        let root = std::env::temp_dir().join(format!("mavplayer-mixed-order-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
+        let second = library.slots[1].id;
+        let order = |library: &Library| library.slots.iter().map(|slot| slot.id).collect::<Vec<_>>();
+        let mut states = vec![order(&library)];
+        assert!(library.reorder_playlist(second, 0).unwrap());
+        states.push(order(&library));
+        library.create_recorded("Created".into()).unwrap();
+        let created = library.active_playlist_id().unwrap();
+        states.push(order(&library));
+        assert!(library.switch(library.playlist_index(first).unwrap()));
+        library.flush().unwrap();
+        let duplicate = library.duplicate_inactive(second, "Copy").unwrap();
+        states.push(order(&library));
+        assert!(library.reorder_playlist(duplicate, 0).unwrap());
+        states.push(order(&library));
+        assert!(library.delete_playlist_recorded(created).unwrap());
+        states.push(order(&library));
+        let receipt = library.trash_records().unwrap().pop().unwrap();
+        assert_eq!(library.trash_restore_playlist_recorded(receipt.id, None).unwrap(), created);
+        states.push(order(&library));
+        for _ in 0..3 {
+            for expected in states[..states.len() - 1].iter().rev() {
+                assert!(library.replay_collection_order(false).unwrap().is_some());
+                assert_eq!(&order(&library), expected);
+                assert_eq!(library.active_playlist_id(), Some(first));
+            }
+            assert!(!library.has_collection_history(false));
+            for expected in states.iter().skip(1) {
+                assert!(library.replay_collection_order(true).unwrap().is_some());
+                assert_eq!(&order(&library), expected);
+                assert_eq!(library.active_playlist_id(), Some(first));
+            }
+            assert!(!library.has_collection_history(true));
+        }
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_lifecycle_delete_restore_chain() {
+        let root = std::env::temp_dir().join(format!("mavplayer-restore-chain-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let active = library.active_playlist_id().unwrap();
+        library.create_recorded("Restore chain".into()).unwrap();
+        let id = library.active_playlist_id().unwrap();
+        library.capture(snapshot("restore.mp4", 12.0), true, true);
+        library.flush().unwrap();
+        assert!(library.switch(0));
+        library.flush().unwrap();
+        assert!(library.delete_playlist_recorded(id).unwrap());
+        let receipt = library.trash_records().unwrap().pop().unwrap();
+        assert_eq!(library.trash_restore_playlist_recorded(receipt.id, None).unwrap(), id);
+        for _ in 0..3 {
+            assert_eq!(library.replay_collection_order(false).unwrap(), Some(id));
+            assert!(library.playlist_index(id).is_none());
+            assert_eq!(library.replay_collection_order(false).unwrap(), Some(id));
+            assert!(library.playlist_index(id).is_some());
+            assert_eq!(library.replay_collection_order(true).unwrap(), Some(id));
+            assert!(library.playlist_index(id).is_none());
+            assert_eq!(library.replay_collection_order(true).unwrap(), Some(id));
+            assert!(library.playlist_index(id).is_some());
+            assert_eq!(library.active_playlist_id(), Some(active));
+            assert!(library.trash_records().unwrap().is_empty());
+        }
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_lifecycle_deleted_local_history() {
+        let root = std::env::temp_dir().join(format!("mavplayer-local-history-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let active = library.active_playlist_id();
+        library.create_recorded("Original".into()).unwrap();
+        let owner = library.active_playlist_id().unwrap();
+        let saved = snapshot("clip.mp4", 10.0);
+        library.capture(saved.clone(), true, true);
+        library.flush().unwrap();
+        assert!(library.rename_active_recorded("Original", "Renamed").unwrap());
+        let mut queue = super::super::Playlist::new(crate::settings::RepeatMode::Off, false);
+        queue.add(saved.sources.clone());
+        queue.items[0].persistent_id = saved.ids[0];
+        queue.record_playlist_rename(super::super::PlaylistRenameHistory {
+            playlist: owner,
+            before: "Original".into(),
+            after: "Renamed".into(),
+        });
+        let history = queue.park_history(library.draft_history_context()).unwrap();
+        assert!(library.switch(0));
+        library.flush().unwrap();
+        assert!(library.delete_playlist_recorded(owner).unwrap());
+        assert!(library.collection_history_can_restore(owner));
+        assert!(library.playlist_index(owner).is_none());
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(owner));
+        let (name, history) = library.replay_parked_rename(owner, "Renamed", &saved, &history, false).unwrap();
+        assert_eq!(name, "Original");
+        let (name, _) = library.replay_parked_rename(owner, &name, &saved, &history, true).unwrap();
+        assert_eq!(name, "Renamed");
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(owner));
+        assert!(library.collection_history_can_restore(owner));
+        assert_eq!(library.active_playlist_id(), active);
+        let sequence = library.collection_history_sequence(false);
+        library.prune_collection_history_boundary(super::super::HistoryBoundary::lost_branch(sequence, false));
+        assert!(!library.collection_history_can_restore(owner));
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_lifecycle_delete_undo_redo() {
+        let root = std::env::temp_dir().join(format!("mavplayer-delete-history-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let original = library.active_playlist_id().unwrap();
+        library.create_recorded("Deleted".into()).unwrap();
+        let deleted = library.active_playlist_id().unwrap();
+        library.capture(snapshot("deleted.mp4", 12.0), true, true);
+        library.flush().unwrap();
+        let saved = library.snapshot().clone();
+        assert!(library.switch(0));
+        library.flush().unwrap();
+        assert!(library.delete_playlist_recorded(deleted).unwrap());
+        let sequence = library.collection_history_sequence(false);
+        for _ in 0..2 {
+            assert_eq!(library.replay_collection_order(false).unwrap(), Some(deleted));
+            assert_eq!(library.playlist_browse_snapshot(deleted), Some(&saved));
+            assert_eq!(library.playlist_index(deleted), Some(1));
+            assert_eq!(library.active_playlist_id(), Some(original));
+            assert_eq!(library.collection_history_sequence(true), sequence);
+            assert!(library.switch(1));
+            assert!(library.collection_replay_removes_active(true));
+            let mut changed = saved.clone();
+            changed.custom_titles.insert(0, "Unsaved title".into());
+            library.slots[library.active].draft = Some(changed.clone());
+            assert!(library.replay_collection_order(true).is_err());
+            assert_eq!(library.snapshot(), &changed);
+            assert_eq!(library.collection_history_sequence(true), sequence);
+            let mut progressed = saved.clone();
+            progressed.position = Some(13.0);
+            library.slots[library.active].draft = Some(progressed);
+            assert_eq!(library.replay_collection_order(true).unwrap(), Some(deleted));
+            assert!(library.playlist_index(deleted).is_none());
+            assert_eq!(library.active_playlist_id(), Some(original));
+            assert_eq!(library.trash_records().unwrap().len(), 1);
+        }
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_lifecycle_create_undo_redo() {
+        let root = std::env::temp_dir().join(format!("mavplayer-create-history-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let original = library.active_playlist_id().unwrap();
+        library.create_recorded("Created".into()).unwrap();
+        let created = library.active_playlist_id().unwrap();
+        let sequence = library.collection_history_sequence(false);
+        assert!(library.collection_replay_removes_active(false));
+        for cycle in 0..2 {
+            if cycle == 1 {
+                assert!(library.switch(1));
+                assert!(library.collection_replay_removes_active(false));
+            }
+            assert_eq!(library.replay_collection_order(false).unwrap(), Some(created));
+            assert!(library.playlist_index(created).is_none());
+            assert_eq!(library.active_playlist_id(), Some(original));
+            assert_eq!(library.collection_history_sequence(true), sequence);
+            assert_eq!(library.replay_collection_order(true).unwrap(), Some(created));
+            assert_eq!(library.playlist_index(created), Some(1));
+            assert_eq!(library.active_playlist_id(), Some(original));
+        }
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn global_history_membership_edits_discard_stale_order_and_redo() {
         let root = std::env::temp_dir().join(format!("mavplayer-membership-history-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
@@ -4997,6 +5675,37 @@ mod tests {
     }
 
     #[test]
+    fn collection_lifecycle_history_replay_failure_preserves_command() {
+        let root = std::env::temp_dir().join(format!("mavplayer-lifecycle-history-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
+        assert!(library.reorder_playlist(first, 1).unwrap());
+        let sequence = library.collection_history_sequence(false).unwrap();
+        let edit = library.last_history_edit();
+        library.writable = false;
+        assert!(library.replay_collection_order(false).is_err());
+        assert_eq!(library.collection_history_sequence(false), Some(sequence));
+        assert_eq!(library.collection_history_sequence(true), None);
+        assert_eq!(library.playlist_index(first), Some(1));
+        library.writable = true;
+        assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
+        assert_eq!(library.collection_history_sequence(true), Some(sequence));
+        assert_eq!(library.last_history_edit(), edit);
+        library.writable = false;
+        assert!(library.replay_collection_order(true).is_err());
+        assert_eq!(library.collection_history_sequence(true), Some(sequence));
+        assert_eq!(library.collection_history_sequence(false), None);
+        library.writable = true;
+        assert_eq!(library.replay_collection_order(true).unwrap(), Some(first));
+        assert_eq!(library.collection_history_sequence(false), Some(sequence));
+        assert_eq!(library.last_history_edit(), edit);
+        assert_eq!(library.active_playlist_id(), Some(first));
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn collection_history_without_local_step_limit() {
         let root = std::env::temp_dir().join(format!("mavplayer-order-limit-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
@@ -5005,7 +5714,7 @@ mod tests {
         for i in 0..40 {
             assert!(library.reorder_playlist(first, if i % 2 == 0 { 1 } else { 0 }).unwrap());
         }
-        assert_eq!(library.collection_order_undo.len(), 40);
+        assert_eq!(library.collection_history_undo.len(), 40);
         assert!(library.collection_history_bytes() < super::super::HISTORY_BUDGET_BYTES);
         for _ in 0..40 {
             assert_eq!(library.replay_collection_order(false).unwrap(), Some(first));
@@ -5028,8 +5737,8 @@ mod tests {
         library.copy_playlist("Third", false, snapshot("third.mp4", 0.)).unwrap();
         assert!(library.reorder_playlist(first, 1).unwrap());
         assert!(library.reorder_playlist(first, 2).unwrap());
-        let entry = library.collection_order_undo.back().unwrap();
-        let budget = std::mem::size_of::<CollectionOrderCommand>()
+        let entry = library.collection_history_undo.back().unwrap();
+        let budget = std::mem::size_of::<CollectionHistoryCommand>()
             + (entry.before.capacity() + entry.after.capacity()) * std::mem::size_of::<PlaylistId>();
         library.trim_collection_history_to(budget);
         assert!(library.collection_history_bytes() <= budget);
@@ -5273,6 +5982,28 @@ mod tests {
         assert_eq!(copy, expected);
         assert!(!lib.slots[lib.playlist_index(duplicate).unwrap()].autosave);
         assert!(lib.trash_records().unwrap().is_empty());
+        let sequence = lib.collection_history_sequence(false);
+        assert!(sequence.is_some());
+        assert!(lib.collection_history_action_label(false).unwrap().contains("Duplicate"));
+        for _ in 0..2 {
+            assert_eq!(lib.replay_collection_order(false).unwrap(), Some(duplicate));
+            assert!(lib.playlist_index(duplicate).is_none());
+            assert_eq!(lib.active_playlist_id(), active);
+            assert_eq!(lib.snapshot(), &playback);
+            assert_eq!(lib.playlist_browse_snapshot(source), Some(&draft));
+            assert_eq!(lib.collection_history_sequence(true), sequence);
+            assert_eq!(lib.replay_collection_order(true).unwrap(), Some(duplicate));
+            assert_eq!(lib.playlist_browse_snapshot(duplicate), Some(&copy));
+            assert!(!lib.slots[lib.playlist_index(duplicate).unwrap()].autosave);
+        }
+        let index = lib.playlist_index(duplicate).unwrap();
+        let mut changed = copy.clone();
+        changed.custom_titles.insert(0, "Changed after duplication".into());
+        lib.slots[index].draft = Some(changed.clone());
+        assert!(lib.replay_collection_order(false).is_err());
+        assert_eq!(lib.playlist_browse_snapshot(duplicate), Some(&changed));
+        assert_eq!(lib.collection_history_sequence(false), sequence);
+        lib.slots[index].draft = None;
         drop(lib);
         let restored = Library::open(&root).unwrap();
         assert_eq!(restored.active_playlist_id(), active);

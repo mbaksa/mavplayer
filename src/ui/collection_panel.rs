@@ -487,15 +487,33 @@ impl PlayerView {
         cx.notify();
     }
 
-    pub(super) fn replay_collection_order(&mut self, redo: bool, cx: &mut Context<Self>) {
-        if self.settings.collection_order_locked {
+    pub(super) fn replay_collection_order(
+        &mut self,
+        redo: bool,
+        playback_origin: Option<PlaylistId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.collection_order_locked && self.playlist_library.collection_history_is_reorder(redo) {
             self.osd("Unlock playlist order to undo or redo reordering", cx);
             return;
         }
         let action_label = self.playlist_library.collection_history_action_label(redo);
         let sequence = self.playlist_library.collection_history_sequence(redo);
-        match self.playlist_library.replay_collection_order(redo) {
-            Ok(Some(_)) => {
+        let result = if playback_origin.is_some() {
+            self.playlist_library.replay_collection_order_with_origin(redo, playback_origin)
+        } else {
+            self.playlist_library.replay_collection_order(redo)
+        };
+        match result {
+            Ok(Some(id)) => {
+                if !self.playlist_library.collection_history_is_reorder(!redo) {
+                    self.collection_panel.invalidate_media_previews();
+                    self.playlist_previews.invalidate_read_cache();
+                    if self.playlist_library.playlist_index(id).is_none() && self.collection_panel.selected == Some(id)
+                    {
+                        self.collection_panel.selected = None;
+                    }
+                }
                 self.enforce_history_budget();
                 self.stop_playlist_pan();
                 self.collection_panel.clear_scrub();
@@ -522,7 +540,7 @@ impl PlayerView {
                 if sequence.is_some() && self.playlist_library.collection_history_sequence(redo).is_none() {
                     self.apply_history_boundary(crate::playlist::HistoryBoundary::lost_branch(sequence, redo));
                 }
-                self.osd(format!("Could not {} collection order - {err}", if redo { "redo" } else { "undo" }), cx)
+                self.osd(format!("Could not {} collection change - {err}", if redo { "redo" } else { "undo" }), cx)
             }
         }
         cx.notify();

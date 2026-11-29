@@ -1421,7 +1421,10 @@ impl PlayerView {
                 let removed: Vec<_> = self
                     .parked_playlist_history
                     .iter()
-                    .filter(|(id, ..)| self.playlist_library.playlist_index(*id).is_none())
+                    .filter(|(id, ..)| {
+                        self.playlist_library.playlist_index(*id).is_none()
+                            && !self.playlist_library.collection_history_can_restore(*id)
+                    })
                     .map(|(id, ..)| *id)
                     .collect();
                 for id in removed {
@@ -2243,7 +2246,7 @@ impl PlayerView {
             if !self.playlist_library.has_collection_history(redo) {
                 return Err(HistoryUnavailable::Empty);
             }
-            if self.settings.collection_order_locked {
+            if self.settings.collection_order_locked && self.playlist_library.collection_history_is_reorder(redo) {
                 return Err(HistoryUnavailable::OrderLocked);
             }
             return Ok(());
@@ -2293,6 +2296,9 @@ impl PlayerView {
         let collection =
             self.playlist_library.collection_history_sequence(redo).map(|s| (s, GlobalHistoryTarget::Collection));
         let parked = self.parked_playlist_history.iter().filter_map(|(id, _, _, history)| {
+            if self.playlist_library.playlist_index(*id).is_none() {
+                return None;
+            }
             history.history_sequence(redo).map(|s| (s, GlobalHistoryTarget::Parked(*id)))
         });
         choose_global_history(active.into_iter().chain(collection).chain(parked), redo)
@@ -2453,7 +2459,83 @@ impl PlayerView {
             return;
         }
         if scope == HistoryScope::Collection {
-            self.replay_collection_order(redo, cx);
+            let active_before = self.playlist_library.active_playlist_id();
+            let mut removed_workspace = None;
+            let mut playback_origin = None;
+            if self.playlist_library.collection_replay_removes_active(redo) {
+                let name = self.playlist_library.name().to_owned();
+                let operation = if redo { "redo" } else { "undo" };
+                if matches!(self.player.state().status, Status::Loading | Status::Playing | Status::Paused) {
+                    let state = self.player.state();
+                    if matches!(state.status, Status::Playing | Status::Paused)
+                        && state.source.as_ref().is_some_and(|source| {
+                            self.playlist
+                                .current
+                                .and_then(|i| self.playlist.items.get(i))
+                                .is_some_and(|item| &item.source == source)
+                        })
+                    {
+                        playback_origin = self.playlist_library.collection_duplicate_playback_origin(redo);
+                    }
+                    if playback_origin.is_none() {
+                        self.osd(
+                            format!("Could not {operation} change to playlist '{name}' - stop playback first"),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                if !self.playlist_snapshot().same_contents(self.playlist_library.snapshot()) {
+                    self.osd(format!("Could not {operation} change to playlist '{name}' - save its changes first"), cx);
+                    return;
+                }
+                removed_workspace = active_before.map(|id| {
+                    (
+                        id,
+                        name,
+                        self.playlist_library.snapshot().clone(),
+                        self.playlist_library.draft_history_context().map(|ids| ids.to_vec()),
+                    )
+                });
+            }
+            self.replay_collection_order(redo, playback_origin, cx);
+            if self.playlist_library.active_playlist_id() != active_before {
+                if let Some((id, name, snapshot, draft_context)) = removed_workspace {
+                    let boundary = playlist::HistoryBoundary::lost_owner(
+                        self.playlist.history_sequence(false),
+                        self.playlist.history_sequence(true),
+                    );
+                    self.parked_playlist_history.retain(|(owner, ..)| *owner != id);
+                    if self.playlist_library.collection_history_can_restore(id) {
+                        if let Some(history) = self.playlist.park_history(draft_context.as_deref()) {
+                            self.parked_playlist_history.push_back((id, name, snapshot, history));
+                        } else {
+                            self.apply_history_boundary(boundary);
+                        }
+                    } else {
+                        self.apply_history_boundary(boundary);
+                    }
+                }
+                if playback_origin.is_some() && self.playlist_library.active_playlist_id() == playback_origin {
+                    // Keep the live queue, runtime item IDs and decoder intact.
+                    for (item, id) in self.playlist.items.iter_mut().zip(&self.playlist_library.snapshot().ids) {
+                        item.persistent_id = *id;
+                    }
+                    self.playlist.clear_reorder_history();
+                    self.resume_active_playlist_history();
+                    let snapshot = self.playlist_snapshot();
+                    self.playlist_library.capture(snapshot, false, false);
+                    self.playlist_previews.invalidate_read_cache();
+                    self.collection_panel.invalidate_media_previews();
+                    self.update_next();
+                } else {
+                    self.stop_after_playlist_save(window, cx);
+                    self.restore_playlist_workspace_with_target(None, window, cx);
+                }
+                // The replay's earlier budget check ran before parking the
+                // removed workspace and before restoring the original history.
+                self.enforce_history_budget();
+            }
             return;
         }
         let action_label =
@@ -3346,12 +3428,10 @@ impl PlayerView {
         let record_history =
             !whole_playlist && restore_origin.is_some() && self.playlist_library.can_track_saved_restore();
         let before_order = self.playlist.runtime_item_order();
-        let mut whole_history = None;
         let result = if whole_playlist {
-            self.playlist_library.trash_restore_playlist_as(deletion, name.as_deref()).map(|id| {
-                whole_history = self.playlist_library.whole_restore_history(id, deletion);
-                "Playlist restored.".to_owned()
-            })
+            self.playlist_library
+                .trash_restore_playlist_recorded(deletion, name.as_deref())
+                .map(|_| "Playlist restored.".to_owned())
         } else {
             // Flush normal autosave changes before checking whether the destination is clean.
             // Manual-save drafts are not committed by capture/flush.
@@ -3364,7 +3444,9 @@ impl PlayerView {
         };
         match result {
             Ok(message) => {
-                self.invalidate_parked_deletion_history(deletion);
+                if !whole_playlist {
+                    self.invalidate_parked_deletion_history(deletion);
+                }
                 // Restore only inserts entries; existing runtime IDs, probes, current
                 // playback and shuffle history survive Playlist::insert.
                 let snapshot = self.playlist_library.snapshot().clone();
@@ -3401,10 +3483,6 @@ impl PlayerView {
                 } else {
                     let boundary = self.playlist.invalidate_consumed_deletion_history(deletion);
                     self.apply_history_boundary(boundary);
-                    if let Some(history) = whole_history {
-                        self.invalidate_parked_playlist_history(history.playlist);
-                        self.playlist.record_whole_restore(history);
-                    }
                     if let Some((destination, origin, ids)) = inactive_history {
                         self.invalidate_parked_playlist_history(destination);
                         if let Some(order) = self.playlist_library.playlist_saved_order(destination) {
@@ -4474,10 +4552,25 @@ impl PlayerView {
         self.stop(window, cx);
         let name = self.playlist_library.name().to_owned();
         let deleted = self.playlist_library.active_playlist_id();
-        match self.playlist_library.delete_active() {
+        let Some(target) = deleted else { return };
+        let snapshot = self.playlist_library.snapshot().clone();
+        let draft_context = self.playlist_library.draft_history_context().map(|ids| ids.to_vec());
+        let boundary = playlist::HistoryBoundary::lost_owner(
+            self.playlist.history_sequence(false),
+            self.playlist.history_sequence(true),
+        );
+        match self.playlist_library.delete_playlist_recorded(target) {
             Ok(true) => {
-                if let Some(deleted) = deleted {
-                    self.invalidate_parked_playlist_history(deleted);
+                if self.playlist_library.collection_history_can_restore(target) {
+                    if let Some(history) = self.playlist.park_history(draft_context.as_deref()) {
+                        self.parked_playlist_history.retain(|(id, ..)| *id != target);
+                        self.parked_playlist_history.push_back((target, name.clone(), snapshot, history));
+                    } else {
+                        self.apply_history_boundary(boundary);
+                    }
+                } else {
+                    self.invalidate_parked_playlist_history(target);
+                    self.apply_history_boundary(boundary);
                 }
                 self.restore_playlist_workspace_with_target(None, window, cx);
             }
@@ -4499,9 +4592,16 @@ impl PlayerView {
             return;
         }
         let name = self.playlist_library.playlist_browse_name(id).unwrap_or("Unavailable playlist").to_owned();
-        match self.playlist_library.delete_inactive(id) {
+        if self.playlist_library.active_playlist_id() == Some(id) {
+            self.close_dialog(window, cx);
+            self.osd("Could not delete playlist - it is now active", cx);
+            return;
+        }
+        match self.playlist_library.delete_playlist_recorded(id) {
             Ok(true) => {
-                self.invalidate_parked_playlist_history(id);
+                if !self.playlist_library.collection_history_can_restore(id) {
+                    self.invalidate_parked_playlist_history(id);
+                }
                 self.enforce_history_budget();
                 if self.collection_panel.selected == Some(id) {
                     self.collection_panel.selected = self.playlist_library.active_playlist_id();
@@ -4552,7 +4652,9 @@ impl PlayerView {
         } else {
             self.stop(window, cx);
             self.park_active_playlist_history();
-            self.playlist_library.create(name);
+            if let Err(err) = self.playlist_library.create_recorded(name) {
+                self.osd(format!("Could not create playlist - {err}"), cx);
+            }
             self.restore_playlist_workspace_with_target(None, window, cx);
         }
         cx.notify();
@@ -4598,12 +4700,12 @@ impl PlayerView {
         let snapshot = self.playlist_snapshot();
         self.playlist_library.capture(snapshot.clone(), true, false);
         self.park_active_playlist_history();
-        if !self.playlist_library.duplicate(name, snapshot) {
+        if let Err(err) = self.playlist_library.duplicate_active_recorded(name, snapshot) {
             self.resume_active_playlist_history();
+            self.osd(format!("Could not duplicate playlist - {err}"), cx);
             return;
         }
-        let saved = self.playlist_library.flush();
-        if saved.is_ok() {
+        {
             let ids = self.playlist_library.snapshot().ids.clone();
             self.transfer_playlist_thumbnail_records(
                 source,
@@ -4619,10 +4721,9 @@ impl PlayerView {
             item.persistent_id = *id;
         }
         self.close_dialog(window, cx);
-        match saved {
-            Ok(()) => self.osd("Playlist duplicated", cx),
-            Err(err) => self.osd(format!("Could not save playlists: {err}"), cx),
-        }
+        self.collection_panel.invalidate_media_previews();
+        self.playlist_previews.invalidate_read_cache();
+        self.osd("Playlist duplicated", cx);
         cx.notify();
     }
 
@@ -4722,6 +4823,7 @@ impl PlayerView {
     // Treat it like expiry, but preserve the contiguous newer history.
     fn prune_changed_trash_history(&mut self, deletion: uuid::Uuid) {
         let mut boundary = self.playlist.expired_deletion_boundary(deletion);
+        boundary.merge(self.playlist_library.collection_deletion_boundary(deletion));
         for (_, _, _, history) in &self.parked_playlist_history {
             boundary.merge(history.expired_deletion_boundary(deletion));
         }
@@ -4754,7 +4856,7 @@ impl PlayerView {
     }
 
     fn invalidate_parked_deletion_history(&mut self, deletion: uuid::Uuid) {
-        let mut boundary = playlist::HistoryBoundary::default();
+        let mut boundary = self.playlist_library.collection_deletion_boundary(deletion);
         self.parked_playlist_history.retain(|(_, _, _, history)| {
             let affected = history.references_deletion(deletion);
             if affected {
@@ -4809,10 +4911,36 @@ impl PlayerView {
         }
     }
 
+    fn prune_unreachable_parked_history(&mut self) {
+        loop {
+            let mut boundary = playlist::HistoryBoundary::default();
+            let before = self.parked_playlist_history.len();
+            let library = &self.playlist_library;
+            self.parked_playlist_history.retain(|(id, _, _, history)| {
+                let keep = match library.playlist_browse_snapshot(*id) {
+                    Some(_) => true,
+                    None => library.collection_history_can_restore(*id),
+                };
+                if !keep {
+                    boundary.merge(playlist::HistoryBoundary::lost_owner(
+                        history.history_sequence(false),
+                        history.history_sequence(true),
+                    ));
+                }
+                keep
+            });
+            if before == self.parked_playlist_history.len() {
+                break;
+            }
+            self.apply_history_boundary(boundary);
+        }
+    }
+
     /// One shared estimated memory budget for active, parked and collection history.
     /// Evict chronological endpoints globally, never whole owners by recency.
     pub(super) fn enforce_history_budget(&mut self) {
         self.invalidate_redo_after_new_edit();
+        self.prune_unreachable_parked_history();
         let budget = playlist::HISTORY_BUDGET_BYTES;
         if self.estimated_history_bytes() <= budget {
             return;
@@ -4836,6 +4964,7 @@ impl PlayerView {
             let redo = endpoints(true);
             let Some(boundary) = playlist::HistoryBoundary::evict_distant(undo, redo) else { break };
             self.apply_history_boundary(boundary);
+            self.prune_unreachable_parked_history();
             self.shrink_history_storage();
         }
     }
