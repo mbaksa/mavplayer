@@ -932,7 +932,9 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_menu(Vec::new(), self.playlist_bounds.get().origin, None, cx);
+        // The playlist panel may be hidden or replaced by the collection panel.
+        // Anchor transfer pickers at the invoking pointer, not stale playlist bounds.
+        self.open_menu(Vec::new(), window.mouse_position(), None, cx);
         if let Some(menu) = self.menu.as_mut() {
             menu.playlist_switch = Some(combo);
             menu.collection_choices = collections;

@@ -1439,7 +1439,20 @@ impl PlayerView {
                 Ok(())
             };
             self.transfer_restored_cache(std::mem::take(&mut restores.cache_transfers), cx);
-            if !restores.active_added.is_empty() {
+            if !restores.history_changed_playlists.is_empty() {
+                for id in std::mem::take(&mut restores.history_changed_playlists) {
+                    self.invalidate_parked_playlist_history(id);
+                }
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                changed = true;
+            }
+            if restores.active_reconciled {
+                let snapshot = self.playlist_library.snapshot().clone();
+                self.reconcile_active_transfer_snapshot(&snapshot, false, cx);
+                changed = true;
+            } else if !restores.active_added.is_empty() {
                 self.append_inbox_items(std::mem::take(&mut restores.active_added), cx);
                 changed = true;
             }
@@ -1449,12 +1462,26 @@ impl PlayerView {
                     Some("Could not finish confirming a restoration. The request will be retried.".into());
             }
             let mut moves = playlist::session::MoveProgress::default();
+            let active_before_move = self.playlist_library.active_playlist_id();
             let result = if copied.is_ok() && restored.is_ok() {
                 let live = self.playlist_snapshot();
-                self.playlist_library.poll_moves(&live, &mut moves)
+                self.playlist_library.poll_moves_with_playback(
+                    &live,
+                    self.player.state().status == Status::Idle,
+                    &mut moves,
+                )
             } else {
                 Ok(())
             };
+            if !moves.history_changed_playlists.is_empty() {
+                for id in std::mem::take(&mut moves.history_changed_playlists) {
+                    self.invalidate_parked_playlist_history(id);
+                }
+                self.enforce_history_budget();
+                self.collection_panel.invalidate_media_previews();
+                self.playlist_previews.invalidate_read_cache();
+                changed = true;
+            }
             if moves.finished > 0 {
                 let removed: Vec<_> = self
                     .parked_playlist_history
@@ -1472,11 +1499,33 @@ impl PlayerView {
                 self.collection_panel.invalidate_media_previews();
                 self.playlist_previews.invalidate_read_cache();
             }
-            if !moves.active_added.is_empty() {
+            if active_before_move != self.playlist_library.active_playlist_id() {
+                let boundary = playlist::HistoryBoundary::lost_owner(
+                    self.playlist.history_sequence(false),
+                    self.playlist.history_sequence(true),
+                );
+                self.apply_history_boundary(boundary);
+                if let Some(id) = active_before_move {
+                    self.invalidate_parked_playlist_history(id);
+                    if self.collection_panel.selected == Some(id) {
+                        self.collection_panel.selected = self.playlist_library.active_playlist_id();
+                    }
+                }
+                self.stop_after_playlist_save(window, cx);
+                self.restore_playlist_workspace_with_policy(None, false, window, cx);
+                changed = true;
+            } else if moves.active_reconciled {
+                let snapshot = self.playlist_library.snapshot().clone();
+                self.reconcile_active_transfer_snapshot(&snapshot, false, cx);
+                changed = true;
+            } else if !moves.active_added.is_empty() {
                 self.append_inbox_items(std::mem::take(&mut moves.active_added), cx);
                 changed = true;
             }
-            if !moves.active_removed.is_empty() {
+            if active_before_move == self.playlist_library.active_playlist_id()
+                && !moves.active_reconciled
+                && !moves.active_removed.is_empty()
+            {
                 let removed: std::collections::HashSet<_> = moves.active_removed.iter().copied().collect();
                 let ids: Vec<_> = self
                     .playlist
@@ -1491,23 +1540,54 @@ impl PlayerView {
                 changed = true;
             }
             let history_edit = self.playlist_library.last_history_edit();
-            let dispatch_retry = match self.playlist_library.poll_playlist_copy_replays() {
-                Ok((retry, notice)) => {
-                    if notice.is_some() && moves.notice.is_none() {
-                        moves.notice = notice;
+            let live_before_replay = self.playlist_snapshot();
+            let workspace_before_replay = self.playlist_library.snapshot().clone();
+            let active_before_replay = self.playlist_library.active_playlist_id();
+            let playback_idle = self.player.state().status == Status::Idle;
+            let dispatch_retry =
+                match self.playlist_library.poll_replays_with_playback(Some(&live_before_replay), playback_idle) {
+                    Ok((retry, notice)) => {
+                        if notice.is_some() && moves.notice.is_none() {
+                            moves.notice = notice;
+                        }
+                        retry
                     }
-                    retry
+                    Err(err) => {
+                        log::warn!("Could not process remote copy history: {err}");
+                        true
+                    }
+                };
+            if active_before_replay != self.playlist_library.active_playlist_id() {
+                // A whole-workspace removal is not an item update. Never save
+                // the old runtime queue into the newly selected playlist.
+                let boundary = playlist::HistoryBoundary::lost_owner(
+                    self.playlist.history_sequence(false),
+                    self.playlist.history_sequence(true),
+                );
+                self.apply_history_boundary(boundary);
+                if let Some(id) = active_before_replay {
+                    self.invalidate_parked_playlist_history(id);
+                    if self.collection_panel.selected == Some(id) {
+                        self.collection_panel.selected = self.playlist_library.active_playlist_id();
+                    }
                 }
-                Err(err) => {
-                    log::warn!("Could not process remote playlist copy history: {err}");
-                    true
-                }
-            };
+                self.stop_after_playlist_save(window, cx);
+                self.restore_playlist_workspace_with_policy(None, false, window, cx);
+                changed = true;
+            } else if !workspace_before_replay.same_contents(self.playlist_library.snapshot()) {
+                let workspace_after_replay = self.playlist_library.snapshot().clone();
+                self.reconcile_active_transfer_snapshot(&workspace_after_replay, false, cx);
+                changed = true;
+            }
             if self.playlist_library.last_history_edit() != history_edit {
                 let removed: Vec<_> = self
                     .parked_playlist_history
                     .iter()
-                    .filter(|(id, ..)| self.playlist_library.playlist_index(*id).is_none())
+                    .filter(|(id, _, snapshot, _)| {
+                        self.playlist_library
+                            .playlist_browse_snapshot(*id)
+                            .is_none_or(|current| !current.same_contents(snapshot))
+                    })
                     .map(|(id, ..)| *id)
                     .collect();
                 for id in removed {
@@ -1528,23 +1608,27 @@ impl PlayerView {
             };
             // Confirm before resuming ordinary transfer work on the next tick.
             use playlist::session::RemoteHistoryCompletion;
+            let pending_label = self.playlist_library.pending_remote_history_label();
             match self.playlist_library.poll_remote_history_completion() {
                 Ok(Some(completion)) => {
                     self.enforce_history_budget();
                     self.refresh_trash_records(cx);
                     self.collection_panel.invalidate_media_previews();
                     self.playlist_previews.invalidate_read_cache();
-                    match completion {
+                    let notice = match completion {
                         RemoteHistoryCompletion::Committed { redo } => {
-                            self.osd(if redo { "Redid playlist copy" } else { "Undid playlist copy" }, cx);
+                            history_confirmation(pending_label.as_deref().unwrap_or(""), redo)
                         }
                         RemoteHistoryCompletion::Rejected { redo, message } => {
-                            self.osd(
-                                format!("Could not {} playlist copy - {message}", if redo { "redo" } else { "undo" }),
-                                cx,
-                            );
+                            format!(
+                                "Could not {} - {message}",
+                                pending_label.as_deref().unwrap_or(if redo { "Redo" } else { "Undo" })
+                            )
                         }
-                    }
+                    };
+                    self.osd(notice.clone(), cx);
+                    self.last_transfer_notice = Some(notice.clone());
+                    moves.notice = Some(notice);
                     changed = true;
                 }
                 Ok(None) => {}
@@ -2595,13 +2679,32 @@ impl PlayerView {
         }
         if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_move(redo) {
             let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
-            match self.playlist_library.replay_direct_remote_move(redo) {
-                Ok(()) => {
+            let active_before = self.playlist_library.active_playlist_id();
+            let live = self.playlist_snapshot();
+            let playback_idle = self.player.state().status == Status::Idle;
+            match self.playlist_library.replay_whole_move(redo, &live, playback_idle) {
+                Ok(false) => {
+                    if active_before != self.playlist_library.active_playlist_id() {
+                        let boundary = playlist::HistoryBoundary::lost_owner(
+                            self.playlist.history_sequence(false),
+                            self.playlist.history_sequence(true),
+                        );
+                        self.apply_history_boundary(boundary);
+                        if let Some(id) = active_before {
+                            self.invalidate_parked_playlist_history(id);
+                            if self.collection_panel.selected == Some(id) {
+                                self.collection_panel.selected = self.playlist_library.active_playlist_id();
+                            }
+                        }
+                        self.stop_after_playlist_save(window, cx);
+                        self.restore_playlist_workspace_with_policy(None, false, window, cx);
+                    }
                     self.collection_panel.invalidate_media_previews();
                     self.playlist_previews.invalidate_read_cache();
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
+                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -2609,26 +2712,46 @@ impl PlayerView {
         if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_restore(redo) {
             let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
             match self.playlist_library.replay_remote_restore(redo) {
-                Ok(()) => {
+                Ok(false) => {
                     self.refresh_trash_records(cx);
                     self.collection_panel.invalidate_media_previews();
                     self.playlist_previews.invalidate_read_cache();
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
+                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
         }
         if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_item_move(redo) {
             let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
-            match self.playlist_library.replay_remote_item_move(redo) {
-                Ok(()) => {
+            let live = self.playlist_snapshot();
+            match self.playlist_library.replay_remote_item_move(redo, &live) {
+                Ok(false) => {
+                    let saved = self.playlist_library.snapshot().clone();
+                    if !live.same_contents(&saved) {
+                        self.reconcile_active_transfer_snapshot(&saved, true, cx);
+                    }
+                    let stale: Vec<_> = self
+                        .parked_playlist_history
+                        .iter()
+                        .filter(|(id, _, snapshot, _)| {
+                            self.playlist_library
+                                .playlist_browse_snapshot(*id)
+                                .is_none_or(|current| !current.same_contents(snapshot))
+                        })
+                        .map(|(id, ..)| *id)
+                        .collect();
+                    for id in stale {
+                        self.invalidate_parked_playlist_history(id);
+                    }
                     self.collection_panel.invalidate_media_previews();
                     self.playlist_previews.invalidate_read_cache();
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
+                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -2636,12 +2759,13 @@ impl PlayerView {
         if scope == HistoryScope::Collection && self.playlist_library.collection_history_is_remote_item_copy(redo) {
             let label = self.playlist_library.collection_history_action_label(redo).unwrap_or_default();
             match self.playlist_library.replay_remote_item_copy(redo) {
-                Ok(()) => {
+                Ok(false) => {
                     self.collection_panel.invalidate_media_previews();
                     self.playlist_previews.invalidate_read_cache();
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
+                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -4041,6 +4165,53 @@ impl PlayerView {
             current,
             position,
         }
+    }
+
+    /// Reconcile a transfer whose durable placement may insert rows before
+    /// existing ones. Preserve the surviving runtime IDs, decoder and shuffle
+    /// order. These transfers never reorder or modify unrelated surviving rows.
+    fn reconcile_active_transfer_snapshot(
+        &mut self,
+        saved: &PlaylistSnapshot,
+        completed_replay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if completed_replay || self.playlist_library.has_pending_remote_history() {
+            // This content change is part of the reserved replay itself, not
+            // a new edit. Drop stale local history without allocating a new
+            // edit sequence that would clear the newly completed Redo branch.
+            let boundary = playlist::HistoryBoundary::lost_owner(
+                self.playlist.history_sequence(false),
+                self.playlist.history_sequence(true),
+            );
+            self.playlist.clear_reorder_history();
+            self.apply_history_boundary(boundary);
+        } else {
+            self.invalidate_untracked_playlist_edit();
+        }
+        let saved_ids: std::collections::HashSet<_> = saved.ids.iter().copied().collect();
+        let removed: std::collections::HashSet<_> = self
+            .playlist
+            .items
+            .iter()
+            .filter(|item| !saved_ids.contains(&item.persistent_id))
+            .map(|item| item.id)
+            .collect();
+        self.playlist.remove_ids(&removed);
+        for (index, id) in saved.ids.iter().copied().enumerate() {
+            if self.playlist.items.get(index).is_some_and(|item| item.persistent_id == id) {
+                continue;
+            }
+            let at = self.playlist.insert(index, vec![saved.sources[index].clone()]).start;
+            let item = &mut self.playlist.items[at];
+            item.persistent_id = id;
+            item.custom_title = saved.custom_titles.get(&index).cloned();
+            item.thumbnail_selection = saved.thumbnail_selections.get(&index).copied();
+        }
+        self.clear_removed_playlist_selection(&removed, cx);
+        self.probe_playlist(cx);
+        let snapshot = self.playlist_snapshot();
+        self.playlist_library.capture(snapshot, false, false);
     }
 
     fn append_inbox_items(&mut self, entries: Vec<playlist::collections::PlaylistEntry>, cx: &mut Context<Self>) {
@@ -5474,6 +5645,16 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.restore_playlist_workspace_with_policy(target, true, window, cx);
+    }
+
+    fn restore_playlist_workspace_with_policy(
+        &mut self,
+        target: Option<crate::playlist::collections::PlaylistItemId>,
+        allow_entry_playback: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let snapshot = self.playlist_library.snapshot().clone();
         self.playlist.clear(); // Keep the monotonic item IDs used by asynchronous probes.
         self.playlist_selection.clear();
@@ -5501,7 +5682,7 @@ impl PlayerView {
                 self.play_index(index, window, cx);
             }
         } else if let Some(index) = snapshot.current.filter(|&i| i < self.playlist.items.len()) {
-            if let Some(paused) = self.settings.playlist_entry_playback.paused() {
+            if let Some(paused) = self.settings.playlist_entry_playback.paused().filter(|_| allow_entry_playback) {
                 self.start_item_at(index, true, paused, Some(snapshot.position), window, cx);
             } else {
                 // The normal stopped-playlist state preserves the saved playback cursor.

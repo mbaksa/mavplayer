@@ -90,6 +90,13 @@ impl Snapshot {
             && self.artwork == other.artwork
     }
 
+    fn with_playback_cursor(mut self, previous: &Self) -> Self {
+        let current = previous.current.and_then(|i| previous.ids.get(i));
+        self.current = current.and_then(|id| self.ids.iter().position(|candidate| candidate == id));
+        self.position = self.current.and(previous.position);
+        self
+    }
+
     fn append_entries(&mut self, entries: &[PlaylistEntry]) {
         for entry in entries {
             let index = self.sources.len();
@@ -253,13 +260,17 @@ pub(crate) struct MoveProgress {
     pub finished: usize,
     pub active_added: Vec<PlaylistEntry>,
     pub active_removed: Vec<PlaylistItemId>,
+    /// A history move may insert rows in the middle rather than append them.
+    /// Reconcile the complete active workspace once, after polling all moves.
+    pub active_reconciled: bool,
+    pub history_changed_playlists: Vec<PlaylistId>,
     pub retry: bool,
     pub notice: Option<String>,
 }
 
 /// Committed direct move, including the actual transaction identity and both
 /// membership positions. The current receipt is retained in collection history.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct PlaylistMoveResult {
     pub transaction: uuid::Uuid,
@@ -308,11 +319,13 @@ impl RestoreCacheTransfer {
 #[derive(Default)]
 pub(crate) struct RestoreProgress {
     pub cache_transfers: Vec<RestoreCacheTransfer>,
+    pub history_changed_playlists: Vec<PlaylistId>,
     pub received: usize,
     pub finished: usize,
     pub cancelled: usize,
     pub rejected: usize,
     pub active_added: Vec<PlaylistEntry>,
+    pub active_reconciled: bool,
     pub retry: bool,
     pub notice: Option<String>,
 }
@@ -367,7 +380,7 @@ impl CrossRestoreResult {
     /// Whole-playlist compensation requires the exact restored manifest (apart
     /// from revision); item compensation permits unrelated saved edits.
     #[allow(dead_code)]
-    fn plan_destination_removal(&self, live: &PlaylistManifest) -> io::Result<Option<PlaylistManifest>> {
+    pub(crate) fn plan_destination_removal(&self, live: &PlaylistManifest) -> io::Result<Option<PlaylistManifest>> {
         use super::collections::trash::TrashContent;
         if live.id != self.after.id {
             return Err(io::Error::other("The restored playlist no longer exists"));
@@ -376,6 +389,8 @@ impl CrossRestoreResult {
             (TrashContent::Playlist { .. }, None) if self.selected.is_empty() => {
                 let mut expected = self.after.clone();
                 expected.revision = live.revision;
+                expected.current = live.current;
+                expected.position = live.position;
                 if &expected != live {
                     return Err(io::Error::other("The restored playlist has changed"));
                 }
@@ -1346,8 +1361,160 @@ impl Library {
         })
     }
 
-    pub(crate) fn replay_remote_restore(&mut self, redo: bool) -> io::Result<()> {
-        self.replay_remote_restore_at(&config_dir(), redo)
+    pub(crate) fn replay_remote_restore(&mut self, redo: bool) -> io::Result<bool> {
+        self.replay_remote_restore_auto_at(&config_dir(), redo)
+    }
+
+    /// Keep direct replay for closed collections. Only a typed owner conflict
+    /// permits publication of a new remote request, never an arbitrary I/O error.
+    fn replay_remote_restore_auto_at(&mut self, config: &Path, redo: bool) -> io::Result<bool> {
+        match self.replay_remote_restore_at(config, redo) {
+            Ok(()) => Ok(false),
+            Err(err) => {
+                let Some(busy) = err.get_ref().and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>()) else {
+                    return Err(err);
+                };
+                let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
+                let Some(CollectionHistoryAction::RemoteRestore { destination, receipt, .. }) =
+                    history.back().map(|entry| &entry.action)
+                else {
+                    return Err(err);
+                };
+                if *destination != busy.id {
+                    return Err(err);
+                }
+                let payload = receipt.clone();
+                if redo {
+                    let result: CrossRestoreResult = serde_json::from_slice(&payload)?;
+                    return self.start_remote_restore_redo(config, &result);
+                }
+                let request = self.prepare_remote_restore_undo(config, payload)?;
+                self.pending_copy_publication = Some(request);
+                self.retry_transfers(true);
+                if let Err(err) = self.retry_copy_publication() {
+                    log::warn!("Could not submit remote Restore Undo; retrying: {err}");
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn prepare_remote_restore_undo(
+        &mut self,
+        config: &Path,
+        payload: Vec<u8>,
+    ) -> io::Result<super::collections::replay::ReplayRequest> {
+        use super::collections::{
+            replay::{self, ReplayKind, ReplayRequest},
+            trash::TrashStore,
+        };
+        let result: CrossRestoreResult = serde_json::from_slice(&payload)?;
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let source = storage.collection.id;
+        if !self.can_track_saved_restore()
+            || source != result.original.collection
+            || storage.paths.index() != CollectionPaths::new(config).index()
+        {
+            return Err(io::Error::other("The original collection is unavailable"));
+        }
+        if replay::protected_copy_deletions(&storage.paths, source, None)?.contains(&result.original.id) {
+            return Err(io::Error::other("The Recycle Bin entry is needed by another Undo or Redo"));
+        }
+        let trash = TrashStore::new(&storage.paths, source);
+        trash.check_cross_restore_reinstatement(&result.original, &result.selected)?;
+        if result.before.is_none() {
+            let original = result.original.playlist();
+            let retained = PlaylistStore::new(&storage.paths, source, original.id).load()?;
+            if storage.collection.playlist_order.contains(&original.id)
+                || retained.externally_edited
+                || retained.manifest != *original
+            {
+                return Err(io::Error::other("The original deleted playlist changed"));
+            }
+        }
+        let ticket = self.begin_remote_history_replay(false)?;
+        let request = ReplayRequest::new(
+            ticket.attempt,
+            ticket.sequence,
+            false,
+            source,
+            ticket.destination,
+            ticket.playlist,
+            ReplayKind::Restore,
+            payload,
+        );
+        if request.is_err() {
+            self.finish_remote_history_replay(ticket, false);
+        }
+        request
+    }
+
+    /// Reconcile source readiness even after reopening a collection. The
+    /// durable request, not the current session history, authorizes this step.
+    fn poll_remote_restore_undo_sources(&self, paths: &CollectionPaths, source: CollectionId) -> io::Result<()> {
+        use super::collections::{
+            replay::{self, ReplayKind},
+            trash::TrashStore,
+        };
+        let trash = TrashStore::new(paths, source);
+        for request in replay::requests(paths, source, false)? {
+            if request.kind != ReplayKind::Restore || request.redo || request.destination_outcome(paths)?.is_some() {
+                continue;
+            }
+            if request.execution_started(paths)? && !request.restore_source_ready(paths)? {
+                // A failed or interrupted preparation must not release the
+                // reservation or authorize removal from the destination.
+                if let Err(err) = trash.reinstate_remote_restore_source(&request) {
+                    log::warn!("Could not prepare remote Restore Undo {}: {err}", request.attempt);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_remote_restore_undo(&mut self, request: &super::collections::replay::ReplayRequest) -> io::Result<bool> {
+        use super::collections::replay::{ReplayKind, ReplayOutcome};
+        let Some(ticket) = self.pending_remote_history else { return Ok(false) };
+        if request.kind != ReplayKind::Restore
+            || request.redo
+            || ticket.redo
+            || self.collection_id() != Some(request.source)
+            || request.attempt != ticket.attempt
+            || request.sequence != ticket.sequence
+            || request.destination != ticket.destination
+            || request.playlist != ticket.playlist
+        {
+            return Err(io::Error::other("Restore Undo confirmation does not match the pending operation"));
+        }
+        let Some(entry) = self.collection_history_undo.back().filter(|entry| entry.sequence == ticket.sequence) else {
+            return Err(io::Error::other("The pending Restore history entry has changed"));
+        };
+        let CollectionHistoryAction::RemoteRestore { receipt, .. } = &entry.action else {
+            return Err(io::Error::other("The pending Restore history entry has changed"));
+        };
+        if receipt != &request.payload {
+            return Err(io::Error::other("The pending Restore result has changed"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let Some(outcome) = request.outcome(&storage.paths)? else { return Ok(false) };
+        match outcome {
+            ReplayOutcome::Committed(bytes) => {
+                serde_json::from_slice::<()>(&bytes)?;
+                if !request.restore_source_ready(&storage.paths)? {
+                    return Err(io::Error::other("Restore Undo source preparation has not been confirmed"));
+                }
+                Ok(self.finish_remote_history_replay(ticket, true))
+            }
+            ReplayOutcome::Rejected(message) => {
+                if request.execution_started(&storage.paths)? {
+                    return Err(io::Error::other("Restore Undo needs recovery after execution began"));
+                }
+                if !self.finish_remote_history_replay(ticket, false) {
+                    return Err(io::Error::other("The pending Restore history entry has changed"));
+                }
+                Err(io::Error::other(message))
+            }
+        }
     }
 
     fn replay_remote_restore_at(&mut self, config: &Path, redo: bool) -> io::Result<()> {
@@ -1393,7 +1560,11 @@ impl Library {
                 Ok(Some(serde_json::to_vec(&next)?))
             } else {
                 let target = Self::open_selected(config, Some(result.destination), false)?;
-                let index = target.check_saved_transfer_playlist(result.destination, result.after.id)?;
+                // This destination was opened exclusively for this transaction;
+                // its remembered active item is not being played in a window.
+                let live = Some(target.snapshot());
+                let index =
+                    target.check_saved_transfer_playlist_with_live(result.destination, result.after.id, live)?;
                 let live = &target.slots[index].stored.as_ref().unwrap().manifest;
                 let plan = result.plan_destination_removal(live)?;
                 match plan {
@@ -1429,6 +1600,371 @@ impl Library {
             Err(err) => {
                 self.finish_remote_history_replay(ticket, false);
                 Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn dispatch_restore_undo_replay(
+        &mut self,
+        request: &super::collections::replay::ReplayRequest,
+        live: Option<&Snapshot>,
+    ) -> io::Result<bool> {
+        self.dispatch_restore_undo_replay_with_playback(request, live, false)
+    }
+
+    /// Destination-owner half of remote Restore Undo. The initial call
+    /// publishes a plan and claim; subsequent calls wait for source readiness.
+    fn dispatch_restore_undo_replay_with_playback(
+        &mut self,
+        request: &super::collections::replay::ReplayRequest,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
+    ) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayOutcome},
+            trash::RemoteRestoreUndoPlan,
+        };
+        if request.kind != ReplayKind::Restore
+            || request.redo
+            || !self.can_track_saved_restore()
+            || self.collection_id() != Some(request.destination)
+        {
+            return Err(io::Error::other("Invalid Restore Undo destination"));
+        }
+        let paths = self.storage.as_ref().unwrap().paths.clone();
+        if request.destination_outcome(&paths)?.is_some() {
+            request.notify_source(&paths)?;
+            return Ok(false);
+        }
+        let started = request.execution_started(&paths)?;
+        if self.has_pending_remote_history() || self.has_deferred_restore_undo() {
+            if !started {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected(format!(
+                        "Collection '{}' is waiting for another Undo or Redo to finish",
+                        self.collection_label
+                    )),
+                )?;
+            }
+            return Ok(false);
+        }
+        if self.dirty {
+            return Ok(false);
+        }
+        let result: CrossRestoreResult = serde_json::from_slice(&request.payload)?;
+        if result.original.collection != request.source
+            || result.destination != request.destination
+            || result.after.id != request.playlist
+        {
+            return Err(io::Error::other("Invalid Restore Undo result"));
+        }
+        let active = self.active_playlist_id() == Some(request.playlist);
+        let item_restore = result.before.is_some();
+        let allow_active_whole = playback_idle
+            && live.is_some_and(|snapshot| {
+                snapshot.same_contents(self.snapshot()) && snapshot.same_contents(&self.slots[self.active].saved)
+            });
+        let workspace = if item_restore || allow_active_whole { live } else { None };
+        let removing_current = active
+            && item_restore
+            && live
+                .and_then(|snapshot| snapshot.current.and_then(|i| snapshot.ids.get(i)))
+                .is_some_and(|id| result.selected.contains(id));
+        if !started {
+            if active && !item_restore && !allow_active_whole {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected(format!(
+                        "Could not undo restoring playlist '{}' - stop playback and save any changes first",
+                        result.after.name
+                    )),
+                )?;
+                return Ok(false);
+            }
+            let preflight = (|| -> io::Result<RemoteRestoreUndoPlan> {
+                let index =
+                    self.check_saved_transfer_playlist_with_live(request.destination, request.playlist, workspace)?;
+                if removing_current {
+                    return Err(io::Error::other("One of the restored items is current"));
+                }
+                let storage = self.storage.as_ref().unwrap();
+                let live = &self.slots[index].stored.as_ref().unwrap().manifest;
+                if Self::read_collection(&paths, request.destination)? != storage.collection {
+                    return Err(io::Error::other("The destination collection changed"));
+                }
+                RemoteRestoreUndoPlan::prepare(&paths, request, &storage.collection, live)
+            })();
+            let plan = match preflight {
+                Ok(plan) => plan,
+                Err(err) => {
+                    // No source or destination mutation for this request has
+                    // been authorized yet. Reject without taking a claim.
+                    request.finish(
+                        &paths,
+                        ReplayOutcome::Rejected(format!(
+                            "Could not undo restoring playlist '{}' - {err}",
+                            result.after.name
+                        )),
+                    )?;
+                    return Ok(false);
+                }
+            };
+            request.persist_restore_destination_plan(&paths, &plan)?;
+            if !request.claim_execution(&paths)? {
+                return Err(io::Error::other("Restore Undo destination claim changed"));
+            }
+            return Ok(false);
+        }
+        let plan = request
+            .restore_destination_plan(&paths)?
+            .ok_or_else(|| io::Error::other("Missing Restore Undo destination plan"))?;
+        plan.validate_request(request)?;
+        if !request.restore_source_ready(&paths)? {
+            return Ok(false);
+        }
+        // Playback may have selected a restored item while source preparation
+        // was in flight. Keep both sides intact until removal becomes safe.
+        if removing_current || (active && !item_restore && !allow_active_whole) {
+            return Ok(false);
+        }
+        // Recheck the live workspace and playback state after source readiness.
+        // Never discard an unsaved workspace or interrupt live playback.
+        let index = self.playlist_index(request.playlist);
+        if index.is_some() {
+            self.check_saved_transfer_playlist_with_live(request.destination, request.playlist, workspace)?;
+        } else if plan.membership().is_none() {
+            return Err(io::Error::other("The destination playlist no longer exists"));
+        }
+        if Self::read_collection(&paths, request.destination)? != self.storage.as_ref().unwrap().collection {
+            return Err(io::Error::other("The destination collection changed"));
+        }
+        let loaded = match plan.finish_destination(&paths, request) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                // A failed write may already have modified the disk. Stop
+                // saving stale workspace state; reopen before recovery.
+                self.writable = false;
+                return Err(io::Error::other(format!("{err}; reopen the collection before further changes")));
+            }
+        };
+        if let Some(loaded) = loaded {
+            let slot = &mut self.slots[index.expect("Item restore target was checked")];
+            slot.saved = Snapshot::from_manifest(&loaded.manifest);
+            slot.stored = Some(loaded);
+            slot.draft = if active {
+                // A saved cursor may be older than the actual decoder cursor.
+                Some(slot.saved.clone().with_playback_cursor(live.expect("Active workspace was checked")))
+            } else {
+                None
+            };
+            slot.draft_deleted.clear();
+            slot.dirty = false;
+        } else {
+            // Read back the committed membership: the selected playlist may
+            // have changed while waiting for the source readiness marker.
+            let after = match Self::read_collection(&paths, request.destination) {
+                Ok(after) => after,
+                Err(err) => {
+                    self.writable = false;
+                    return Err(err);
+                }
+            };
+            let remaining: Vec<_> =
+                self.slots.iter().filter(|slot| slot.id != request.playlist).map(|slot| slot.id).collect();
+            if remaining.is_empty() || after.playlist_order != remaining {
+                self.writable = false;
+                return Err(io::Error::other("Restore Undo membership changed; reopen the collection"));
+            }
+            let selected = after.active_playlist.or_else(|| self.active_playlist_id());
+            self.storage.as_mut().unwrap().collection = after;
+            if let Some(index) = index {
+                self.slots.remove(index);
+            }
+            self.active = selected.and_then(|id| self.playlist_index(id)).unwrap_or(0);
+        }
+        self.record_membership_edit();
+        request.finish(&paths, ReplayOutcome::Committed(serde_json::to_vec(&())?))?;
+        Ok(true)
+    }
+
+    /// Prepare a Redo using the durable queued Restore protocol. Do not
+    /// advance history merely because publication succeeded.
+    fn prepare_remote_restore_redo(
+        &self,
+        config: &Path,
+        result: &CrossRestoreResult,
+        attempt: uuid::Uuid,
+    ) -> io::Result<super::collections::trash::QueuedRestoreRequest> {
+        use super::collections::trash::{QueuedRestoreTarget, TrashState, TrashStore};
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        if !self.writable
+            || self.temporary
+            || storage.collection.id != result.original.collection
+            || storage.paths.index() != CollectionPaths::new(config).index()
+        {
+            return Err(io::Error::other("The original collection is unavailable"));
+        }
+        let trash = TrashStore::new(&storage.paths, storage.collection.id);
+        if trash.read(result.original.id, TrashState::Committed)? != result.original {
+            return Err(io::Error::other("The original deletion has changed"));
+        }
+        let target = if result.before.is_none() {
+            QueuedRestoreTarget::Playlist { name: Some(result.after.name.clone()) }
+        } else {
+            QueuedRestoreTarget::Items { playlist: result.after.id, selected: result.selected.clone() }
+        };
+        let operation =
+            self.trash_enqueue_restore_for(config, result.original.id, result.destination, target, Some(attempt))?;
+        self.queued_restore_request(result.original.id, operation)
+    }
+
+    fn pending_restore_redo_request(&self) -> io::Result<Option<super::collections::trash::QueuedRestoreRequest>> {
+        use super::collections::trash::{QueuedRestoreRequest, QueuedRestoreTarget};
+        let Some(ticket) = self.pending_remote_history.filter(|ticket| ticket.redo) else { return Ok(None) };
+        let Some(entry) = self.collection_history_redo.back() else {
+            return Err(io::Error::other("The pending Redo history entry is missing"));
+        };
+        let CollectionHistoryAction::RemoteRestore { receipt, .. } = &entry.action else { return Ok(None) };
+        let result: CrossRestoreResult = serde_json::from_slice(receipt)?;
+        if entry.sequence != ticket.sequence
+            || self.collection_id() != Some(result.original.collection)
+            || result.destination != ticket.destination
+            || result.after.id != ticket.playlist
+        {
+            return Err(io::Error::other("The pending Restore Redo history entry has changed"));
+        }
+        let target = if result.before.is_none() {
+            QueuedRestoreTarget::Playlist { name: Some(result.after.name.clone()) }
+        } else {
+            QueuedRestoreTarget::Items { playlist: result.after.id, selected: result.selected.clone() }
+        };
+        QueuedRestoreRequest::history_redo(ticket.attempt, result.original, result.destination, target).map(Some)
+    }
+
+    fn start_remote_restore_redo(&mut self, config: &Path, result: &CrossRestoreResult) -> io::Result<bool> {
+        use super::collections::trash::QueuedRestoreRequest;
+        let ticket = self.begin_remote_history_replay(true)?;
+        let request = match self.pending_restore_redo_request() {
+            Ok(Some(request)) => request,
+            other => {
+                self.finish_remote_history_replay(ticket, false);
+                return Err(other.err().unwrap_or_else(|| io::Error::other("Missing Restore Redo request")));
+            }
+        };
+        let paths = self.storage.as_ref().expect("Restore Redo source was checked").paths.clone();
+        // If publication failed after writing the source intent, keep the same
+        // reservation and let the existing transfer tick retry the delivery.
+        match self.prepare_remote_restore_redo(config, result, ticket.attempt) {
+            Ok(published) if published == request => {}
+            Ok(_) => {
+                // The operation may already be visible to the destination.
+                // Keep its reservation instead of treating it as rejected.
+                log::warn!("Published Restore Redo {} does not match its reserved request", ticket.attempt);
+            }
+            Err(err) => {
+                let definitely_not_published = match fs::read(request.outbox_path(&paths)) {
+                    Err(read_err) if read_err.kind() == io::ErrorKind::NotFound => true,
+                    Ok(bytes) => serde_json::from_slice::<QueuedRestoreRequest>(&bytes)
+                        .is_ok_and(|existing| existing.operation != ticket.attempt),
+                    Err(_) => false,
+                };
+                if definitely_not_published {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+                log::warn!("Could not finish submitting Restore Redo {}; retrying confirmation: {err}", ticket.attempt);
+            }
+        }
+        self.retry_transfers(true);
+        Ok(true)
+    }
+
+    fn poll_reserved_restore_redo(
+        &mut self,
+        ticket: RemoteHistoryReplay,
+        request: &super::collections::trash::QueuedRestoreRequest,
+    ) -> io::Result<bool> {
+        use super::collections::trash::{self, QueuedRestoreOutcome};
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        match trash::queued_restore_outcome(&storage.paths, request)? {
+            QueuedRestoreOutcome::Pending => return Ok(false),
+            QueuedRestoreOutcome::Cancelled | QueuedRestoreOutcome::Rejected => {
+                if !self.finish_remote_history_replay(ticket, false) {
+                    return Err(io::Error::other("The pending Restore Redo history entry has changed"));
+                }
+                return Err(io::Error::other(
+                    "The other collection rejected or cancelled the restoration; the deleted data has been kept",
+                ));
+            }
+            QueuedRestoreOutcome::Completed { .. } => {}
+        }
+        let entry = self
+            .collection_history_redo
+            .back()
+            .filter(|entry| entry.sequence == ticket.sequence)
+            .ok_or_else(|| io::Error::other("The pending Restore Redo history entry has changed"))?;
+        let CollectionHistoryAction::RemoteRestore { receipt, .. } = &entry.action else {
+            return Err(io::Error::other("The pending Restore Redo history entry has changed"));
+        };
+        let original: CrossRestoreResult = serde_json::from_slice(receipt)?;
+        let Some(next) = self.remote_restore_redo_result(&original, request)? else { return Ok(false) };
+        let bytes = serde_json::to_vec(&next)?;
+        let CollectionHistoryAction::RemoteRestore { receipt, .. } =
+            &mut self.collection_history_redo.back_mut().expect("Restore Redo history was checked").action
+        else {
+            unreachable!("Restore Redo history was checked")
+        };
+        *receipt = bytes;
+        Ok(self.finish_remote_history_replay(ticket, true))
+    }
+
+    /// A receipt is usable only after source cleanup has completed. In
+    /// particular, a destination acknowledgement alone is not sufficient.
+    fn remote_restore_redo_result(
+        &self,
+        original: &CrossRestoreResult,
+        request: &super::collections::trash::QueuedRestoreRequest,
+    ) -> io::Result<Option<CrossRestoreResult>> {
+        use super::collections::trash::{self, QueuedRestoreOutcome, QueuedRestoreTarget};
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let expected = if original.before.is_none() {
+            QueuedRestoreTarget::Playlist { name: Some(original.after.name.clone()) }
+        } else {
+            QueuedRestoreTarget::Items { playlist: original.after.id, selected: original.selected.clone() }
+        };
+        if storage.collection.id != original.original.collection
+            || request.record != original.original
+            || request.destination != original.destination
+            || request.target != expected
+        {
+            return Err(io::Error::other("The Restore Redo request does not match history"));
+        }
+        match trash::queued_restore_outcome(&storage.paths, request)? {
+            QueuedRestoreOutcome::Pending => Ok(None),
+            QueuedRestoreOutcome::Cancelled | QueuedRestoreOutcome::Rejected => {
+                Err(io::Error::other("The destination did not complete Restore Redo"))
+            }
+            QueuedRestoreOutcome::Completed { before, after } => {
+                if after.id != original.after.id || before.is_some() != original.before.is_some() {
+                    return Err(io::Error::other("The Restore Redo receipt does not match history"));
+                }
+                // The receipt is authoritative even if the destination has
+                // since been edited. Position is informational for Restore;
+                // the next Undo will validate the actual live manifest.
+                let destination_index = Self::read_collection(&storage.paths, request.destination)
+                    .ok()
+                    .and_then(|collection| collection.playlist_order.iter().position(|id| *id == after.id))
+                    .unwrap_or(original.destination_index);
+                Ok(Some(CrossRestoreResult {
+                    original: request.record.clone(),
+                    destination: request.destination,
+                    before,
+                    after,
+                    destination_index,
+                    selected: original.selected.clone(),
+                }))
             }
         }
     }
@@ -1501,10 +2037,17 @@ impl Library {
             if let QueuedRestoreOutcome::Completed { before, after } =
                 trash::queued_restore_outcome(&storage.paths, &request)?
             {
-                // The receipt supplies the original content, not the current
-                // manifest. The position is informational for Restore replay.
-                let target = Self::open_selected(config, Some(request.destination), false)?;
-                let destination_index = target.check_saved_transfer_playlist(request.destination, after.id)?;
+                // Completion belongs to the source history, regardless of which
+                // window owns the destination. Read only its atomic membership
+                // manifest here; the actual replay must still validate the live
+                // playlist under the destination owner lock. The position is
+                // informational, not an authorization to change the destination.
+                let collection = Self::read_collection(&storage.paths, request.destination)?;
+                let destination_index = collection
+                    .playlist_order
+                    .iter()
+                    .position(|id| *id == after.id)
+                    .ok_or_else(|| io::Error::other("The restored playlist no longer exists"))?;
                 let selected = match &request.target {
                     trash::QueuedRestoreTarget::Playlist { .. } => Vec::new(),
                     trash::QueuedRestoreTarget::Items { selected, .. } => selected.clone(),
@@ -1518,7 +2061,6 @@ impl Library {
                     selected,
                 };
                 let receipt = serde_json::to_vec(&result)?;
-                drop(target);
                 let ticket = self.begin_remote_history_replay(false)?;
                 self.collection_history_undo.back_mut().expect("History head was checked").action =
                     CollectionHistoryAction::RemoteRestore {
@@ -1638,8 +2180,68 @@ impl Library {
         Ok(())
     }
 
+    pub(crate) fn pending_remote_history_label(&self) -> Option<String> {
+        self.pending_remote_history.and_then(|ticket| self.collection_history_action_label(ticket.redo))
+    }
+
     pub(crate) fn has_pending_remote_history(&self) -> bool {
         self.pending_remote_history.is_some()
+    }
+
+    /// Only the whole-playlist move belonging to the reserved history entry
+    /// may pass the transfer gate. Ordinary moves must wait.
+    fn is_reserved_whole_move(&self, request: &super::collections::transfer::MoveRequest) -> bool {
+        use super::collections::transfer::MoveTarget;
+        let Some(ticket) = self.pending_remote_history else { return false };
+        let history = if ticket.redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        let Some(entry) = history.back().filter(|entry| entry.sequence == ticket.sequence) else { return false };
+        let CollectionHistoryAction::RemoteMove { receipt } = &entry.action else { return false };
+        request.id == ticket.attempt
+            && request.target == MoveTarget::Collection
+            && request.snapshot.id == ticket.playlist
+            && request.source == receipt.destination
+            && request.destination == receipt.source
+            && self.collection_id() == Some(if ticket.redo { request.source } else { request.destination })
+            && ticket.destination == (if ticket.redo { request.destination } else { request.source })
+            && request.matches_history_placement(
+                &receipt.before.name,
+                receipt.source_index,
+                if ticket.redo { None } else { Some(entry.after.as_slice()) },
+            )
+            && request.snapshot.name == receipt.after.name
+            && request.snapshot.autosave == receipt.after.autosave
+            && Snapshot::from_manifest(&request.snapshot).same_contents(&Snapshot::from_manifest(&receipt.after))
+    }
+
+    fn is_reserved_item_move(&self, request: &super::collections::transfer::MoveRequest) -> bool {
+        use super::collections::transfer::{MoveRequest, MoveTarget};
+        let Some(ticket) = self.pending_remote_history else { return false };
+        let history = if ticket.redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        let Some(entry) = history.back().filter(|entry| entry.sequence == ticket.sequence) else { return false };
+        let CollectionHistoryAction::RemoteItemMove { request: previous, compensated } = &entry.action else {
+            return false;
+        };
+        let Ok(previous) = serde_json::from_slice::<MoveRequest>(previous) else { return false };
+        if ticket.redo && !*compensated {
+            return false;
+        }
+        let remote_playlist = if ticket.redo {
+            let MoveTarget::Playlist(id) = request.target else { return false };
+            id
+        } else {
+            request.snapshot.id
+        };
+        request.id == ticket.attempt
+            && ticket.playlist == remote_playlist
+            && self.collection_id() == Some(if ticket.redo { request.source } else { request.destination })
+            && ticket.destination == (if ticket.redo { request.destination } else { request.source })
+            && self.slots.iter().map(|slot| slot.id).eq(entry.before.iter().copied())
+            && entry.before == entry.after
+            && request.matches_item_history_reversal(&previous)
+    }
+
+    fn is_reserved_history_move(&self, request: &super::collections::transfer::MoveRequest) -> bool {
+        self.is_reserved_whole_move(request) || self.is_reserved_item_move(request)
     }
 
     pub(crate) fn has_deferred_restore_undo(&self) -> bool {
@@ -1686,8 +2288,24 @@ impl Library {
         history.back().is_some_and(|entry| matches!(&entry.action, CollectionHistoryAction::RemoteItemCopy { .. }))
     }
 
-    pub(crate) fn replay_remote_item_copy(&mut self, redo: bool) -> io::Result<()> {
-        self.replay_remote_item_copy_at(&config_dir(), redo)
+    pub(crate) fn replay_remote_item_copy(&mut self, redo: bool) -> io::Result<bool> {
+        self.replay_item_copy_at(&config_dir(), redo)
+    }
+
+    fn replay_item_copy_at(&mut self, config: &Path, redo: bool) -> io::Result<bool> {
+        match self.replay_remote_item_copy_at(config, redo) {
+            Ok(()) => Ok(false),
+            Err(err) if err.get_ref().and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>()).is_some() => {
+                let request = self.prepare_item_copy_replay(redo)?;
+                self.pending_copy_publication = Some(request);
+                self.retry_transfers(true);
+                if let Err(err) = self.retry_copy_publication() {
+                    log::warn!("Could not submit remote item copy history; retrying: {err}");
+                }
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn replay_remote_item_copy_at(&mut self, config: &Path, redo: bool) -> io::Result<()> {
@@ -1716,7 +2334,10 @@ impl Library {
                 Err(std::fs::TryLockError::WouldBlock) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        "Destination collection is open in another window",
+                        CollectionAlreadyOpen {
+                            id: destination,
+                            name: Self::read_collection(&paths, destination)?.name,
+                        },
                     ));
                 }
                 Err(std::fs::TryLockError::Error(err)) => return Err(err),
@@ -1903,7 +2524,7 @@ impl Library {
                             destination,
                             result.manifest.id,
                         )?;
-                        let deletion = target.undo_remote_copy(&committed)?;
+                        let deletion = target.undo_remote_copy_with_id(&committed, None, true)?;
                         result = committed;
                         return Ok(Some(deletion));
                     }
@@ -1915,7 +2536,7 @@ impl Library {
                     .redo_remote_copy(&result, deletion.ok_or_else(|| io::Error::other("Missing copy undo record"))?)?;
                 Ok(None)
             } else {
-                target.undo_remote_copy(&result).map(Some)
+                target.undo_remote_copy_with_id(&result, None, true).map(Some)
             }
         })();
         match outcome {
@@ -1982,6 +2603,97 @@ impl Library {
         }
     }
 
+    /// Prepare a committed item-copy replay without changing the history branch.
+    fn prepare_item_copy_replay(&mut self, redo: bool) -> io::Result<super::collections::replay::ReplayRequest> {
+        use super::collections::{
+            inbox,
+            replay::{ReplayKind, ReplayRequest},
+        };
+        let source = self.collection_id().ok_or_else(|| io::Error::other("Missing source collection"))?;
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        let Some(CollectionHistoryAction::RemoteItemCopy { destination, playlist, request, deletion }) =
+            history.back().map(|entry| &entry.action)
+        else {
+            return Err(io::Error::other("No item copy history is available"));
+        };
+        if redo != deletion.is_some() {
+            return Err(io::Error::other("Item copy is not ready for remote replay"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let result = inbox::read_item_copy_result(&storage.paths, *destination, *playlist, *request)?;
+        let payload = serde_json::to_vec(&(&result, *deletion))?;
+        let ticket = self.begin_remote_history_replay(redo)?;
+        match ReplayRequest::new(
+            ticket.attempt,
+            ticket.sequence,
+            ticket.redo,
+            source,
+            ticket.destination,
+            ticket.playlist,
+            ReplayKind::ItemCopy,
+            payload,
+        ) {
+            Ok(request) => Ok(request),
+            Err(err) => {
+                self.finish_remote_history_replay(ticket, false);
+                Err(err)
+            }
+        }
+    }
+
+    fn confirm_item_copy_replay(&mut self, request: &super::collections::replay::ReplayRequest) -> io::Result<bool> {
+        use super::collections::{
+            inbox,
+            replay::{ReplayKind, ReplayOutcome},
+        };
+        let Some(ticket) = self.pending_remote_history else { return Ok(false) };
+        if request.kind != ReplayKind::ItemCopy
+            || self.collection_id() != Some(request.source)
+            || request.attempt != ticket.attempt
+            || request.sequence != ticket.sequence
+            || request.redo != ticket.redo
+            || request.destination != ticket.destination
+            || request.playlist != ticket.playlist
+        {
+            return Err(io::Error::other("Remote item copy confirmation does not match the pending operation"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let Some(outcome) = request.outcome(&storage.paths)? else { return Ok(false) };
+        let history = if ticket.redo { &mut self.collection_history_redo } else { &mut self.collection_history_undo };
+        let entry = history
+            .back_mut()
+            .filter(|entry| entry.sequence == ticket.sequence)
+            .ok_or_else(|| io::Error::other("The pending history entry has changed"))?;
+        let CollectionHistoryAction::RemoteItemCopy { destination, playlist, request: copy, deletion } =
+            &mut entry.action
+        else {
+            return Err(io::Error::other("The pending item copy history entry has changed"));
+        };
+        let result = inbox::read_item_copy_result(&storage.paths, *destination, *playlist, *copy)?;
+        if *destination != ticket.destination
+            || *playlist != ticket.playlist
+            || serde_json::to_vec(&(&result, *deletion))? != request.payload
+        {
+            return Err(io::Error::other("The pending item copy result has changed"));
+        }
+        match outcome {
+            ReplayOutcome::Committed(bytes) => {
+                let next: Option<uuid::Uuid> = serde_json::from_slice(&bytes)?;
+                if next != if ticket.redo { None } else { Some(ticket.attempt) } {
+                    return Err(io::Error::other("Invalid remote item copy confirmation"));
+                }
+                *deletion = next;
+                Ok(self.finish_remote_history_replay(ticket, true))
+            }
+            ReplayOutcome::Rejected(message) => {
+                if !self.finish_remote_history_replay(ticket, false) {
+                    return Err(io::Error::other("The pending history entry has changed"));
+                }
+                Err(io::Error::other(message))
+            }
+        }
+    }
+
     /// Accept only the durable acknowledgement of the exact reserved attempt.
     /// A pending request stays on its original branch until confirmation.
     #[allow(dead_code)]
@@ -2037,13 +2749,28 @@ impl Library {
     /// remain durable but must not recreate session history after restart.
     pub(crate) fn poll_remote_history_completion(&mut self) -> io::Result<Option<RemoteHistoryCompletion>> {
         let Some(ticket) = self.pending_remote_history else { return Ok(None) };
-        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
-        let Some(request) =
-            super::collections::replay::source_request(&storage.paths, storage.collection.id, ticket.attempt)?
-        else {
-            return Ok(None);
+        let confirmation = if let Some(request) = self.pending_restore_redo_request()? {
+            self.poll_reserved_restore_redo(ticket, &request)
+        } else if ticket.redo && self.collection_history_is_remote_move(true) {
+            self.poll_reserved_whole_move_redo(ticket)
+        } else if ticket.redo && self.collection_history_is_remote_item_move(true) {
+            self.poll_reserved_item_move_redo(ticket)
+        } else {
+            let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+            let Some(request) =
+                super::collections::replay::source_request(&storage.paths, storage.collection.id, ticket.attempt)?
+            else {
+                return Ok(None);
+            };
+            match request.kind {
+                super::collections::replay::ReplayKind::ItemCopy => self.confirm_item_copy_replay(&request),
+                super::collections::replay::ReplayKind::PlaylistMove => self.confirm_whole_move_replay(&request),
+                super::collections::replay::ReplayKind::ItemMove => self.confirm_item_move_replay(&request),
+                super::collections::replay::ReplayKind::Restore => self.confirm_remote_restore_undo(&request),
+                _ => self.confirm_playlist_copy_replay(&request),
+            }
         };
-        match self.confirm_playlist_copy_replay(&request) {
+        match confirmation {
             Ok(true) => Ok(Some(RemoteHistoryCompletion::Committed { redo: ticket.redo })),
             Ok(false) => Ok(None),
             Err(err) if !self.has_pending_remote_history() => {
@@ -2063,13 +2790,75 @@ impl Library {
         if !self.writable {
             return Err(io::Error::other("This collection is open for viewing only"));
         }
+        if let Some(storage) = &self.storage {
+            use super::collections::{replay, transfer};
+            // Do not start a second owner-side history replay while this
+            // collection owes the final step of a claimed Restore Undo.
+            for request in replay::requests(&storage.paths, storage.collection.id, true)? {
+                if request.kind == replay::ReplayKind::Restore
+                    && !request.redo
+                    && request.destination_outcome(&storage.paths)?.is_none()
+                    && request.execution_started(&storage.paths)?
+                {
+                    return Err(io::Error::other("This collection is already finishing a Restore Undo"));
+                }
+            }
+            for request in transfer::requests(&storage.paths, storage.collection.id, false)? {
+                if request.has_history_placement() || request.has_item_history_placement() {
+                    return Err(io::Error::other("This collection is already finishing a move Undo or Redo"));
+                }
+            }
+            for request in transfer::requests(&storage.paths, storage.collection.id, true)? {
+                if (request.has_history_placement() || request.has_item_history_placement())
+                    && (request.import_started(&storage.paths)? || request.has_receipt(&storage.paths)?)
+                {
+                    return Err(io::Error::other("This collection is already finishing a move Undo or Redo"));
+                }
+            }
+        }
         let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
         let entry = history.back().ok_or_else(|| io::Error::other("No collection history is available"))?;
         let (destination, playlist) = match &entry.action {
             CollectionHistoryAction::RemoteCopy { destination, playlist, .. }
             | CollectionHistoryAction::RemoteItemCopy { destination, playlist, .. }
             | CollectionHistoryAction::RemoteRestore { destination, playlist, .. }
-            | CollectionHistoryAction::QueuedRestore { destination, playlist, .. } => (destination, playlist),
+            | CollectionHistoryAction::QueuedRestore { destination, playlist, .. } => (*destination, *playlist),
+            CollectionHistoryAction::RemoteMove { receipt } => {
+                let (local, remote) =
+                    if redo { (receipt.destination, receipt.source) } else { (receipt.source, receipt.destination) };
+                if self.collection_id() != Some(local) || local == remote {
+                    return Err(io::Error::other("The move no longer matches these collections"));
+                }
+                (remote, receipt.after.id)
+            }
+            CollectionHistoryAction::RemoteItemMove { request, compensated } => {
+                use super::collections::transfer::{MoveRequest, MoveTarget};
+                let request: MoveRequest = serde_json::from_slice(request)?;
+                let MoveTarget::Playlist(target) = request.target else {
+                    return Err(io::Error::other("Expected an item move"));
+                };
+                let (local, local_playlist, remote, remote_playlist) = if redo {
+                    if !*compensated {
+                        return Err(io::Error::other("The item move is not ready for remote Redo"));
+                    }
+                    (request.destination, target, request.source, request.snapshot.id)
+                } else {
+                    (request.source, request.snapshot.id, request.destination, target)
+                };
+                if self.collection_id() != Some(local) || local == remote || entry.before != entry.after {
+                    return Err(io::Error::other("The item move no longer matches these collections"));
+                }
+                let index = self.check_saved_transfer_playlist(local, local_playlist)?;
+                if self.slots[index].snapshot() != &self.slots[index].saved {
+                    return Err(io::Error::other("Save the playlist before replaying its item move"));
+                }
+                if !*compensated || request.has_item_history_placement() {
+                    let storage =
+                        self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+                    request.completed_item_move_result(&storage.paths)?;
+                }
+                (remote, remote_playlist)
+            }
             _ => return Err(io::Error::other("The next operation is not a supported remote operation")),
         };
         let expected = if redo { &entry.before } else { &entry.after };
@@ -2080,8 +2869,8 @@ impl Library {
             attempt: uuid::Uuid::new_v4(),
             sequence: entry.sequence,
             redo,
-            destination: *destination,
-            playlist: *playlist,
+            destination,
+            playlist,
         };
         self.pending_remote_history = Some(ticket);
         Ok(ticket)
@@ -2590,12 +3379,61 @@ impl Library {
         self.slots[self.active].autosave
     }
 
+    /// Exact transfer plans include the saved playback cursor and revision.
+    /// Keep a newer live cursor in memory while such an intent is outstanding.
+    fn transfer_pins_playback_save(&self, playlist: PlaylistId) -> bool {
+        use super::collections::{
+            replay::{self, ReplayKind},
+            transfer::{self, MoveTarget},
+        };
+        if !self.writable || self.temporary {
+            return false;
+        }
+        if let Some(ticket) = self.pending_remote_history {
+            if self.collection_history_is_remote_item_move(ticket.redo) {
+                return true;
+            }
+        }
+        let Some(storage) = &self.storage else { return false };
+        let pinned = (|| -> io::Result<bool> {
+            if transfer::requests(&storage.paths, storage.collection.id, false)?.iter().any(|request| {
+                (request.has_item_history_placement() || request.has_history_placement())
+                    && request.snapshot.id == playlist
+            }) {
+                return Ok(true);
+            }
+            for request in transfer::requests(&storage.paths, storage.collection.id, true)? {
+                if request.has_item_history_placement() && request.target == MoveTarget::Playlist(playlist) {
+                    return Ok(true);
+                }
+            }
+            for request in replay::requests(&storage.paths, storage.collection.id, true)? {
+                if request.kind == ReplayKind::Restore
+                    && !request.redo
+                    && request.playlist == playlist
+                    && request.execution_started(&storage.paths)?
+                    && request.destination_outcome(&storage.paths)?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        // If a pending intent cannot be inspected, do not invalidate it with
+        // a nonessential playback-position write.
+        pinned.unwrap_or(true)
+    }
+
     pub fn capture(&mut self, mut snapshot: Snapshot, exact: bool, manual: bool) {
         snapshot.normalize();
+        let slot = &self.slots[self.active];
+        let would_save = (manual
+            || ((self.temporary || slot.autosave) && (exact || snapshot.needs_autosave(&slot.saved))))
+            && slot.saved != snapshot;
+        let defer_cursor =
+            would_save && snapshot.same_contents(&slot.saved) && self.transfer_pins_playback_save(slot.id);
         let slot = &mut self.slots[self.active];
-        if (manual || ((self.temporary || slot.autosave) && (exact || snapshot.needs_autosave(&slot.saved))))
-            && slot.saved != snapshot
-        {
+        if would_save && !defer_cursor {
             slot.saved = snapshot.clone();
             slot.dirty = true;
             self.dirty = true;
@@ -2984,6 +3822,18 @@ impl Library {
         origin: Option<super::collections::trash::RestoreOrigin>,
         preserve_draft: bool,
     ) -> io::Result<Option<uuid::Uuid>> {
+        self.delete_saved_items_with_id(playlist, ids, origin, preserve_draft, None)
+    }
+
+    // Remote replay can supply its durable attempt identity before mutation.
+    fn delete_saved_items_with_id(
+        &mut self,
+        playlist: PlaylistId,
+        ids: &[PlaylistItemId],
+        origin: Option<super::collections::trash::RestoreOrigin>,
+        preserve_draft: bool,
+        deletion: Option<uuid::Uuid>,
+    ) -> io::Result<Option<uuid::Uuid>> {
         use super::collections::trash::{TrashContent, TrashRecord, TrashStore};
         let index = self.playlist_index(playlist).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
         let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
@@ -2999,6 +3849,9 @@ impl Library {
             storage.collection.id,
             TrashContent::Items { before: loaded.manifest.clone(), removed: ids.to_vec() },
         )?;
+        if let Some(id) = deletion {
+            record.id = id;
+        }
         record.restore_origin = origin;
         trash.prepare(&record)?;
         loaded.manifest.entries.retain(|entry| !ids.contains(&entry.id));
@@ -3247,6 +4100,16 @@ impl Library {
         selection: Option<&[PlaylistItemId]>,
         destination: Option<PlaylistId>,
     ) -> io::Result<usize> {
+        self.trash_restore_selected_items_for_replay(deletion, selection, destination, None)
+    }
+
+    fn trash_restore_selected_items_for_replay(
+        &mut self,
+        deletion: uuid::Uuid,
+        selection: Option<&[PlaylistItemId]>,
+        destination: Option<PlaylistId>,
+        replay: Option<&super::collections::replay::ReplayRequest>,
+    ) -> io::Result<usize> {
         use super::collections::trash::{TrashContent, TrashState, TrashStore};
         if !self.writable || self.temporary {
             return Err(io::Error::other("This collection cannot restore deleted items"));
@@ -3282,7 +4145,7 @@ impl Library {
         }
         let next = record.restore_selected_into(&loaded.manifest, selected)?;
         let working = slot.snapshot().with_restored_entries(&Snapshot::from_manifest(&next), selected)?;
-        trash.prepare_selected_restore(&record, &loaded.manifest, &next, selected)?;
+        trash.prepare_selected_restore_for_replay(&record, &loaded.manifest, &next, selected, replay)?;
         loaded.manifest = next.clone();
         if let Err(err) = store.save(&mut loaded) {
             let recovery = store.recover().and_then(|_| store.load());
@@ -3368,7 +4231,18 @@ impl Library {
         config: &Path,
         deletion: uuid::Uuid,
         destination: CollectionId,
+        target: super::collections::trash::QueuedRestoreTarget,
+    ) -> io::Result<uuid::Uuid> {
+        self.trash_enqueue_restore_for(config, deletion, destination, target, None)
+    }
+
+    fn trash_enqueue_restore_for(
+        &self,
+        config: &Path,
+        deletion: uuid::Uuid,
+        destination: CollectionId,
         mut target: super::collections::trash::QueuedRestoreTarget,
+        attempt: Option<uuid::Uuid>,
     ) -> io::Result<uuid::Uuid> {
         use super::collections::trash::{QueuedRestoreTarget, TrashContent, TrashState, TrashStore};
         if !self.writable || self.temporary {
@@ -3379,8 +4253,10 @@ impl Library {
             return Err(io::Error::other("Select another collection in the current library"));
         }
         let trash = TrashStore::new(&storage.paths, storage.collection.id);
-        trash.recover_cross_outgoing(&storage.paths)?;
-        trash.recover_cross_playlist_outgoing(&storage.paths)?;
+        if attempt.is_none() {
+            trash.recover_cross_outgoing(&storage.paths)?;
+            trash.recover_cross_playlist_outgoing(&storage.paths)?;
+        }
         let record = trash.read(deletion, TrashState::Committed)?;
         // Hold the index lock through publication, not the destination owner
         // lock. A destination which is already open can still receive requests.
@@ -3410,7 +4286,11 @@ impl Library {
             _ => return Err(io::Error::other("Restoration request does not match the deleted content")),
         }
         if trash.has_queued_restore(record.id)? {
-            return trash.enqueue_restore(&paths, &record, destination, target);
+            return if let Some(attempt) = attempt {
+                trash.enqueue_restore_for(&paths, &record, destination, target, Some(attempt))
+            } else {
+                trash.enqueue_restore(&paths, &record, destination, target)
+            };
         }
         let collection = Self::read_collection(&paths, destination)?;
         match (&record.content, &target) {
@@ -3444,7 +4324,11 @@ impl Library {
             }
             _ => return Err(io::Error::other("Restoration request does not match the deleted content")),
         }
-        trash.enqueue_restore(&paths, &record, destination, target)
+        if let Some(attempt) = attempt {
+            trash.enqueue_restore_for(&paths, &record, destination, target, Some(attempt))
+        } else {
+            trash.enqueue_restore(&paths, &record, destination, target)
+        }
     }
 
     /// Restore into a different permanent collection, opened exclusively for
@@ -4633,11 +5517,115 @@ impl Library {
         })
     }
 
-    pub(crate) fn replay_direct_remote_move(&mut self, redo: bool) -> io::Result<()> {
-        self.replay_direct_remote_move_at(&config_dir(), redo)
+    /// True means that both collection owners must finish the inverse move
+    /// before the reserved history command can move between branches.
+    pub(crate) fn replay_whole_move(&mut self, redo: bool, live: &Snapshot, playback_idle: bool) -> io::Result<bool> {
+        self.replay_whole_move_with_live(&config_dir(), redo, Some(live), playback_idle)
     }
 
+    #[cfg(test)]
+    fn replay_whole_move_at(&mut self, config: &Path, redo: bool) -> io::Result<bool> {
+        self.replay_whole_move_with_live(config, redo, None, false)
+    }
+
+    fn replay_whole_move_with_live(
+        &mut self,
+        config: &Path,
+        redo: bool,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
+    ) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayRequest},
+            transfer::MoveRequest,
+        };
+        let busy = match self.replay_direct_remote_move_with_live(config, redo, live, playback_idle) {
+            Ok(()) => return Ok(false),
+            Err(err) if err.get_ref().and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>()).is_some() => err,
+            Err(err) => return Err(err),
+        };
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        let Some(entry) = history.back() else { return Err(busy) };
+        let CollectionHistoryAction::RemoteMove { receipt } = &entry.action else { return Err(busy) };
+        let receipt = (**receipt).clone();
+        let local = self.collection_id().ok_or_else(|| io::Error::other("Missing source collection"))?;
+        let other = if redo { receipt.source } else { receipt.destination };
+        if !busy
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>())
+            .is_some_and(|err| err.id == other)
+        {
+            return Err(busy);
+        }
+        let paths = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?.paths.clone();
+        let order = if redo { Self::read_collection(&paths, other)?.playlist_order } else { entry.after.clone() };
+        let ticket = self.begin_remote_history_replay(redo)?;
+        if redo {
+            // This instance is the owner of the moved playlist. Persist the
+            // inverse MoveRequest here; normal outgoing processing publishes
+            // the same attempt if initial publication fails.
+            let request = match self.plan_reverse_playlist_move(&receipt, order, ticket.attempt, live, playback_idle) {
+                Ok(request) => request,
+                Err(err) => {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.stage_reverse_playlist_move(&request) {
+                // A failed sync can occur after writing the source intent.
+                // Release history only when absence is actually established.
+                if matches!(MoveRequest::source_request(&paths, local, ticket.attempt), Ok(None)) {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+                log::warn!("Could not verify staged playlist move {}: {err}", ticket.attempt);
+            } else if let Err(err) = request.publish(&paths) {
+                log::warn!("Could not publish playlist move {}: {err}", ticket.attempt);
+            }
+        } else {
+            // Undo is initiated by the original source, not the current owner.
+            // Ask the other instance to stage the inverse move itself.
+            let request = serde_json::to_vec(&(&receipt, &order)).map_err(io::Error::from).and_then(|payload| {
+                ReplayRequest::new(
+                    ticket.attempt,
+                    ticket.sequence,
+                    false,
+                    local,
+                    ticket.destination,
+                    ticket.playlist,
+                    ReplayKind::PlaylistMove,
+                    payload,
+                )
+            });
+            match request {
+                Ok(request) => {
+                    self.pending_copy_publication = Some(request);
+                    if let Err(err) = self.retry_copy_publication() {
+                        log::warn!("Could not submit remote playlist move history; retrying: {err}");
+                    }
+                }
+                Err(err) => {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+            }
+        }
+        self.retry_transfers(true);
+        Ok(true)
+    }
+
+    #[cfg(test)]
     fn replay_direct_remote_move_at(&mut self, config: &Path, redo: bool) -> io::Result<()> {
+        self.replay_direct_remote_move_with_live(config, redo, None, false)
+    }
+
+    fn replay_direct_remote_move_with_live(
+        &mut self,
+        config: &Path,
+        redo: bool,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
+    ) -> io::Result<()> {
         if !self.writable || self.pending_remote_history.is_some() {
             return Err(io::Error::other("The collection is not available for Undo or Redo"));
         }
@@ -4666,9 +5654,9 @@ impl Library {
             return Err(io::Error::other("The moved playlist position has changed"));
         }
         let reversed = if redo {
-            self.reverse_playlist_move_inner(&mut target, &receipt, true)?
+            self.reverse_playlist_move_inner(&mut target, &receipt, true, live, playback_idle)?
         } else {
-            target.reverse_playlist_move_inner(self, &receipt, true)?
+            target.reverse_playlist_move_inner(self, &receipt, true, None, true)?
         };
         // Only a confirmed successful move changes the branch or receipt.
         let (from, to) = if redo {
@@ -4705,11 +5693,116 @@ impl Library {
         history.back().is_some_and(|entry| matches!(&entry.action, CollectionHistoryAction::RemoteItemMove { .. }))
     }
 
-    pub(crate) fn replay_remote_item_move(&mut self, redo: bool) -> io::Result<()> {
-        self.replay_remote_item_move_at(&config_dir(), redo)
+    pub(crate) fn replay_remote_item_move(&mut self, redo: bool, live: &Snapshot) -> io::Result<bool> {
+        self.replay_item_move_at(&config_dir(), redo, Some(live))
     }
 
+    fn replay_item_move_at(&mut self, config: &Path, redo: bool, live: Option<&Snapshot>) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayRequest},
+            transfer::{MoveRequest, MoveTarget},
+        };
+        let busy = match self.replay_remote_item_move_with_live(config, redo, live) {
+            Ok(()) => return Ok(false),
+            Err(err) if err.get_ref().and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>()).is_some() => err,
+            Err(err) => return Err(err),
+        };
+        let history = if redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        let entry = history.back().ok_or_else(|| io::Error::other("Missing item move history"))?;
+        let CollectionHistoryAction::RemoteItemMove { request, compensated } = &entry.action else { return Err(busy) };
+        if redo && !*compensated {
+            return Err(busy);
+        }
+        let previous: MoveRequest = serde_json::from_slice(request)?;
+        let MoveTarget::Playlist(target) = previous.target else { return Err(busy) };
+        let local = self.collection_id().ok_or_else(|| io::Error::other("Missing collection"))?;
+        let remote = if redo { previous.source } else { previous.destination };
+        let receiving_playlist = previous.snapshot.id;
+        if !busy
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>())
+            .is_some_and(|err| err.id == remote)
+        {
+            return Err(busy);
+        }
+        let paths = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?.paths.clone();
+        let manifest = if redo {
+            if !Self::read_collection(&paths, remote)?.playlist_order.contains(&receiving_playlist) {
+                return Err(io::Error::other("The destination playlist no longer exists"));
+            }
+            let loaded = PlaylistStore::new(&paths, remote, receiving_playlist).load()?;
+            if loaded.externally_edited {
+                return Err(io::Error::other("The destination playlist has changed"));
+            }
+            loaded.manifest
+        } else {
+            let index = self.check_saved_transfer_playlist_with_live(local, previous.snapshot.id, live)?;
+            self.slots[index]
+                .stored
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Missing saved playlist"))?
+                .manifest
+                .clone()
+        };
+        let ticket = self.begin_remote_history_replay(redo)?;
+        if redo {
+            let plan = match self.plan_reverse_item_move(&previous, &manifest, ticket.attempt, live) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.stage_reverse_playlist_move(&plan) {
+                if matches!(MoveRequest::source_request(&paths, local, ticket.attempt), Ok(None)) {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+                log::warn!("Could not verify staged item move {}: {err}", ticket.attempt);
+            } else if let Err(err) = plan.publish(&paths) {
+                log::warn!("Could not publish item move {}: {err}", ticket.attempt);
+            }
+        } else {
+            let request = serde_json::to_vec(&(&previous, &manifest)).map_err(io::Error::from).and_then(|payload| {
+                ReplayRequest::new(
+                    ticket.attempt,
+                    ticket.sequence,
+                    false,
+                    local,
+                    ticket.destination,
+                    target,
+                    ReplayKind::ItemMove,
+                    payload,
+                )
+            });
+            match request {
+                Ok(request) => {
+                    self.pending_copy_publication = Some(request);
+                    if let Err(err) = self.retry_copy_publication() {
+                        log::warn!("Could not submit remote item move; retrying: {err}");
+                    }
+                }
+                Err(err) => {
+                    self.finish_remote_history_replay(ticket, false);
+                    return Err(err);
+                }
+            }
+        }
+        self.retry_transfers(true);
+        Ok(true)
+    }
+
+    #[cfg(test)]
     fn replay_remote_item_move_at(&mut self, config: &Path, redo: bool) -> io::Result<()> {
+        self.replay_remote_item_move_with_live(config, redo, None)
+    }
+
+    fn replay_remote_item_move_with_live(
+        &mut self,
+        config: &Path,
+        redo: bool,
+        live: Option<&Snapshot>,
+    ) -> io::Result<()> {
         use super::collections::transfer::{MoveRequest, MoveState, MoveTarget};
         if !self.writable || self.pending_remote_history.is_some() {
             return Err(io::Error::other("The collection is not available for Undo or Redo"));
@@ -4738,10 +5831,11 @@ impl Library {
         }
         if compensated {
             let mut other = Self::open_selected(config, Some(remote), false)?;
+            let closed = other.snapshot().clone();
             let (_, inverse) = if redo {
-                other.reverse_item_move_plan(self, &request)?
+                other.reverse_item_move_with_live(self, &request, Some(&closed), live, true)?
             } else {
-                self.reverse_item_move_plan(&mut other, &request)?
+                self.reverse_item_move_with_live(&mut other, &request, live, Some(&closed), false)?
             };
             request = inverse;
         } else {
@@ -4769,7 +5863,10 @@ impl Library {
                 request = self.queue_move_at(index, remote, MoveTarget::Playlist(playlist), &snapshot, &indices)?;
             } else if state == MoveState::Completed {
                 let mut other = Self::open_selected(config, Some(remote), false)?;
-                let (_, inverse) = self.undo_completed_item_move(&mut other, &request)?;
+                request.completed_item_move_result(&self.storage.as_ref().unwrap().paths)?;
+                let closed = other.snapshot().clone();
+                let (_, inverse) =
+                    self.reverse_item_move_with_live(&mut other, &request, live, Some(&closed), false)?;
                 request = inverse;
                 compensated = true;
             } else if state != MoveState::Cancelled {
@@ -4921,7 +6018,552 @@ impl Library {
         target: &mut Self,
         receipt: &PlaylistMoveResult,
     ) -> io::Result<PlaylistMoveResult> {
-        self.reverse_playlist_move_inner(target, receipt, false)
+        self.reverse_playlist_move_inner(target, receipt, false, None, false)
+    }
+
+    /// Validate and build an inverse move before persisting its intent.
+    /// Only the owner of the moved playlist can stage it.
+    fn plan_reverse_playlist_move(
+        &self,
+        receipt: &PlaylistMoveResult,
+        expected_order: Vec<PlaylistId>,
+        attempt: uuid::Uuid,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
+    ) -> io::Result<super::collections::transfer::MoveRequest> {
+        use super::collections::transfer::{MoveRequest, MoveTarget};
+        if !self.writable
+            || self.temporary
+            || self.collection_id() != Some(receipt.destination)
+            || receipt.source == receipt.destination
+            || receipt.before.id != receipt.after.id
+            || self.slots.len() < 2
+        {
+            return Err(io::Error::other("The moved playlist is unavailable"));
+        }
+        let index = self
+            .playlist_index(receipt.after.id)
+            .ok_or_else(|| io::Error::other("The moved playlist no longer exists"))?;
+        let slot = &self.slots[index];
+        let allow_active = playback_idle
+            && live
+                .is_some_and(|snapshot| snapshot.same_contents(slot.snapshot()) && snapshot.same_contents(&slot.saved));
+        if index == self.active && !allow_active {
+            return Err(io::Error::other(format!(
+                "Could not move playlist '{}' - stop playback and save any changes first",
+                slot.name
+            )));
+        }
+        if index != receipt.destination_index
+            || slot.dirty
+            || !slot.draft_deleted.is_empty()
+            || slot.name != receipt.after.name
+            || slot.autosave != receipt.after.autosave
+            || !slot.saved.same_contents(&Snapshot::from_manifest(&receipt.after))
+            || !slot.snapshot().same_contents(&slot.saved)
+        {
+            return Err(io::Error::other("The moved playlist is active or has been modified"));
+        }
+        self.check_move_source(receipt.after.id, None)?;
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing source storage"))?;
+        let destination = Self::read_collection(&storage.paths, receipt.source)?;
+        if destination.playlist_order != expected_order {
+            return Err(io::Error::other("The destination playlist order has changed"));
+        }
+        let loaded = slot.stored.as_ref().ok_or_else(|| io::Error::other("Missing saved playlist"))?;
+        let mut request = MoveRequest::new(
+            receipt.destination,
+            receipt.source,
+            MoveTarget::Collection,
+            loaded.manifest.clone(),
+            Vec::new(),
+        )?
+        .with_placement(receipt.before.name.clone(), receipt.source_index, expected_order)?;
+        request.id = attempt;
+        if self.has_pending_remote_history() && !self.is_reserved_whole_move(&request) {
+            return Err(io::Error::other("Another Undo or Redo is already pending"));
+        }
+        Ok(request)
+    }
+
+    fn stage_reverse_playlist_move(&self, request: &super::collections::transfer::MoveRequest) -> io::Result<()> {
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing source storage"))?;
+        if self.collection_id() != Some(request.source) {
+            return Err(io::Error::other("Wrong source collection for inverse move"));
+        }
+        let loaded = self
+            .slots
+            .iter()
+            .find(|slot| slot.id == request.snapshot.id)
+            .and_then(|slot| slot.stored.as_ref())
+            .ok_or_else(|| io::Error::other("Missing saved playlist"))?;
+        request.stage(&storage.paths, loaded)
+    }
+
+    #[cfg(test)]
+    fn prepare_reverse_playlist_move(
+        &mut self,
+        receipt: &PlaylistMoveResult,
+        expected_order: Vec<PlaylistId>,
+        attempt: uuid::Uuid,
+    ) -> io::Result<super::collections::transfer::MoveRequest> {
+        let request = self.plan_reverse_playlist_move(receipt, expected_order, attempt, None, false)?;
+        self.stage_reverse_playlist_move(&request)?;
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing source storage"))?;
+        request.publish(&storage.paths)?;
+        Ok(request)
+    }
+
+    fn reverse_move_matches_history(
+        receipt: &PlaylistMoveResult,
+        request: &super::collections::transfer::MoveRequest,
+        expected_order: Option<&[PlaylistId]>,
+    ) -> bool {
+        use super::collections::transfer::MoveTarget;
+        request.source == receipt.destination
+            && request.destination == receipt.source
+            && request.target == MoveTarget::Collection
+            && request.snapshot.id == receipt.after.id
+            && request.snapshot.name == receipt.after.name
+            && request.snapshot.autosave == receipt.after.autosave
+            && request.matches_history_placement(&receipt.before.name, receipt.source_index, expected_order)
+            && Snapshot::from_manifest(&request.snapshot).same_contents(&Snapshot::from_manifest(&receipt.after))
+    }
+
+    fn confirmed_reverse_playlist_move(
+        paths: &CollectionPaths,
+        receipt: &PlaylistMoveResult,
+        request: &super::collections::transfer::MoveRequest,
+    ) -> io::Result<Option<PlaylistMoveResult>> {
+        use super::collections::transfer::MoveState;
+        if !Self::reverse_move_matches_history(receipt, request, None) {
+            return Err(io::Error::other("Reverse move does not match history"));
+        }
+        if request.state(paths)? != MoveState::Completed {
+            return Ok(None);
+        }
+        let result =
+            request.whole_move_result(paths)?.ok_or_else(|| io::Error::other("Missing reverse move result"))?;
+        if result.destination_index != receipt.source_index {
+            return Err(io::Error::other("Reverse move position does not match history"));
+        }
+        Ok(Some(PlaylistMoveResult {
+            transaction: request.id,
+            source: request.source,
+            destination: request.destination,
+            source_index: receipt.destination_index,
+            destination_index: result.destination_index,
+            before: request.snapshot.clone(),
+            after: result.manifest,
+        }))
+    }
+
+    fn confirm_reserved_whole_move(&mut self, request: &super::collections::transfer::MoveRequest) -> io::Result<bool> {
+        if !self.is_reserved_whole_move(request) {
+            return Ok(false);
+        }
+        let ticket = self.pending_remote_history.expect("Reserved move was checked");
+        let history = if ticket.redo { &self.collection_history_redo } else { &self.collection_history_undo };
+        let entry = history.back().expect("Reserved history head was checked");
+        let CollectionHistoryAction::RemoteMove { receipt } = &entry.action else { unreachable!() };
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let Some(reversed) = Self::confirmed_reverse_playlist_move(&storage.paths, receipt, request)? else {
+            return Ok(false);
+        };
+        let expected = if ticket.redo { &entry.after } else { &entry.before };
+        if !self.slots.iter().map(|slot| slot.id).eq(expected.iter().copied()) {
+            return Err(io::Error::other("The completed move does not match collection history"));
+        }
+        let history = if ticket.redo { &mut self.collection_history_redo } else { &mut self.collection_history_undo };
+        history.back_mut().expect("Reserved history head was checked").action =
+            CollectionHistoryAction::RemoteMove { receipt: Box::new(reversed) };
+        Ok(self.finish_remote_history_replay(ticket, true))
+    }
+
+    /// The history initiator requests an inverse move from the current owner.
+    /// The durable MoveRequest, not the replay claim, is the authority for
+    /// actual writes. Repeated dispatch resumes exactly the same attempt.
+    fn dispatch_item_move_replay(
+        &mut self,
+        request: &super::collections::replay::ReplayRequest,
+        live: Option<&Snapshot>,
+    ) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayOutcome},
+            transfer::{MoveRequest, MoveState, MoveTarget},
+        };
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let paths = storage.paths.clone();
+        let owner = storage.collection.id;
+        let (previous, manifest): (MoveRequest, PlaylistManifest) = serde_json::from_slice(&request.payload)?;
+        if request.kind != ReplayKind::ItemMove
+            || request.redo
+            || request.destination != owner
+            || previous.source != request.source
+            || previous.destination != owner
+            || previous.target != MoveTarget::Playlist(request.playlist)
+            || previous.snapshot.id != manifest.id
+        {
+            return Err(io::Error::other("Invalid inverse item move request"));
+        }
+        // Validate both sides of the replay intent, even on a retry.
+        let started = request.execution_started(&paths)?;
+        if request.destination_outcome(&paths)?.is_some() {
+            return Ok(false);
+        }
+        let mut staged = MoveRequest::source_request(&paths, owner, request.attempt)?;
+        if staged.is_none() {
+            // Without a durable move intent, no import or source deletion can
+            // have happened. It is safe to reject or rebuild a claim interrupted
+            // before staging. Never rebuild a request that has been staged.
+            if self.has_pending_remote_history() || self.has_deferred_restore_undo() {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected(format!(
+                        "Collection '{}' is waiting for another Undo or Redo to finish",
+                        self.collection_label
+                    )),
+                )?;
+                return Ok(false);
+            }
+            if self.dirty {
+                return Ok(true);
+            }
+            if super::collections::transfer::requests(&paths, owner, false)?
+                .iter()
+                .any(|r| r.has_history_placement() || r.has_item_history_placement())
+            {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected(format!(
+                        "Collection '{}' is already finishing another item move",
+                        self.collection_label
+                    )),
+                )?;
+                return Ok(false);
+            }
+            let plan = match self.plan_reverse_item_move(&previous, &manifest, request.attempt, live) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    request.finish(&paths, ReplayOutcome::Rejected(err.to_string()))?;
+                    return Ok(false);
+                }
+            };
+            if !started && !request.claim_execution(&paths)? {
+                return Ok(true);
+            }
+            match self.stage_reverse_playlist_move(&plan) {
+                Ok(()) => staged = Some(plan),
+                Err(err) => match MoveRequest::source_request(&paths, owner, request.attempt)? {
+                    Some(actual) if actual == plan => staged = Some(actual),
+                    Some(_) => return Err(io::Error::other("Inverse move intent changed")),
+                    None => {
+                        request.finish(&paths, ReplayOutcome::Rejected(err.to_string()))?;
+                        return Ok(false);
+                    }
+                },
+            }
+        }
+        let move_request = staged.expect("Inverse move intent was read or staged");
+        if move_request.id != request.attempt
+            || !move_request.matches_item_history_reversal(&previous)
+            || !move_request.matches_item_history_destination(&manifest, false)
+        {
+            return Err(io::Error::other("Inverse move does not match the replay request"));
+        }
+        match move_request.state(&paths)? {
+            MoveState::Completed => {
+                move_request.completed_item_move_result(&paths)?;
+                request.finish(&paths, ReplayOutcome::Committed(serde_json::to_vec(&move_request)?))?;
+                Ok(false)
+            }
+            MoveState::Cancelled => {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected("The return move was rejected; the original items were kept".into()),
+                )?;
+                Ok(false)
+            }
+            _ => {
+                move_request.ensure_published(&paths)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn dispatch_whole_move_replay(
+        &mut self,
+        request: &super::collections::replay::ReplayRequest,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
+    ) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayOutcome},
+            transfer::{MoveRequest, MoveState},
+        };
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let paths = storage.paths.clone();
+        let owner = storage.collection.id;
+        let (receipt, order): (PlaylistMoveResult, Vec<PlaylistId>) = serde_json::from_slice(&request.payload)?;
+        if request.kind != ReplayKind::PlaylistMove
+            || request.redo
+            || request.destination != owner
+            || receipt.source != request.source
+            || receipt.destination != owner
+            || receipt.before.id != request.playlist
+            || receipt.after.id != request.playlist
+        {
+            return Err(io::Error::other("Invalid inverse playlist move request"));
+        }
+        // Validate both sides of the replay intent, even on a retry.
+        let started = request.execution_started(&paths)?;
+        if request.destination_outcome(&paths)?.is_some() {
+            return Ok(false);
+        }
+        let mut staged = MoveRequest::source_request(&paths, owner, request.attempt)?;
+        if staged.is_none() {
+            // Without a durable move intent, no import or source deletion can
+            // have happened. It is safe to reject or rebuild a claim interrupted
+            // before staging. Never rebuild a request that has been staged.
+            if self.has_pending_remote_history() || self.has_deferred_restore_undo() {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected(format!(
+                        "Collection '{}' is waiting for another Undo or Redo to finish",
+                        self.collection_label
+                    )),
+                )?;
+                return Ok(false);
+            }
+            if self.dirty {
+                return Ok(true);
+            }
+            if super::collections::transfer::requests(&paths, owner, false)?
+                .iter()
+                .any(|r| r.has_history_placement() || r.has_item_history_placement())
+            {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected(format!(
+                        "Collection '{}' is already finishing another playlist move",
+                        self.collection_label
+                    )),
+                )?;
+                return Ok(false);
+            }
+            let plan =
+                match self.plan_reverse_playlist_move(&receipt, order.clone(), request.attempt, live, playback_idle) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        request.finish(&paths, ReplayOutcome::Rejected(err.to_string()))?;
+                        return Ok(false);
+                    }
+                };
+            if !started && !request.claim_execution(&paths)? {
+                return Ok(true);
+            }
+            match self.stage_reverse_playlist_move(&plan) {
+                Ok(()) => staged = Some(plan),
+                Err(err) => match MoveRequest::source_request(&paths, owner, request.attempt)? {
+                    Some(actual) if actual == plan => staged = Some(actual),
+                    Some(_) => return Err(io::Error::other("Inverse move intent changed")),
+                    None => {
+                        request.finish(&paths, ReplayOutcome::Rejected(err.to_string()))?;
+                        return Ok(false);
+                    }
+                },
+            }
+        }
+        let move_request = staged.expect("Inverse move intent was read or staged");
+        if move_request.id != request.attempt
+            || !Self::reverse_move_matches_history(&receipt, &move_request, Some(&order))
+        {
+            return Err(io::Error::other("Inverse move does not match the replay request"));
+        }
+        match move_request.state(&paths)? {
+            MoveState::Completed => {
+                if Self::confirmed_reverse_playlist_move(&paths, &receipt, &move_request)?.is_none() {
+                    return Err(io::Error::other("Missing completed inverse move result"));
+                }
+                request.finish(&paths, ReplayOutcome::Committed(serde_json::to_vec(&move_request)?))?;
+                Ok(false)
+            }
+            MoveState::Cancelled => {
+                request.finish(
+                    &paths,
+                    ReplayOutcome::Rejected("The return move was rejected; the original playlist was kept".into()),
+                )?;
+                Ok(false)
+            }
+            _ => {
+                move_request.ensure_published(&paths)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn confirm_item_move_replay(&mut self, request: &super::collections::replay::ReplayRequest) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayOutcome},
+            transfer::MoveRequest,
+        };
+        let Some(ticket) = self.pending_remote_history else { return Ok(false) };
+        if request.kind != ReplayKind::ItemMove
+            || ticket.redo
+            || request.redo
+            || self.collection_id() != Some(request.source)
+            || request.destination != ticket.destination
+            || request.attempt != ticket.attempt
+            || request.sequence != ticket.sequence
+            || request.playlist != ticket.playlist
+        {
+            return Err(io::Error::other("Inverse move confirmation does not match reserved history"));
+        }
+        let entry = self
+            .collection_history_undo
+            .back()
+            .filter(|entry| entry.sequence == ticket.sequence)
+            .ok_or_else(|| io::Error::other("The pending move history has changed"))?;
+        let CollectionHistoryAction::RemoteItemMove { request: previous, .. } = &entry.action else {
+            return Err(io::Error::other("The pending move history has changed"));
+        };
+        let (original, manifest): (MoveRequest, PlaylistManifest) = serde_json::from_slice(&request.payload)?;
+        if serde_json::from_slice::<MoveRequest>(previous)? != original || original.snapshot.id != manifest.id {
+            return Err(io::Error::other("The pending move result has changed"));
+        }
+        let paths = &self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?.paths;
+        match request.outcome(paths)? {
+            None => Ok(false),
+            Some(ReplayOutcome::Rejected(message)) => {
+                if let Some(actual) = MoveRequest::source_request(paths, ticket.destination, ticket.attempt)? {
+                    if !self.is_reserved_item_move(&actual)
+                        || actual.state(paths)? != super::collections::transfer::MoveState::Cancelled
+                    {
+                        return Err(io::Error::other("The rejected inverse move has no matching cancellation"));
+                    }
+                }
+                if !self.finish_remote_history_replay(ticket, false) {
+                    return Err(io::Error::other("The pending move history has changed"));
+                }
+                Err(io::Error::other(message))
+            }
+            Some(ReplayOutcome::Committed(bytes)) => {
+                let actual: MoveRequest = serde_json::from_slice(&bytes)?;
+                if MoveRequest::source_request(paths, ticket.destination, ticket.attempt)?.as_ref() != Some(&actual)
+                    || !self.is_reserved_item_move(&actual)
+                {
+                    return Err(io::Error::other("The confirmed inverse move does not match the source intent"));
+                }
+                if !actual.matches_item_history_destination(&manifest, false) {
+                    return Err(io::Error::other("The confirmed item move placement has changed"));
+                }
+                self.confirm_reserved_item_move(&actual)
+            }
+        }
+    }
+
+    fn confirm_whole_move_replay(&mut self, request: &super::collections::replay::ReplayRequest) -> io::Result<bool> {
+        use super::collections::{
+            replay::{ReplayKind, ReplayOutcome},
+            transfer::MoveRequest,
+        };
+        let Some(ticket) = self.pending_remote_history else { return Ok(false) };
+        if request.kind != ReplayKind::PlaylistMove
+            || ticket.redo
+            || request.redo
+            || self.collection_id() != Some(request.source)
+            || request.destination != ticket.destination
+            || request.attempt != ticket.attempt
+            || request.sequence != ticket.sequence
+            || request.playlist != ticket.playlist
+        {
+            return Err(io::Error::other("Inverse move confirmation does not match reserved history"));
+        }
+        let entry = self
+            .collection_history_undo
+            .back()
+            .filter(|entry| entry.sequence == ticket.sequence)
+            .ok_or_else(|| io::Error::other("The pending move history has changed"))?;
+        let CollectionHistoryAction::RemoteMove { receipt } = &entry.action else {
+            return Err(io::Error::other("The pending move history has changed"));
+        };
+        if serde_json::to_vec(&(&**receipt, &entry.after))? != request.payload {
+            return Err(io::Error::other("The pending move result has changed"));
+        }
+        let paths = &self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?.paths;
+        match request.outcome(paths)? {
+            None => Ok(false),
+            Some(ReplayOutcome::Rejected(message)) => {
+                if let Some(actual) = MoveRequest::source_request(paths, ticket.destination, ticket.attempt)? {
+                    if !self.is_reserved_whole_move(&actual)
+                        || actual.state(paths)? != super::collections::transfer::MoveState::Cancelled
+                    {
+                        return Err(io::Error::other("The rejected inverse move has no matching cancellation"));
+                    }
+                }
+                if !self.finish_remote_history_replay(ticket, false) {
+                    return Err(io::Error::other("The pending move history has changed"));
+                }
+                Err(io::Error::other(message))
+            }
+            Some(ReplayOutcome::Committed(bytes)) => {
+                let actual: MoveRequest = serde_json::from_slice(&bytes)?;
+                if MoveRequest::source_request(paths, ticket.destination, ticket.attempt)?.as_ref() != Some(&actual)
+                    || !self.is_reserved_whole_move(&actual)
+                {
+                    return Err(io::Error::other("The confirmed inverse move does not match the source intent"));
+                }
+                self.confirm_reserved_whole_move(&actual)
+            }
+        }
+    }
+
+    fn poll_reserved_item_move_redo(&mut self, ticket: RemoteHistoryReplay) -> io::Result<bool> {
+        use super::collections::transfer::{MoveRequest, MoveState};
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let request = MoveRequest::source_request(&storage.paths, storage.collection.id, ticket.attempt)?;
+        // Redo stages synchronously. A later successful read finding no intent
+        // resolves a previous ambiguous staging error without mutating data.
+        let Some(request) = request else {
+            if !self.finish_remote_history_replay(ticket, false) {
+                return Err(io::Error::other("The pending move history has changed"));
+            }
+            return Err(io::Error::other("Could not save the item move request"));
+        };
+        if !self.is_reserved_item_move(&request) {
+            return Err(io::Error::other("The staged move does not match reserved history"));
+        }
+        if request.state(&storage.paths)? == MoveState::Cancelled {
+            if !self.finish_remote_history_replay(ticket, false) {
+                return Err(io::Error::other("The pending move history has changed"));
+            }
+            return Err(io::Error::other("The destination rejected the move; the original items were kept"));
+        }
+        self.confirm_reserved_item_move(&request)
+    }
+
+    fn poll_reserved_whole_move_redo(&mut self, ticket: RemoteHistoryReplay) -> io::Result<bool> {
+        use super::collections::transfer::{MoveRequest, MoveState};
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        let request = MoveRequest::source_request(&storage.paths, storage.collection.id, ticket.attempt)?;
+        // Redo stages synchronously. A later successful read finding no intent
+        // resolves a previous ambiguous staging error without mutating data.
+        let Some(request) = request else {
+            if !self.finish_remote_history_replay(ticket, false) {
+                return Err(io::Error::other("The pending move history has changed"));
+            }
+            return Err(io::Error::other("Could not save the playlist move request"));
+        };
+        if !self.is_reserved_whole_move(&request) {
+            return Err(io::Error::other("The staged move does not match reserved history"));
+        }
+        if request.state(&storage.paths)? == MoveState::Cancelled {
+            if !self.finish_remote_history_replay(ticket, false) {
+                return Err(io::Error::other("The pending move history has changed"));
+            }
+            return Err(io::Error::other("The destination rejected the move; the original playlist was kept"));
+        }
+        self.confirm_reserved_whole_move(&request)
     }
 
     fn reverse_playlist_move_inner(
@@ -4929,6 +6571,8 @@ impl Library {
         target: &mut Self,
         receipt: &PlaylistMoveResult,
         preserve_history: bool,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
     ) -> io::Result<PlaylistMoveResult> {
         if self.collection_id() != Some(receipt.destination)
             || target.collection_id() != Some(receipt.source)
@@ -4940,7 +6584,11 @@ impl Library {
             .playlist_index(receipt.after.id)
             .ok_or_else(|| io::Error::other("The moved playlist no longer exists"))?;
         let slot = &self.slots[index];
-        if index == self.active
+        let active = index == self.active;
+        let allow_active = playback_idle
+            && live
+                .is_none_or(|snapshot| snapshot.same_contents(slot.snapshot()) && snapshot.same_contents(&slot.saved));
+        if (active && !allow_active)
             || !slot.draft_deleted.is_empty()
             || slot.name != receipt.after.name
             || slot.autosave != receipt.after.autosave
@@ -4952,7 +6600,7 @@ impl Library {
                 slot.name
             )));
         }
-        let snapshot = slot.snapshot().clone();
+        let snapshot = if active { live.unwrap_or(slot.snapshot()).clone() } else { slot.snapshot().clone() };
         self.move_playlist_at(
             index,
             target,
@@ -5079,14 +6727,18 @@ impl Library {
         Ok(receipt)
     }
 
-    // Called by the transfer processor only for a saved, inactive source.
-    // Active playback and local drafts must remain untouched until the user
-    // switches playlists or saves their changes.
-    pub(crate) fn finish_inactive_playlist_move(
+    // The transfer processor may remove an idle active workspace only for
+    // a history move with an explicitly authorized replacement.
+    fn finish_playlist_move(
         &mut self,
         request: &super::collections::transfer::MoveRequest,
+        allow_active: bool,
     ) -> io::Result<bool> {
         if !self.writable || self.temporary || self.dirty {
+            return Ok(false);
+        }
+        let reserved = self.is_reserved_whole_move(request);
+        if self.has_pending_remote_history() && !reserved {
             return Ok(false);
         }
         let Some(storage) = self.storage.as_mut() else { return Ok(false) };
@@ -5096,10 +6748,15 @@ impl Library {
         let index = self.slots.iter().position(|slot| slot.id == request.snapshot.id);
         if let Some(index) = index {
             let slot = &self.slots[index];
-            if index == self.active
+            if (index == self.active && !allow_active)
                 || self.slots.len() <= 1
                 || slot.dirty
-                || slot.snapshot() != &slot.saved
+                || (request.has_history_placement() && !slot.draft_deleted.is_empty())
+                || (if allow_active {
+                    !slot.snapshot().same_contents(&slot.saved)
+                } else {
+                    slot.snapshot() != &slot.saved
+                })
                 || !slot.stored.as_ref().is_some_and(|stored| stored.manifest == request.snapshot)
             {
                 return Ok(false);
@@ -5128,14 +6785,19 @@ impl Library {
         } else {
             None
         };
-        match request.cleanup_source_playlist(&storage.paths, &mut storage.collection) {
+        let replacement = index
+            .filter(|&index| index == self.active && allow_active)
+            .map(|index| self.slots[if index + 1 < self.slots.len() { index + 1 } else { index - 1 }].id);
+        match request.cleanup_source_playlist_with_replacement(&storage.paths, &mut storage.collection, replacement) {
             Ok(true) => {
                 if let Some(index) = index {
                     if storage.collection.playlist_order.contains(&request.snapshot.id) {
                         return Err(io::Error::other("Completed move still belongs to source collection"));
                     }
                     self.slots.remove(index);
-                    if index < self.active {
+                    if index == self.active {
+                        self.active = index.min(self.slots.len() - 1);
+                    } else if index < self.active {
                         self.active -= 1;
                     }
                     if let Some(result) = result {
@@ -5154,7 +6816,7 @@ impl Library {
                                 after: result.manifest,
                             }),
                         };
-                    } else {
+                    } else if !reserved {
                         self.record_membership_edit();
                     }
                 }
@@ -5200,12 +6862,25 @@ impl Library {
         let Some(storage) = &self.storage else { return Ok(false) };
         let transport = super::collections::replay::poll_transport(&storage.paths, storage.collection.id);
         publication?;
-        transport
+        let retry = transport?;
+        if retry {
+            self.poll_remote_restore_undo_sources(&storage.paths, storage.collection.id)?;
+        }
+        Ok(retry)
     }
 
-    /// Process committed whole-copy requests while owning the destination.
+    /// Process remote history requests while owning the destination.
     /// Keep processing other attempts if a single attempt needs recovery.
-    pub(crate) fn poll_playlist_copy_replays(&mut self) -> io::Result<(bool, Option<String>)> {
+    #[cfg(test)]
+    pub(crate) fn poll_playlist_copy_replays(&mut self, live: Option<&Snapshot>) -> io::Result<(bool, Option<String>)> {
+        self.poll_replays_with_playback(live, false)
+    }
+
+    pub(crate) fn poll_replays_with_playback(
+        &mut self,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
+    ) -> io::Result<(bool, Option<String>)> {
         use super::collections::replay::{self, ReplayKind, ReplayOutcome};
         if !self.writable || self.temporary {
             return Ok((false, None));
@@ -5216,7 +6891,62 @@ impl Library {
         let mut retry = false;
         let mut notice = None;
         for request in replay::requests(&paths, collection, true)? {
-            if request.kind != ReplayKind::PlaylistCopy || request.destination_outcome(&paths)?.is_some() {
+            if request.kind == ReplayKind::Restore && !request.redo {
+                if request.destination_outcome(&paths)?.is_some() {
+                    continue;
+                }
+                if !self.writable {
+                    retry = true;
+                    break;
+                }
+                let active_before = self.active_playlist_id();
+                match self.dispatch_restore_undo_replay_with_playback(&request, live, playback_idle) {
+                    Ok(_) => retry |= request.destination_outcome(&paths)?.is_none(),
+                    Err(err) => {
+                        retry = true;
+                        log::warn!("Could not finish remote Restore Undo {}: {err}", request.attempt);
+                        notice = Some(format!("Could not finish a Restore Undo - {err}"));
+                    }
+                }
+                if active_before != self.active_playlist_id()
+                    || (self.active_playlist_id() == Some(request.playlist)
+                        && live.is_some_and(|snapshot| !snapshot.same_contents(self.snapshot())))
+                {
+                    // Let the player reconcile its live rows before processing
+                    // another request against the previously captured snapshot.
+                    retry = true;
+                    break;
+                }
+                continue;
+            }
+            if matches!(request.kind, ReplayKind::PlaylistMove | ReplayKind::ItemMove) {
+                if request.destination_outcome(&paths)?.is_some() {
+                    continue;
+                }
+                if !self.writable {
+                    retry = true;
+                    break;
+                }
+                let result = if request.kind == ReplayKind::ItemMove {
+                    self.dispatch_item_move_replay(&request, live)
+                } else {
+                    self.dispatch_whole_move_replay(&request, live, playback_idle)
+                };
+                match result {
+                    Ok(waiting) => retry |= waiting,
+                    Err(err) => {
+                        retry = true;
+                        let subject =
+                            if request.kind == ReplayKind::ItemMove { "playlist item move" } else { "playlist move" };
+                        log::warn!("Could not finish inverse {subject} {}: {err}", request.attempt);
+                        notice = Some(format!("Could not finish a {subject} Undo or Redo - {err}"));
+                    }
+                }
+                continue;
+            }
+            if !matches!(request.kind, ReplayKind::PlaylistCopy | ReplayKind::ItemCopy)
+                || request.destination_outcome(&paths)?.is_some()
+            {
                 continue;
             }
             if !self.writable {
@@ -5224,6 +6954,7 @@ impl Library {
                 break;
             }
             let before = self.slots.iter().map(|slot| slot.id).collect::<Vec<_>>();
+            let active_before = self.active_playlist_id();
             let edit = self.last_history_edit;
             let result = if self.has_pending_remote_history() || self.has_deferred_restore_undo() {
                 // Opposing requests must not deadlock or change reserved history.
@@ -5248,7 +6979,10 @@ impl Library {
                 retry = true;
                 continue;
             } else {
-                self.dispatch_playlist_copy_replay(&request)
+                match request.kind {
+                    ReplayKind::ItemCopy => self.dispatch_item_copy_replay(&request, live),
+                    _ => self.dispatch_playlist_copy_replay_with_live(&request, live, playback_idle),
+                }
             };
             // A mutation can change live membership before its receipt is written.
             if self.last_history_edit == edit && !self.slots.iter().map(|slot| slot.id).eq(before) {
@@ -5256,8 +6990,21 @@ impl Library {
             }
             if let Err(err) = result {
                 retry = true;
-                log::warn!("Could not finish remote playlist copy replay {}: {err}", request.attempt);
-                notice = Some(format!("Could not finish a remote playlist copy Undo or Redo - {err}"));
+                log::warn!("Could not finish remote copy replay {}: {err}", request.attempt);
+                notice = Some(format!("Could not finish a remote copy Undo or Redo - {err}"));
+            }
+            if active_before != self.active_playlist_id() {
+                // The caller must replace the removed workspace before any other replay.
+                retry = true;
+                break;
+            }
+            if live.is_some_and(|snapshot| !snapshot.same_contents(self.snapshot()))
+                && request.kind == ReplayKind::ItemCopy
+                && self.active_playlist_id() == Some(request.playlist)
+            {
+                // The caller must reconcile the live workspace before another request.
+                retry = true;
+                break;
             }
         }
         Ok((retry, notice))
@@ -5285,17 +7032,23 @@ impl Library {
     /// Housekeeping is separate from applying destination writes so a failed
     /// acknowledgement cannot prevent a committed playlist reaching the UI.
     pub(crate) fn poll_restore_confirmations(&self, progress: &mut RestoreProgress) -> io::Result<()> {
-        if self.has_pending_remote_history() {
-            progress.retry = true;
-            return Ok(());
-        }
         if !self.writable || self.temporary {
             return Ok(());
         }
         let Some(storage) = &self.storage else { return Ok(()) };
         let trash = super::collections::trash::TrashStore::new(&storage.paths, storage.collection.id);
-        let outgoing = trash.recover_queued_outgoing(&storage.paths, true);
-        let incoming = super::collections::trash::service_queued_confirmations(&storage.paths, storage.collection.id);
+        let (outgoing, incoming) = if self.has_pending_remote_history() {
+            progress.retry = true;
+            let Some(request) = self.pending_restore_redo_request()? else { return Ok(()) };
+            // No other Restore may consume a Trash record while this history
+            // entry is reserved. Service precisely its own outbox request.
+            (trash.recover_queued_outgoing_for(&storage.paths, true, Some(&request)), Ok(()))
+        } else {
+            (
+                trash.recover_queued_outgoing(&storage.paths, true),
+                super::collections::trash::service_queued_confirmations(&storage.paths, storage.collection.id),
+            )
+        };
         match outgoing {
             Ok(completion) => {
                 progress.finished += completion.finished;
@@ -5316,15 +7069,23 @@ impl Library {
     /// Import queued restorations without replacing the live playlist or its
     /// unsaved draft. The destination owns all writes; source cleanup is separate.
     pub(crate) fn poll_queued_restores(&mut self, live: &Snapshot, progress: &mut RestoreProgress) -> io::Result<()> {
-        if self.has_pending_remote_history() {
-            progress.retry = true;
-            return Ok(());
-        }
         use super::collections::trash::{self, QueuedRestoreTarget};
         if !self.writable || self.temporary {
             return Ok(());
         }
         let Some(storage) = &self.storage else { return Ok(()) };
+        if self.has_pending_remote_history() {
+            progress.retry = true;
+            // Opposing history Redos must not wait forever for each other's
+            // reservation. Reject only unstarted history requests; ordinary
+            // queued restorations are still deferred as before.
+            for request in trash::pending_queued_requests(&storage.paths, storage.collection.id)? {
+                if request.history_redo {
+                    trash::reject_queued_restore(&storage.paths, &request)?;
+                }
+            }
+            return Ok(());
+        }
         let requests = match trash::pending_queued_requests(&storage.paths, storage.collection.id) {
             Ok(requests) => requests,
             Err(err) => {
@@ -5337,6 +7098,11 @@ impl Library {
         }
         if self.dirty {
             progress.retry = true;
+            for request in &requests {
+                if request.history_redo {
+                    trash::reject_queued_restore(&storage.paths, request)?;
+                }
+            }
             return Ok(());
         }
         let disk = Self::read_collection(&storage.paths, storage.collection.id)?;
@@ -5353,6 +7119,9 @@ impl Library {
                     let original = request.record.playlist();
                     let name = name.as_deref().unwrap_or(&original.name);
                     if self.slots.iter().any(|slot| slot.id == original.id || slot.name.eq_ignore_ascii_case(name)) {
+                        if request.history_redo {
+                            trash::reject_queued_restore(&storage.paths, &request)?;
+                        }
                         progress.notice = Some(format!(
                             "Could not restore playlist \"{name}\" into \"{}\" because its name or identity is already in use.",
                             storage.collection.name
@@ -5370,6 +7139,9 @@ impl Library {
                     .iter()
                     .any(|slot| slot.saved.ids.iter().chain(&slot.snapshot().ids).any(|id| selected.contains(id)))
             {
+                if request.history_redo {
+                    trash::reject_queued_restore(&storage.paths, &request)?;
+                }
                 progress.notice = Some(format!(
                     "Could not restore \"{}\" because some of its items already exist in collection \"{}\" or its unsaved changes.",
                     request.record.playlist().name,
@@ -5379,6 +7151,9 @@ impl Library {
             }
             let slot_index = if whole { None } else { self.slots.iter().position(|slot| slot.id == playlist) };
             if !whole && slot_index.is_none() {
+                if request.history_redo {
+                    trash::reject_queued_restore(&storage.paths, &request)?;
+                }
                 progress.notice = Some(format!(
                     "Could not restore items from \"{}\" because the destination playlist is no longer available.",
                     request.record.playlist().name
@@ -5387,6 +7162,19 @@ impl Library {
             }
             if let Some(index) = slot_index {
                 let slot = &self.slots[index];
+                if request.history_redo
+                    && (slot.dirty
+                        || !slot.snapshot().same_contents(&slot.saved)
+                        || !slot.draft_deleted.is_empty()
+                        || (index == self.active && !live.same_contents(&slot.saved)))
+                {
+                    trash::reject_queued_restore(&storage.paths, &request)?;
+                    progress.notice = Some(format!(
+                        "Could not redo restoring items into playlist '{}' - it has unsaved changes",
+                        slot.name
+                    ));
+                    continue;
+                }
                 if slot.dirty {
                     progress.retry = true;
                     continue;
@@ -5396,6 +7184,9 @@ impl Library {
                     !loaded.externally_edited
                         && slot.stored.as_ref().is_some_and(|stored| stored.same_disk_version(loaded))
                 }) {
+                    if request.history_redo {
+                        trash::reject_queued_restore(&storage.paths, &request)?;
+                    }
                     progress.notice = Some(format!(
                         "Could not restore items into \"{}\" because the playlist changed on disk. Reopen this collection.",
                         slot.name
@@ -5416,6 +7207,11 @@ impl Library {
                         self.writable = false;
                         return Err(err);
                     }
+                    if request.history_redo {
+                        // No write intent exists. The rejection helper also
+                        // rechecks the source intent and terminal records.
+                        trash::reject_queued_restore(&storage.paths, &request)?;
+                    }
                     log::warn!("Could not apply restoration request {}: {err}", request.operation);
                     progress.notice = Some(format!(
                         "Could not restore \"{}\" into \"{}\" because the saved data could not be verified or conflicts with existing data. The deleted data has been kept.",
@@ -5429,14 +7225,26 @@ impl Library {
                 let slot = &mut self.slots[index];
                 let appended: Vec<_> =
                     loaded.manifest.entries.iter().filter(|entry| selected.contains(&entry.id)).cloned().collect();
+                let saved = Snapshot::from_manifest(&loaded.manifest);
                 if index == self.active {
-                    live.append_entries(&appended);
+                    if request.history_redo {
+                        // History Redo requires a clean workspace. Follow the
+                        // actual restored order while preserving its live cursor.
+                        live = saved.clone().with_playback_cursor(&live);
+                        progress.active_reconciled = true;
+                    } else {
+                        live.append_entries(&appended);
+                    }
                     slot.draft = Some(live.clone());
                     progress.active_added.extend(appended);
                 } else if let Some(draft) = &mut slot.draft {
-                    draft.append_entries(&appended);
+                    if request.history_redo {
+                        *draft = saved.clone().with_playback_cursor(draft);
+                    } else {
+                        draft.append_entries(&appended);
+                    }
                 }
-                slot.saved = Snapshot::from_manifest(&loaded.manifest);
+                slot.saved = saved;
                 slot.stored = Some(loaded);
             } else {
                 let manifest = &loaded.manifest;
@@ -5455,6 +7263,12 @@ impl Library {
                 progress.cache_transfers.push(transfer);
             }
             progress.received += 1;
+            if request.history_redo {
+                // The previous workspace history cannot assume the old
+                // manifest or collection membership after a remote Redo.
+                self.record_membership_edit();
+                progress.history_changed_playlists.push(playlist);
+            }
         }
         Ok(())
     }
@@ -5462,18 +7276,43 @@ impl Library {
     /// Process both sides of immutable move requests. Only a saved source with
     /// matching content and a durable destination receipt can be removed.
     /// Runtime changes are returned even if a later request encounters an error.
+    #[cfg(test)]
     pub(crate) fn poll_moves(&mut self, live: &Snapshot, progress: &mut MoveProgress) -> io::Result<()> {
-        if self.has_pending_remote_history() {
+        self.poll_moves_with_playback(live, false, progress)
+    }
+
+    pub(crate) fn poll_moves_with_playback(
+        &mut self,
+        live: &Snapshot,
+        playback_idle: bool,
+        progress: &mut MoveProgress,
+    ) -> io::Result<()> {
+        // A reservation must not prevent its own move from reaching completion.
+        // Keep the existing retry behavior for all other transfer requests.
+        let reserved = self.has_pending_remote_history();
+        if reserved {
             progress.retry = true;
-            return Ok(());
         }
         use super::collections::transfer::{self, MoveTarget};
         if !self.writable || self.temporary {
             return Ok(());
         }
         let Some(storage) = self.storage.as_ref() else { return Ok(()) };
-        let incoming = transfer::requests(&storage.paths, storage.collection.id, true)?;
-        let outgoing = transfer::requests(&storage.paths, storage.collection.id, false)?;
+        let mut incoming = transfer::requests(&storage.paths, storage.collection.id, true)?;
+        let mut outgoing = transfer::requests(&storage.paths, storage.collection.id, false)?;
+        if reserved {
+            for request in &incoming {
+                if !self.is_reserved_history_move(request)
+                    && (request.has_history_placement() || request.has_item_history_placement())
+                    && !request.import_started(&storage.paths)?
+                    && !request.has_receipt(&storage.paths)?
+                {
+                    request.reject(&storage.paths)?;
+                }
+            }
+            incoming.retain(|request| self.is_reserved_history_move(request));
+            outgoing.retain(|request| self.is_reserved_history_move(request));
+        }
         if incoming.is_empty() && outgoing.is_empty() {
             return Ok(());
         }
@@ -5489,7 +7328,7 @@ impl Library {
         }
         let mut live = live.clone();
         for request in incoming {
-            let storage = self.storage.as_mut().unwrap();
+            let storage = self.storage.as_ref().unwrap();
             if request.rejected(&storage.paths)?
                 || (request.cancellation_requested(&storage.paths)?
                     && !request.import_started(&storage.paths)?
@@ -5537,8 +7376,57 @@ impl Library {
             };
             let started = request.import_started(&storage.paths)?;
             let slot_index = self.slots.iter().position(|slot| slot.id == id);
+            if request.has_item_history_placement() {
+                let checked = self
+                    .check_saved_transfer_playlist_with_live(storage.collection.id, id, Some(&live))
+                    .and_then(|index| {
+                        let slot = &self.slots[index];
+                        if !slot.snapshot().same_contents(&slot.saved)
+                            || !slot.stored.as_ref().is_some_and(|loaded| {
+                                request.matches_item_history_destination(&loaded.manifest, started)
+                            })
+                        {
+                            return Err(io::Error::other(
+                                "The saved destination playlist no longer matches the item move",
+                            ));
+                        }
+                        Ok(())
+                    });
+                if let Err(err) = checked {
+                    if !started {
+                        request.reject(&storage.paths)?;
+                    } else {
+                        progress.retry = true;
+                    }
+                    progress.notice = Some(format!("Could not receive items for Undo or Redo - {err}"));
+                    continue;
+                }
+            }
+            // A history inverse move promises an exact name and position.
+            // Reject definite pre-import conflicts instead of waiting forever
+            // or disabling the entire destination workspace. Never reject a
+            // started import; its durable state must be recovered instead.
+            if request.has_history_placement()
+                && !started
+                && (!request.destination_order_matches(&storage.collection.playlist_order, false)
+                    || self.slots.iter().any(|slot| slot.name.eq_ignore_ascii_case(request.destination_name()))
+                    || slot_index.is_some()
+                    || storage.paths.playlist_manifest(storage.collection.id, id).try_exists()?
+                    || storage.paths.playlist_m3u8(storage.collection.id, id).try_exists()?)
+            {
+                if request.reject(&storage.paths)? {
+                    progress.notice = Some(format!(
+                        "Could not receive playlist '{}' - its name, identity or position is unavailable",
+                        request.destination_name()
+                    ));
+                }
+                continue;
+            }
             if request.target == MoveTarget::Collection
-                && self.slots.iter().any(|slot| slot.id != id && slot.name.eq_ignore_ascii_case(&request.snapshot.name))
+                && self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.id != id && slot.name.eq_ignore_ascii_case(request.destination_name()))
             {
                 progress.notice = Some(format!(
                     "Could not receive playlist \"{}\" because a playlist with that name already exists here.",
@@ -5598,6 +7486,7 @@ impl Library {
                     }
                 }
             }
+            let storage = self.storage.as_mut().unwrap();
             let loaded = match request.import_destination(&storage.paths, &mut storage.collection) {
                 Ok(Some(loaded)) => loaded,
                 Ok(None) => continue,
@@ -5613,7 +7502,19 @@ impl Library {
                 let previous: std::collections::HashSet<_> = slot.saved.ids.iter().copied().collect();
                 let appended: Vec<_> =
                     loaded.manifest.entries.iter().filter(|entry| !previous.contains(&entry.id)).cloned().collect();
-                if index == self.active {
+                if request.has_item_history_placement() {
+                    // The exact committed order may insert items between
+                    // existing rows. Never reconstruct it using append_entries.
+                    // Preflight required saved content with no draft changes.
+                    if index == self.active {
+                        live = Snapshot::from_manifest(&loaded.manifest).with_playback_cursor(&live);
+                        slot.draft = Some(live.clone());
+                        progress.active_reconciled = true;
+                    } else {
+                        slot.draft = None;
+                    }
+                    progress.history_changed_playlists.push(slot.id);
+                } else if index == self.active {
                     live.append_entries(&appended);
                     slot.draft = Some(live.clone());
                     progress.active_added.extend(appended);
@@ -5624,16 +7525,28 @@ impl Library {
                 slot.stored = Some(loaded);
             } else {
                 let manifest = &loaded.manifest;
-                self.slots.push(Slot {
-                    name: manifest.name.clone(),
-                    autosave: manifest.autosave,
-                    saved: Snapshot::from_manifest(manifest),
-                    id: manifest.id,
-                    stored: Some(loaded),
-                    dirty: false,
-                    draft: None,
-                    draft_deleted: Vec::new(),
-                });
+                let index = storage
+                    .collection
+                    .playlist_order
+                    .iter()
+                    .position(|id| *id == manifest.id)
+                    .ok_or_else(|| io::Error::other("Received playlist is missing from collection"))?;
+                self.slots.insert(
+                    index,
+                    Slot {
+                        name: manifest.name.clone(),
+                        autosave: manifest.autosave,
+                        saved: Snapshot::from_manifest(manifest),
+                        id: manifest.id,
+                        stored: Some(loaded),
+                        dirty: false,
+                        draft: None,
+                        draft_deleted: Vec::new(),
+                    },
+                );
+                if index <= self.active {
+                    self.active += 1;
+                }
             }
             progress.received += 1;
             if let Err(err) = request.notify_source(&storage.paths) {
@@ -5643,6 +7556,9 @@ impl Library {
                     "Received \"{}\", but could not notify the source collection yet.",
                     request.snapshot.name
                 ));
+            }
+            if (request.has_history_placement() || request.has_item_history_placement()) && !reserved {
+                self.record_membership_edit();
             }
         }
         for request in outgoing {
@@ -5667,6 +7583,14 @@ impl Library {
             let index = self.slots.iter().position(|slot| slot.id == request.snapshot.id);
             if let Some(index) = index {
                 let slot = &self.slots[index];
+                if request.has_item_history_placement()
+                    && (!slot.snapshot().same_contents(&slot.saved) || !slot.draft_deleted.is_empty())
+                {
+                    progress.notice =
+                        Some(format!("Save playlist '{}' to finish its item move Undo or Redo", slot.name));
+                    progress.retry = true;
+                    continue;
+                }
                 let draft = if index == self.active { &live } else { slot.snapshot() };
                 if slot.dirty || !draft.same_contents(&slot.saved) {
                     progress.notice = Some(format!(
@@ -5704,7 +7628,13 @@ impl Library {
             }
             match request.target {
                 MoveTarget::Collection => {
-                    if index == Some(self.active) || (index.is_some() && self.slots.len() <= 1) {
+                    let allow_active = index == Some(self.active)
+                        && request.has_history_placement()
+                        && playback_idle
+                        && live.same_contents(self.snapshot())
+                        && live.same_contents(&self.slots[self.active].saved)
+                        && self.slots[self.active].draft_deleted.is_empty();
+                    if (index == Some(self.active) && !allow_active) || (index.is_some() && self.slots.len() <= 1) {
                         progress.notice = Some(format!(
                             "Playlist \"{}\" was received. Switch to another playlist to finish moving it.",
                             request.snapshot.name
@@ -5713,7 +7643,7 @@ impl Library {
                         continue;
                     }
                     if let Some(index) = index {
-                        if self.slots[index].snapshot() != &self.slots[index].saved {
+                        if !allow_active && self.slots[index].snapshot() != &self.slots[index].saved {
                             progress.notice = Some(format!(
                                 "Could not finish moving \"{}\" because its playback state has unsaved changes.",
                                 request.snapshot.name
@@ -5722,8 +7652,13 @@ impl Library {
                             continue;
                         }
                     }
-                    if self.finish_inactive_playlist_move(&request)? {
+                    if self.finish_playlist_move(&request, allow_active)? {
                         progress.finished += 1;
+                        if allow_active {
+                            // The player must replace its live workspace before another transfer.
+                            progress.retry = true;
+                            break;
+                        }
                     } else {
                         progress.retry = true;
                     }
@@ -5764,7 +7699,16 @@ impl Library {
                     let slot = &mut self.slots[index];
                     let removed: Vec<_> =
                         slot.saved.ids.iter().copied().filter(|id| request.selected.contains(id)).collect();
-                    if index == self.active {
+                    if request.has_item_history_placement() {
+                        if index == self.active {
+                            live = Snapshot::from_manifest(&loaded.manifest).with_playback_cursor(&live);
+                            slot.draft = Some(live.clone());
+                            progress.active_reconciled = true;
+                        } else {
+                            slot.draft = None;
+                        }
+                        progress.history_changed_playlists.push(slot.id);
+                    } else if index == self.active {
                         live.remove_entries(&request.selected);
                         slot.draft = Some(live.clone());
                         progress.active_removed.extend(removed);
@@ -5774,6 +7718,9 @@ impl Library {
                     slot.saved = Snapshot::from_manifest(&loaded.manifest);
                     slot.stored = Some(loaded);
                     progress.finished += 1;
+                    if request.has_item_history_placement() && !reserved {
+                        self.record_membership_edit();
+                    }
                 }
             }
         }
@@ -6444,55 +8391,181 @@ impl Library {
         &mut self,
         result: &super::collections::inbox::ItemCopyResult,
     ) -> io::Result<uuid::Uuid> {
-        let ids = self.check_remote_item_copy_target(result)?;
+        self.undo_remote_item_copy_with_id(result, None)
+    }
+
+    fn undo_remote_item_copy_with_id(
+        &mut self,
+        result: &super::collections::inbox::ItemCopyResult,
+        deletion: Option<uuid::Uuid>,
+    ) -> io::Result<uuid::Uuid> {
+        let ids = self.check_remote_item_copy_undo(result, None)?;
+        self.commit_item_copy_undo(result, &ids, deletion, false)
+    }
+
+    fn commit_item_copy_undo(
+        &mut self,
+        result: &super::collections::inbox::ItemCopyResult,
+        ids: &[PlaylistItemId],
+        deletion: Option<uuid::Uuid>,
+        preserve_live: bool,
+    ) -> io::Result<uuid::Uuid> {
+        let id = self
+            .delete_saved_items_with_id(result.playlist, ids, None, preserve_live, deletion)?
+            .ok_or_else(|| io::Error::other("Missing item copy undo record"))?;
+        if deletion.is_some() && !self.recover_item_copy_undo(result, id)? {
+            return Err(io::Error::other("Could not confirm the item copy Undo"));
+        }
+        Ok(id)
+    }
+
+    /// Confirm only the exact attempt-specific deletion and its durable
+    /// post-delete manifest. Never infer success from absent item IDs alone.
+    fn recover_item_copy_undo(
+        &self,
+        result: &super::collections::inbox::ItemCopyResult,
+        deletion: uuid::Uuid,
+    ) -> io::Result<bool> {
+        use super::collections::trash::{TrashContent, TrashState, TrashStore};
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        if self.collection_id() != Some(result.destination)
+            || !Self::read_collection(&storage.paths, result.destination)?.playlist_order.contains(&result.playlist)
+            || super::collections::inbox::read_item_copy_result(
+                &storage.paths,
+                result.destination,
+                result.playlist,
+                result.request,
+            )? != *result
+        {
+            return Ok(false);
+        }
+        let trash = TrashStore::new(&storage.paths, result.destination);
+        let record = match trash.read(deletion, TrashState::Committed) {
+            Ok(record) => record,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match trash.read(deletion, TrashState::Prepared) {
+                Ok(record) => record,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            },
+            Err(err) => return Err(err),
+        };
+        let TrashContent::Items { before, removed } = &record.content else { return Ok(false) };
+        if before.id != result.playlist
+            || record.is_draft_save()
+            || record.restore_origin.is_some()
+            || removed.len() != result.entries.len()
+            || result.entries.iter().map(|(_, entry)| entry.id).collect::<std::collections::HashSet<_>>().len()
+                != removed.len()
+            || !result.entries.iter().all(|(_, entry)| removed.contains(&entry.id) && before.entries.contains(entry))
+        {
+            return Ok(false);
+        }
+        let mut expected = before.clone();
+        expected.entries.retain(|entry| !removed.contains(&entry.id));
+        if expected.current.is_some_and(|id| removed.contains(&id)) {
+            expected.current = None;
+            expected.position = None;
+        }
+        expected.revision =
+            before.revision.checked_add(1).ok_or_else(|| io::Error::other("Playlist revision overflow"))?;
+        let loaded = PlaylistStore::new(&storage.paths, result.destination, result.playlist).load()?;
+        if loaded.externally_edited || loaded.manifest != expected {
+            return Ok(false);
+        }
+        sync_directory(&storage.paths.collection_dir(result.destination))?;
+        trash.commit(deletion)?;
+        Ok(true)
+    }
+
+    fn check_remote_item_copy_undo(
+        &self,
+        result: &super::collections::inbox::ItemCopyResult,
+        live: Option<&Snapshot>,
+    ) -> io::Result<Vec<PlaylistItemId>> {
+        let ids = self.check_remote_item_copy_target(result, live)?;
+        if self.active_playlist_id() == Some(result.playlist)
+            && live
+                .and_then(|snapshot| snapshot.current.and_then(|i| snapshot.ids.get(i)))
+                .is_some_and(|id| ids.contains(id))
+        {
+            return Err(io::Error::other(format!(
+                "Could not undo copying items into playlist '{}' - one of the copied items is current",
+                self.name()
+            )));
+        }
         let slot = &self.slots[self.playlist_index(result.playlist).unwrap()];
         let manifest = &slot.stored.as_ref().unwrap().manifest;
         if !result.entries.iter().all(|(_, entry)| manifest.entries.iter().any(|live| live == entry)) {
             return Err(io::Error::other("The copied items have been modified or removed"));
         }
-        self.delete_saved_items_from(result.playlist, &ids, None, false)?
-            .ok_or_else(|| io::Error::other("Missing item copy undo record"))
+        Ok(ids)
     }
 
-    #[allow(dead_code)] // Global dispatch is added separately.
     pub(crate) fn redo_remote_item_copy(
         &mut self,
         result: &super::collections::inbox::ItemCopyResult,
         deletion: uuid::Uuid,
     ) -> io::Result<usize> {
+        let ids = self.check_remote_item_copy_redo(result, deletion, None)?;
+        self.trash_restore_selected_items_impl(deletion, Some(&ids), Some(result.playlist))
+    }
+
+    fn check_remote_item_copy_redo(
+        &self,
+        result: &super::collections::inbox::ItemCopyResult,
+        deletion: uuid::Uuid,
+        live: Option<&Snapshot>,
+    ) -> io::Result<Vec<PlaylistItemId>> {
         use super::collections::trash::{TrashContent, TrashState, TrashStore};
-        let ids = self.check_remote_item_copy_target(result)?;
+        let ids = self.check_remote_item_copy_target(result, live)?;
         let storage = self.storage.as_ref().unwrap();
         let record = TrashStore::new(&storage.paths, result.destination).read(deletion, TrashState::Committed)?;
-        if !matches!(&record.content, TrashContent::Items { before, removed }
+        if record.is_draft_save()
+            || record.restore_origin.is_some()
+            || !matches!(&record.content, TrashContent::Items { before, removed }
             if before.id == result.playlist && removed.len() == ids.len()
                 && ids.iter().all(|id| removed.contains(id))
                 && result.entries.iter().all(|(_, entry)| before.entries.iter().any(|old| old == entry)))
         {
             return Err(io::Error::other("The item copy undo record has changed"));
         }
-        self.trash_restore_selected_items_impl(deletion, Some(&ids), Some(result.playlist))
+        if self.slots.iter().any(|slot| slot.saved.ids.iter().chain(&slot.snapshot().ids).any(|id| ids.contains(id))) {
+            return Err(io::Error::other("A copied item already exists in this collection"));
+        }
+        Ok(ids)
     }
 
     fn check_remote_item_copy_target(
         &self,
         result: &super::collections::inbox::ItemCopyResult,
+        live: Option<&Snapshot>,
     ) -> io::Result<Vec<PlaylistItemId>> {
         let ids: Vec<_> = result.entries.iter().map(|(_, entry)| entry.id).collect();
         if ids.is_empty() || ids.iter().copied().collect::<std::collections::HashSet<_>>().len() != ids.len() {
             return Err(io::Error::other("Invalid copied item identities"));
         }
-        self.check_saved_transfer_playlist(result.destination, result.playlist)?;
+        self.check_saved_transfer_playlist_with_live(result.destination, result.playlist, live)?;
         Ok(ids)
     }
 
     fn check_saved_transfer_playlist(&self, collection: CollectionId, playlist: PlaylistId) -> io::Result<usize> {
+        self.check_saved_transfer_playlist_with_live(collection, playlist, None)
+    }
+
+    fn check_saved_transfer_playlist_with_live(
+        &self,
+        collection: CollectionId,
+        playlist: PlaylistId,
+        live: Option<&Snapshot>,
+    ) -> io::Result<usize> {
         if !self.can_track_saved_restore() || self.collection_id() != Some(collection) {
             return Err(io::Error::other("The collection is unavailable for editing"));
         }
         let index = self.playlist_index(playlist).ok_or_else(|| io::Error::other("The playlist no longer exists"))?;
         let slot = &self.slots[index];
-        if index == self.active
+        if (index == self.active
+            && !live
+                .is_some_and(|snapshot| snapshot.same_contents(slot.snapshot()) && snapshot.same_contents(&slot.saved)))
             || slot.dirty
             || slot.stored.is_none()
             || !slot.snapshot().same_contents(&slot.saved)
@@ -6519,9 +8592,94 @@ impl Library {
         Ok(index)
     }
 
+    /// Only the current owner of the moved items may stage an inverse. The
+    /// other owner's saved manifest is a proposal, checked again at import.
+    fn plan_reverse_item_move(
+        &self,
+        previous: &super::collections::transfer::MoveRequest,
+        destination: &PlaylistManifest,
+        attempt: uuid::Uuid,
+        live: Option<&Snapshot>,
+    ) -> io::Result<super::collections::transfer::MoveRequest> {
+        use super::collections::transfer::{MoveRequest, MoveTarget};
+        let MoveTarget::Playlist(id) = previous.target else {
+            return Err(io::Error::other("Expected an item move"));
+        };
+        let index = self.check_saved_transfer_playlist_with_live(previous.destination, id, live)?;
+        let slot = &self.slots[index];
+        if !slot.snapshot().same_contents(&slot.saved) {
+            return Err(io::Error::other("Save the moved items' playlist before Undo or Redo"));
+        }
+        if index == self.active
+            && live
+                .and_then(|snapshot| snapshot.current.and_then(|i| snapshot.ids.get(i)))
+                .is_some_and(|id| previous.selected.contains(id))
+        {
+            return Err(io::Error::other(format!(
+                "Could not move items from playlist '{}' - one of the moved items is current",
+                slot.name
+            )));
+        }
+        let loaded = slot.stored.as_ref().ok_or_else(|| io::Error::other("Missing saved playlist"))?;
+        let selected = loaded
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| previous.selected.contains(&entry.id))
+            .map(|entry| entry.id)
+            .collect();
+        let mut request = MoveRequest::new(
+            previous.destination,
+            previous.source,
+            MoveTarget::Playlist(previous.snapshot.id),
+            loaded.manifest.clone(),
+            selected,
+        )?
+        .with_item_restore_placement(previous, destination)?;
+        request.id = attempt;
+        if !request.matches_item_history_reversal(previous) {
+            return Err(io::Error::other("The moved items no longer match their history"));
+        }
+        if self.has_pending_remote_history() && !self.is_reserved_item_move(&request) {
+            return Err(io::Error::other("Another Undo or Redo is already pending"));
+        }
+        Ok(request)
+    }
+
+    /// Confirm only a matching durable completion from both collection owners.
+    /// A compensation plan from an earlier direct replay is also supported;
+    /// it is the new inverse request that must have a durable completion.
+    fn confirm_reserved_item_move(&mut self, request: &super::collections::transfer::MoveRequest) -> io::Result<bool> {
+        use super::collections::transfer::{MoveRequest, MoveState};
+        if !self.is_reserved_item_move(request) {
+            return Ok(false);
+        }
+        let ticket = self.pending_remote_history.expect("Reserved item move was checked");
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("Missing collection storage"))?;
+        if MoveRequest::source_request(&storage.paths, request.source, ticket.attempt)?.as_ref() != Some(request) {
+            return Err(io::Error::other("The inverse item move does not match the source intent"));
+        }
+        match request.state(&storage.paths)? {
+            MoveState::Completed => {
+                request.completed_item_move_result(&storage.paths)?;
+            }
+            MoveState::Cancelled => {
+                if !self.finish_remote_history_replay(ticket, false) {
+                    return Err(io::Error::other("The pending item move history has changed"));
+                }
+                return Err(io::Error::other("The destination rejected the item move; the original items were kept"));
+            }
+            _ => return Ok(false),
+        }
+        let history = if ticket.redo { &mut self.collection_history_redo } else { &mut self.collection_history_undo };
+        history.back_mut().expect("Reserved item move history was checked").action =
+            CollectionHistoryAction::RemoteItemMove { request: serde_json::to_vec(request)?, compensated: true };
+        Ok(self.finish_remote_history_replay(ticket, true))
+    }
+
     /// Compensate an original queued move after its durable completion is verified.
     /// The returned plan is for the inverse of this compensation, not a queued request.
-    #[allow(dead_code)] // Global history dispatch follows separately.
+    #[cfg(test)]
     pub(crate) fn undo_completed_item_move(
         &mut self,
         other: &mut Self,
@@ -6535,17 +8693,45 @@ impl Library {
     /// Apply a previously verified inverse plan. Both collections must be owned
     /// exclusively; neither affected playlist may be active or contain a draft.
     /// Return the actual transaction ID and a fresh inverse placement plan.
+    #[cfg(test)]
     fn reverse_item_move_plan(
         &mut self,
         other: &mut Self,
         plan: &super::collections::transfer::MoveRequest,
     ) -> io::Result<(uuid::Uuid, super::collections::transfer::MoveRequest)> {
+        self.reverse_item_move_with_live(other, plan, None, None, true)
+    }
+
+    /// The closed collection has no running decoder. Only the live sending
+    /// workspace needs protection of its current item. Saved manifests stay
+    /// unchanged until the durable two-playlist transaction commits.
+    fn reverse_item_move_with_live(
+        &mut self,
+        other: &mut Self,
+        plan: &super::collections::transfer::MoveRequest,
+        receiving_live: Option<&Snapshot>,
+        sending_live: Option<&Snapshot>,
+        protect_sender: bool,
+    ) -> io::Result<(uuid::Uuid, super::collections::transfer::MoveRequest)> {
         use super::collections::transfer::{MoveRequest, MoveTarget};
         let MoveTarget::Playlist(other_id) = plan.target else {
             return Err(io::Error::other("Expected an item move"));
         };
-        let index = self.check_saved_transfer_playlist(plan.source, plan.snapshot.id)?;
-        let other_index = other.check_saved_transfer_playlist(plan.destination, other_id)?;
+        let index = self.check_saved_transfer_playlist_with_live(plan.source, plan.snapshot.id, receiving_live)?;
+        let other_index = other.check_saved_transfer_playlist_with_live(plan.destination, other_id, sending_live)?;
+        if protect_sender
+            && other_index == other.active
+            && sending_live
+                .and_then(|snapshot| snapshot.current.and_then(|i| snapshot.ids.get(i)))
+                .is_some_and(|id| plan.selected.contains(id))
+        {
+            return Err(io::Error::other(format!(
+                "Could not move items from playlist '{}' - one of the moved items is current",
+                other.slots[other_index].name
+            )));
+        }
+        let receiving_cursor = if index == self.active { receiving_live } else { None };
+        let sending_cursor = if other_index == other.active { sending_live } else { None };
         let storage = self.storage.as_ref().unwrap();
         let other_storage = other.storage.as_ref().unwrap();
         if storage.paths.collection_dir(plan.destination) != other_storage.paths.collection_dir(plan.destination) {
@@ -6597,21 +8783,107 @@ impl Library {
                 return Err(io::Error::other(format!("{err}; reopen collections before further writes")));
             }
         };
-        for (slot, loaded) in [(&mut self.slots[index], restored), (&mut other.slots[other_index], removed)] {
+        for (slot, loaded, cursor) in [
+            (&mut self.slots[index], restored, receiving_cursor),
+            (&mut other.slots[other_index], removed, sending_cursor),
+        ] {
             slot.saved = Snapshot::from_manifest(&loaded.manifest);
             slot.stored = Some(loaded);
-            slot.draft = None;
+            slot.draft = cursor.map(|live| slot.saved.clone().with_playback_cursor(live));
             slot.draft_deleted.clear();
             slot.dirty = false;
         }
         Ok((transaction, inverse))
     }
 
+    /// Active targets require a current live snapshot and caller-side reconciliation.
+    fn dispatch_item_copy_replay(
+        &mut self,
+        request: &super::collections::replay::ReplayRequest,
+        live: Option<&Snapshot>,
+    ) -> io::Result<bool> {
+        use super::collections::{
+            inbox,
+            replay::{ReplayKind, ReplayOutcome},
+        };
+        if request.kind != ReplayKind::ItemCopy
+            || !self.can_track_saved_restore()
+            || self.collection_id() != Some(request.destination)
+        {
+            return Ok(false);
+        }
+        let paths = self.storage.as_ref().unwrap().paths.clone();
+        if request.destination_outcome(&paths)?.is_some() {
+            request.notify_source(&paths)?;
+            return Ok(false);
+        }
+        let (result, deletion): (inbox::ItemCopyResult, Option<uuid::Uuid>) = serde_json::from_slice(&request.payload)?;
+        if result.destination != request.destination
+            || result.playlist != request.playlist
+            || request.redo != deletion.is_some()
+            || inbox::read_item_copy_result(&paths, result.destination, result.playlist, result.request)? != result
+        {
+            return Err(io::Error::other("Invalid committed item copy replay"));
+        }
+        if request.execution_started(&paths)? {
+            if !request.redo && self.recover_item_copy_undo(&result, request.attempt)? {
+                self.record_membership_edit();
+                request.finish(&paths, ReplayOutcome::Committed(serde_json::to_vec(&Some(request.attempt))?))?;
+                return Ok(true);
+            }
+            return Err(io::Error::other("The interrupted item copy Undo or Redo needs recovery"));
+        }
+        let checked = match deletion {
+            Some(id) => self.check_remote_item_copy_redo(&result, id, live),
+            None => self.check_remote_item_copy_undo(&result, live),
+        };
+        let ids = match checked {
+            Ok(ids) => ids,
+            Err(err) => {
+                // No replay mutation has been claimed. The source retains its history.
+                request.finish(&paths, ReplayOutcome::Rejected(err.to_string()))?;
+                return Ok(false);
+            }
+        };
+        if !request.claim_execution(&paths)? {
+            return Err(io::Error::other("Item copy replay needs recovery before it can continue"));
+        }
+        // Conservatively discard destination collection snapshots even if a
+        // later durable write fails. The source reservation is independent.
+        self.record_membership_edit();
+        let active = self.active_playlist_id() == Some(result.playlist);
+        if active {
+            // Preserve the actual playback cursor, not the last autosaved cursor.
+            self.slots[self.active].draft = live.cloned();
+        }
+        let next = if let Some(id) = deletion {
+            self.trash_restore_selected_items_for_replay(id, Some(&ids), Some(result.playlist), Some(request))?;
+            if !self.writable || request.destination_outcome(&paths)?.is_none() {
+                return Err(io::Error::other("Item copy Redo needs recovery before confirmation"));
+            }
+            None
+        } else {
+            Some(self.commit_item_copy_undo(&result, &ids, Some(request.attempt), active)?)
+        };
+        request.finish(&paths, ReplayOutcome::Committed(serde_json::to_vec(&next)?))?;
+        Ok(true)
+    }
+
     /// Execute a committed whole-playlist copy replay on its owning instance.
     /// A started attempt without a result requires recovery, not another mutation.
+    #[cfg(test)]
     pub(crate) fn dispatch_playlist_copy_replay(
         &mut self,
         request: &super::collections::replay::ReplayRequest,
+    ) -> io::Result<bool> {
+        self.dispatch_playlist_copy_replay_with_live(request, None, false)
+    }
+
+    fn dispatch_playlist_copy_replay_with_live(
+        &mut self,
+        request: &super::collections::replay::ReplayRequest,
+        live: Option<&Snapshot>,
+        playback_idle: bool,
     ) -> io::Result<bool> {
         use super::collections::inbox::CopyResult;
         use super::collections::replay::{ReplayKind, ReplayOutcome};
@@ -6652,7 +8924,13 @@ impl Library {
         // not an interrupted execution. Do not write .history-started for it.
         // Once execution is claimed, errors remain unresolved until recovery
         // establishes whether a durable mutation took place.
-        if let Some(reason) = self.playlist_copy_replay_conflict(&result, deletion)? {
+        // Only the player can authorize removal of its active workspace.
+        // A remembered playback cursor is harmless when the decoder is idle.
+        let allow_active = playback_idle
+            && live.is_some_and(|snapshot| {
+                snapshot.same_contents(self.snapshot()) && snapshot.same_contents(&self.slots[self.active].saved)
+            });
+        if let Some(reason) = self.playlist_copy_replay_conflict(&result, deletion, allow_active)? {
             request.finish(&paths, ReplayOutcome::Rejected(reason))?;
             return Ok(true);
         }
@@ -6666,7 +8944,7 @@ impl Library {
             }
             None
         } else {
-            let deletion = self.undo_remote_copy_with_id(&result, Some(request.attempt))?;
+            let deletion = self.undo_remote_copy_with_id(&result, Some(request.attempt), allow_active)?;
             if !self.recover_playlist_copy_undo(request, &result)? {
                 return Err(io::Error::other("Could not confirm the playlist copy Undo"));
             }
@@ -6729,6 +9007,7 @@ impl Library {
         &self,
         result: &super::collections::inbox::CopyResult,
         deletion: Option<uuid::Uuid>,
+        allow_active: bool,
     ) -> io::Result<Option<String>> {
         let manifest = &result.manifest;
         if let Some(deletion) = deletion {
@@ -6774,9 +9053,15 @@ impl Library {
                 manifest.name
             )));
         };
-        if index == self.active || self.slots.len() <= 1 {
+        if self.slots.len() <= 1 {
             return Ok(Some(format!(
-                "Could not undo copying playlist '{}' - it is active in the destination collection",
+                "Could not undo copying playlist '{}' - it is the last playlist in the destination collection",
+                manifest.name
+            )));
+        }
+        if index == self.active && !allow_active {
+            return Ok(Some(format!(
+                "Could not undo copying playlist '{}' - it is active in the other window; stop playback and save any changes first",
                 manifest.name
             )));
         }
@@ -6802,13 +9087,14 @@ impl Library {
         &mut self,
         result: &super::collections::inbox::CopyResult,
     ) -> io::Result<uuid::Uuid> {
-        self.undo_remote_copy_with_id(result, None)
+        self.undo_remote_copy_with_id(result, None, false)
     }
 
     fn undo_remote_copy_with_id(
         &mut self,
         result: &super::collections::inbox::CopyResult,
         replay_deletion: Option<uuid::Uuid>,
+        allow_active: bool,
     ) -> io::Result<uuid::Uuid> {
         if !self.writable || self.collection_id() != Some(result.destination) {
             return Err(io::Error::other("The destination collection is unavailable for editing"));
@@ -6818,7 +9104,7 @@ impl Library {
             .playlist_index(manifest.id)
             .ok_or_else(|| io::Error::other(format!("Copied playlist '{}' no longer exists", manifest.name)))?;
         let slot = &self.slots[index];
-        if index == self.active || self.slots.len() <= 1 {
+        if (index == self.active && !allow_active) || self.slots.len() <= 1 {
             return Err(io::Error::other(format!(
                 "Could not undo copying playlist '{}' - it is active in the destination collection",
                 manifest.name
@@ -8870,6 +11156,282 @@ mod tests {
     }
 
     #[test]
+    fn remote_move_reverse_owner_coordination() {
+        let root = std::env::temp_dir().join(format!("mavplayer-reverse-owner-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        source.create("Transfer".into());
+        let original = snapshot("transfer.mp4", 12.5);
+        source.capture(original.clone(), true, true);
+        source.flush().unwrap();
+        let id = source.active_playlist_id().unwrap();
+        source.create("Other".into());
+        source.flush().unwrap();
+        source.queue_playlist_move_recorded(id, destination, &original).unwrap();
+        let mut progress = MoveProgress::default();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        let CollectionHistoryAction::RemoteMove { receipt } = &source.collection_history_undo.back().unwrap().action
+        else {
+            panic!("Expected completed move");
+        };
+        let receipt = (**receipt).clone();
+        let sequence = source.collection_history_sequence(false);
+        let ticket = source.begin_remote_history_replay(false).unwrap();
+        let order = source.slots.iter().map(|slot| slot.id).collect();
+        let request = target.prepare_reverse_playlist_move(&receipt, order, ticket.attempt).unwrap();
+        assert!(source.is_reserved_whole_move(&request));
+        let mut unrelated = request.clone();
+        unrelated.id = uuid::Uuid::new_v4();
+        assert!(!source.is_reserved_whole_move(&unrelated));
+        assert!(!source.confirm_reserved_whole_move(&unrelated).unwrap());
+        assert!(!source.confirm_reserved_whole_move(&request).unwrap());
+        let paths = CollectionPaths::new(&root);
+        assert!(Library::confirmed_reverse_playlist_move(&paths, &receipt, &request).unwrap().is_none());
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        assert_eq!(source.playlist_index(id), Some(receipt.source_index));
+        assert!(target.playlist_index(id).is_some());
+        assert!(Library::confirmed_reverse_playlist_move(&paths, &receipt, &request).unwrap().is_none());
+        assert!(!source.confirm_reserved_whole_move(&request).unwrap());
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        assert!(target.playlist_index(id).is_none());
+        let reversed = Library::confirmed_reverse_playlist_move(&paths, &receipt, &request).unwrap().unwrap();
+        assert_eq!(reversed.after.id, id);
+        assert_eq!(reversed.destination_index, receipt.source_index);
+        assert_eq!(reversed.after.name, receipt.before.name);
+        assert_eq!(source.playlist_browse_snapshot(id), Some(&original));
+        assert!(source.confirm_reserved_whole_move(&request).unwrap());
+        assert!(!source.confirm_reserved_whole_move(&request).unwrap());
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert!(!source.has_pending_remote_history());
+        let ticket = source.begin_remote_history_replay(true).unwrap();
+        let order = target.slots.iter().map(|slot| slot.id).collect();
+        let request = source.prepare_reverse_playlist_move(&reversed, order, ticket.attempt).unwrap();
+        assert!(source.is_reserved_whole_move(&request));
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        assert!(!source.confirm_reserved_whole_move(&request).unwrap());
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        assert!(source.playlist_index(id).is_none());
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert!(source.confirm_reserved_whole_move(&request).unwrap());
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(!source.has_pending_remote_history());
+        assert_eq!(target.playlist_index(id), Some(receipt.destination_index));
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_move_automatic_dispatch() {
+        let root = std::env::temp_dir().join(format!("mavplayer-auto-reverse-move-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        source.create("Transfer".into());
+        let original = snapshot("transfer.mp4", 12.5);
+        source.capture(original.clone(), true, true);
+        source.flush().unwrap();
+        let id = source.active_playlist_id().unwrap();
+        let original_index = source.playlist_index(id).unwrap();
+        source.create("Other".into());
+        source.flush().unwrap();
+        let source_active = source.active_playlist_id();
+        let target_active = target.active_playlist_id();
+        source.queue_playlist_move_recorded(id, destination, &original).unwrap();
+        let mut progress = MoveProgress::default();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        let destination_index = target.playlist_index(id).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        assert!(source.playlist_index(id).is_none());
+        assert!(matches!(
+            &source.collection_history_undo.back().unwrap().action,
+            CollectionHistoryAction::RemoteMove { .. }
+        ));
+
+        // An active moved playlist cannot be removed by another instance.
+        assert!(target.switch(destination_index));
+        target.flush().unwrap();
+        assert!(source.replay_whole_move_at(&root, false).unwrap());
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        target.poll_playlist_copy_replays(None).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(!source.has_pending_remote_history());
+        assert!(source.playlist_index(id).is_none());
+        assert_eq!(target.playlist_index(id), Some(destination_index));
+        let other_index = target.playlist_index(target_active.unwrap()).unwrap();
+        assert!(target.switch(other_index));
+        target.flush().unwrap();
+
+        for round in 0..2 {
+            assert!(source.replay_whole_move_at(&root, false).unwrap());
+            assert!(source.has_pending_remote_history());
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+            // Repeated dispatch and reopening the current owner must resume
+            // the same staged request, not create another move.
+            assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+            if round == 0 {
+                drop(target);
+                target = Library::open_selected(&root, Some(destination), false).unwrap();
+            }
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert_eq!(source.playlist_index(id), Some(original_index));
+            assert_eq!(target.playlist_index(id), Some(destination_index));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            assert!(target.playlist_index(id).is_none());
+            target.poll_playlist_copy_replays(None).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert_eq!(source.playlist_browse_snapshot(id), Some(&original));
+            assert_eq!(source.active_playlist_id(), source_active);
+            assert_eq!(target.active_playlist_id(), target_active);
+
+            assert!(source.replay_whole_move_at(&root, true).unwrap());
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            assert_eq!(target.playlist_index(id), Some(destination_index));
+            assert!(source.playlist_index(id).is_some());
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert!(source.playlist_index(id).is_none());
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(target.playlist_browse_snapshot(id), Some(&original));
+            assert_eq!(source.active_playlist_id(), source_active);
+            assert_eq!(target.active_playlist_id(), target_active);
+        }
+
+        // A name/order conflict introduced after staging Redo must reject
+        // without deleting the original or advancing history.
+        assert!(source.replay_whole_move_at(&root, false).unwrap());
+        target.poll_playlist_copy_replays(None).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        target.poll_playlist_copy_replays(None).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Committed { redo: false })
+        ));
+        assert!(source.replay_whole_move_at(&root, true).unwrap());
+        target.create("Transfer".into());
+        target.flush().unwrap();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: true, .. })
+        ));
+        assert!(!source.has_pending_remote_history());
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert_eq!(source.playlist_browse_snapshot(id), Some(&original));
+        assert!(target.playlist_index(id).is_none());
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_move_active_idle_workspace() {
+        let root = std::env::temp_dir().join(format!("mavplayer-active-whole-move-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let fallback = target.active_playlist_id();
+        source.create("Transfer".into());
+        let original = snapshot("transfer.mp4", 12.5);
+        source.capture(original.clone(), true, true);
+        source.flush().unwrap();
+        let id = source.active_playlist_id().unwrap();
+        source.create("Other".into());
+        source.flush().unwrap();
+        let source_fallback = source.active_playlist_id();
+        source.queue_playlist_move_recorded(id, destination, &original).unwrap();
+        let mut progress = MoveProgress::default();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        assert!(target.switch(target.playlist_index(id).unwrap()));
+        target.flush().unwrap();
+        let live = target.snapshot().clone();
+        // A playing or paused owner must not stage removal of its active playlist.
+        assert!(source.replay_whole_move_at(&root, false).unwrap());
+        target.poll_replays_with_playback(Some(&live), false).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        let mut draft = live.clone();
+        draft.custom_titles.insert(0, "Unsaved title".into());
+        assert!(source.replay_whole_move_at(&root, false).unwrap());
+        target.poll_replays_with_playback(Some(&draft), true).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(target.active_playlist_id(), Some(id));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        for _ in 0..2 {
+            let live = target.snapshot().clone();
+            assert!(source.replay_whole_move_at(&root, false).unwrap());
+            target.poll_replays_with_playback(Some(&live), true).unwrap();
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert!(source.playlist_index(id).is_some());
+            // Playback may have started after staging. Keep the original.
+            target.poll_moves_with_playback(&live, false, &mut progress).unwrap();
+            assert_eq!(target.active_playlist_id(), Some(id));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            target.poll_moves_with_playback(&live, true, &mut progress).unwrap();
+            assert_eq!(target.active_playlist_id(), fallback);
+            assert_eq!(target.storage.as_ref().unwrap().collection.active_playlist, fallback);
+            assert!(target.playlist_index(id).is_none());
+            let other = target.snapshot().clone();
+            target.poll_replays_with_playback(Some(&other), true).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert!(source.switch(source.playlist_index(id).unwrap()));
+            source.flush().unwrap();
+            let live = source.snapshot().clone();
+            assert!(source.replay_whole_move_with_live(&root, true, Some(&live), true).unwrap());
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            source.poll_moves_with_playback(&live, true, &mut progress).unwrap();
+            assert_eq!(source.active_playlist_id(), source_fallback);
+            assert_eq!(source.storage.as_ref().unwrap().collection.active_playlist, source_fallback);
+            assert!(source.playlist_index(id).is_none());
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert!(target.switch(target.playlist_index(id).unwrap()));
+            target.flush().unwrap();
+        }
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn queued_move_history_completed_replays() {
         let root = std::env::temp_dir().join(format!("mavplayer-queued-move-completed-{}", uuid::Uuid::new_v4()));
         let mut source = Library::open(&root).unwrap();
@@ -9206,7 +11768,7 @@ mod tests {
         .unwrap();
         request.publish(&paths).unwrap();
         assert!(request.claim_execution(&paths).unwrap());
-        assert_eq!(target.undo_remote_copy_with_id(&result, Some(request.attempt)).unwrap(), request.attempt);
+        assert_eq!(target.undo_remote_copy_with_id(&result, Some(request.attempt), false).unwrap(), request.attempt);
         assert!(request.outcome(&paths).unwrap().is_none());
         assert_eq!(
             request.destination_state(&paths).unwrap(),
@@ -9396,7 +11958,7 @@ mod tests {
         assert!(invalidate_global_redo(&mut seen, &mut active, &mut source, std::iter::empty()));
         for redo in [false, true, false, true] {
             assert!(source.replay_playlist_copy_at(&root, redo).unwrap());
-            target.poll_playlist_copy_replays().unwrap();
+            target.poll_playlist_copy_replays(None).unwrap();
             assert!(matches!(source.poll_remote_history_completion().unwrap(),
                 Some(RemoteHistoryCompletion::Committed { redo: actual }) if actual == redo));
             assert!(!invalidate_global_redo(&mut seen, &mut active, &mut source, std::iter::empty()));
@@ -9424,8 +11986,8 @@ mod tests {
             assert!(source.has_pending_remote_history());
             assert_eq!(source.collection_history_sequence(redo), sequence);
             assert!(source.poll_remote_history_completion().unwrap().is_none());
-            assert!(!target.poll_playlist_copy_replays().unwrap().0);
-            assert!(!target.poll_playlist_copy_replays().unwrap().0);
+            assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+            assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
             assert!(matches!(source.poll_remote_history_completion().unwrap(),
                 Some(RemoteHistoryCompletion::Committed { redo: actual }) if actual == redo));
             assert!(!source.has_pending_remote_history());
@@ -9437,6 +11999,65 @@ mod tests {
         drop(target);
         assert!(!source.replay_playlist_copy_at(&root, false).unwrap());
         assert!(!source.has_pending_remote_history());
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_playlist_copy_active_idle_workspace() {
+        let root = std::env::temp_dir().join(format!("mavplayer-active-whole-copy-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let fallback = target.active_playlist_id();
+        let result = target.copy_playlist_with_result("Copy", false, snapshot("copy.mp4", 0.)).unwrap();
+        let id = result.manifest.id;
+        source.record_remote_copy(&result).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        assert!(target.switch(target.playlist_index(id).unwrap()));
+        target.flush().unwrap();
+        let live = target.snapshot().clone();
+        // A busy player must not authorize removing its workspace.
+        assert!(source.replay_playlist_copy_at(&root, false).unwrap());
+        target.poll_replays_with_playback(Some(&live), false).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert_eq!(target.active_playlist_id(), Some(id));
+        // Even when idle, an uncommitted content change prevents removal.
+        let mut draft = live.clone();
+        draft.custom_titles.insert(0, "Unsaved title".into());
+        assert!(source.replay_playlist_copy_at(&root, false).unwrap());
+        target.poll_replays_with_playback(Some(&draft), true).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { .. })
+        ));
+        assert_eq!(target.active_playlist_id(), Some(id));
+        for _ in 0..2 {
+            assert!(source.replay_playlist_copy_at(&root, false).unwrap());
+            target.poll_replays_with_playback(Some(&live), true).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert_eq!(target.active_playlist_id(), fallback);
+            assert!(target.playlist_index(id).is_none());
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert!(source.replay_playlist_copy_at(&root, true).unwrap());
+            let other = target.snapshot().clone();
+            target.poll_replays_with_playback(Some(&other), true).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert_eq!(target.active_playlist_id(), fallback);
+            assert!(target.switch(target.playlist_index(id).unwrap()));
+            target.flush().unwrap();
+        }
+        drop(target);
         drop(source);
         fs::remove_dir_all(root).unwrap();
     }
@@ -9488,6 +12109,9 @@ mod tests {
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
         let result = target.copy_playlist_with_result("Copy", false, snapshot("copy.mp4", 0.)).unwrap();
         let id = result.manifest.id;
+        let fallback = target.active_playlist_id();
+        assert!(target.switch(target.playlist_index(id).unwrap()));
+        target.flush().unwrap();
         source.record_remote_copy(&result).unwrap();
         let sequence = source.collection_history_sequence(false);
         assert!(source.replay_direct_remote_copy_at(&root, false).is_err());
@@ -9498,12 +12122,170 @@ mod tests {
             assert_eq!(source.collection_history_sequence(true), sequence);
             let target = Library::open_selected(&root, Some(destination), false).unwrap();
             assert!(target.playlist_index(id).is_none());
+            assert_eq!(target.active_playlist_id(), fallback);
             drop(target);
             source.replay_direct_remote_copy_at(&root, true).unwrap();
             assert_eq!(source.collection_history_sequence(false), sequence);
-            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
             assert!(target.playlist_index(id).is_some());
+            assert!(target.switch(target.playlist_index(id).unwrap()));
+            target.flush().unwrap();
         }
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_copy_source_confirmation() {
+        use super::super::collections::replay::ReplayOutcome;
+        let root = std::env::temp_dir().join(format!("mavplayer-item-confirm-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        target.create("Other".into());
+        target.flush().unwrap();
+        let (copy, ids) =
+            Library::queue_item_copy(&root, destination, playlist, &snapshot("copy.mp4", 0.0), &[0]).unwrap();
+        source.record_remote_item_copy(destination, playlist, copy);
+        assert!(source.prepare_item_copy_replay(false).is_err());
+        assert!(!source.has_pending_remote_history());
+        assert_eq!(target.poll_inbox(&mut Vec::new()).unwrap(), 1);
+        let paths = CollectionPaths::new(&root);
+        let result =
+            super::super::collections::inbox::read_item_copy_result(&paths, destination, playlist, copy).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        let rejected = source.prepare_item_copy_replay(false).unwrap();
+        rejected.publish(&paths).unwrap();
+        rejected.finish(&paths, ReplayOutcome::Rejected("Conflict".into())).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        let mut deletion = None;
+        for redo in [false, true, false, true] {
+            let request = source.prepare_item_copy_replay(redo).unwrap();
+            request.publish(&paths).unwrap();
+            assert!(source.prepare_item_copy_replay(redo).is_err());
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert!(request.claim_execution(&paths).unwrap());
+            if redo {
+                // Exercise source confirmation independently of destination dispatch.
+                // The normal restore API cannot consume a protected remote record.
+                let record = super::super::collections::trash::TrashStore::new(&paths, destination);
+                let id = deletion.take().unwrap();
+                let deleted = record.read(id, super::super::collections::trash::TrashState::Committed).unwrap();
+                let store = PlaylistStore::new(&paths, destination, playlist);
+                let mut loaded = store.load().unwrap();
+                let next = deleted.restore_selected_into(&loaded.manifest, &ids).unwrap();
+                record
+                    .prepare_selected_restore_for_replay(&deleted, &loaded.manifest, &next, &ids, Some(&request))
+                    .unwrap();
+                loaded.manifest = next.clone();
+                store.save(&mut loaded).unwrap();
+                record.recover_restore(id, &next).unwrap();
+                request.notify_source(&paths).unwrap();
+                drop(target);
+                target = Library::open_selected(&root, Some(destination), false).unwrap();
+            } else {
+                deletion = Some(target.undo_remote_item_copy_with_id(&result, Some(request.attempt)).unwrap());
+                request.finish(&paths, ReplayOutcome::Committed(serde_json::to_vec(&deletion).unwrap())).unwrap();
+            }
+            assert!(
+                matches!(source.poll_remote_history_completion().unwrap(), Some(RemoteHistoryCompletion::Committed { redo: actual }) if actual == redo)
+            );
+            assert_eq!(source.collection_history_sequence(!redo), sequence);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert_eq!(target.slots[target.playlist_index(playlist).unwrap()].saved.ids.contains(&ids[0]), redo);
+        }
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_copy_automatic_dispatch() {
+        let root = std::env::temp_dir().join(format!("mavplayer-item-auto-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        target.create("Other".into());
+        target.flush().unwrap();
+        let active = target.active_playlist_id();
+        let (copy, ids) =
+            Library::queue_item_copy(&root, destination, playlist, &snapshot("copy.mp4", 0.0), &[0]).unwrap();
+        source.record_remote_item_copy(destination, playlist, copy);
+        assert_eq!(target.poll_inbox(&mut Vec::new()).unwrap(), 1);
+        let sequence = source.collection_history_sequence(false);
+        for redo in [false, true, false, true] {
+            assert!(source.replay_item_copy_at(&root, redo).unwrap());
+            assert!(source.has_pending_remote_history());
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+            assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+            assert!(matches!(source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: actual }) if actual == redo));
+            assert_eq!(source.collection_history_sequence(!redo), sequence);
+            assert_eq!(target.playlist_saved_order(playlist).unwrap().contains(&ids[0]), redo);
+            assert_eq!(target.active_playlist_id(), active);
+        }
+        drop(target);
+        assert!(!source.replay_item_copy_at(&root, false).unwrap());
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_copy_active_workspace_preserves_current_and_draft() {
+        let root = std::env::temp_dir().join(format!("mavplayer-active-item-copy-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        let original = snapshot("existing.mp4", 12.0);
+        target.capture(original.clone(), true, true);
+        target.flush().unwrap();
+        let (copy, ids) =
+            Library::queue_item_copy(&root, destination, playlist, &snapshot("copy.mp4", 0.0), &[0]).unwrap();
+        source.record_remote_item_copy(destination, playlist, copy);
+        assert_eq!(target.poll_inbox(&mut Vec::new()).unwrap(), 1);
+        let copied = target.snapshot().clone();
+        let sequence = source.collection_history_sequence(false);
+        // The live cursor, rather than a potentially older saved cursor,
+        // determines whether removing a copied item is safe.
+        let mut current_copy = copied.clone();
+        current_copy.current = Some(1);
+        let mut unsaved = copied.clone();
+        unsaved.custom_titles.insert(0, "Unsaved title".into());
+        for live in [&current_copy, &unsaved] {
+            assert!(source.replay_item_copy_at(&root, false).unwrap());
+            target.poll_playlist_copy_replays(Some(live)).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(target.snapshot(), &copied);
+        }
+        for redo in [false, true, false, true] {
+            let mut live = target.snapshot().clone();
+            live.current = Some(0);
+            live.position = Some(27.5);
+            assert!(source.replay_item_copy_at(&root, redo).unwrap());
+            target.poll_playlist_copy_replays(Some(&live)).unwrap();
+            assert!(matches!(source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: actual }) if actual == redo));
+            assert_eq!(source.collection_history_sequence(!redo), sequence);
+            assert_eq!(target.active_playlist_id(), Some(playlist));
+            assert_eq!(target.snapshot().ids[0], original.ids[0]);
+            assert_eq!(target.snapshot().current, Some(0));
+            assert_eq!(target.snapshot().position, Some(27.5));
+            assert_eq!(target.snapshot().ids.contains(&ids[0]), redo);
+            assert_eq!(target.snapshot().ids.len(), if redo { 2 } else { 1 });
+        }
+        drop(target);
         drop(source);
         fs::remove_dir_all(root).unwrap();
     }
@@ -9588,6 +12370,456 @@ mod tests {
     }
 
     #[test]
+    fn remote_item_move_automatic_dispatch() {
+        use super::super::collections::transfer::{MoveRequest, MoveState};
+        let root = std::env::temp_dir().join(format!("mavplayer-item-auto-reverse-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let mut original = snapshot("left.mp4", 0.0);
+        for name in ["moved.mp4", "right.mp4"] {
+            let item = snapshot(name, 0.0);
+            original.sources.extend(item.sources);
+            original.ids.extend(item.ids);
+        }
+        original.current = None;
+        original.position = None;
+        original.custom_titles.insert(1, "Moved title".into());
+        let mut existing = snapshot("existing.mp4", 0.0);
+        existing.current = None;
+        existing.position = None;
+        source.capture(original.clone(), true, true);
+        target.capture(existing.clone(), true, true);
+        source.flush().unwrap();
+        target.flush().unwrap();
+        let source_id = source.active_playlist_id().unwrap();
+        let target_id = target.active_playlist_id().unwrap();
+        source.create("Other".into());
+        target.create("Other".into());
+        source.flush().unwrap();
+        target.flush().unwrap();
+        assert!(source.switch(0));
+        source.flush().unwrap();
+        source.queue_item_move_recorded(destination, target_id, &original, &[1]).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        let CollectionHistoryAction::RemoteItemMove { request, compensated: false } =
+            &source.collection_history_undo.back().unwrap().action
+        else {
+            panic!("Expected recorded item move")
+        };
+        let previous: MoveRequest = serde_json::from_slice(request).unwrap();
+        assert!(source.switch(1));
+        source.flush().unwrap();
+        let active = (source.active_playlist_id(), target.active_playlist_id());
+        let mut progress = MoveProgress::default();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        assert_eq!(previous.state(&paths).unwrap(), MoveState::Completed);
+        let without_moved = vec![original.ids[0], original.ids[2]];
+        let with_moved = vec![existing.ids[0], original.ids[1]];
+        assert_eq!(source.playlist_browse_snapshot(source_id).unwrap().ids, without_moved);
+        assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+
+        // An active source requires a fresh live snapshot from the UI.
+        assert!(target.switch(target.playlist_index(target_id).unwrap()));
+        target.flush().unwrap();
+        assert!(source.replay_item_move_at(&root, false, None).unwrap());
+        target.poll_playlist_copy_replays(None).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(target.switch(target.playlist_index(active.1.unwrap()).unwrap()));
+        target.flush().unwrap();
+        for _ in 0..2 {
+            assert!(source.replay_item_move_at(&root, false, None).unwrap());
+            assert!(source.has_pending_remote_history());
+            assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+            assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert_eq!(source.playlist_browse_snapshot(source_id), Some(&original));
+            assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            target.poll_playlist_copy_replays(None).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert_eq!(target.playlist_browse_snapshot(target_id), Some(&existing));
+
+            assert!(source.replay_item_move_at(&root, true, None).unwrap());
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(source.playlist_browse_snapshot(source_id).unwrap().ids, without_moved);
+            assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+            assert_eq!((source.active_playlist_id(), target.active_playlist_id()), active);
+        }
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_move_active_workspaces_preserve_playback() {
+        use super::super::collections::transfer::{MoveRequest, MoveState};
+        let root = std::env::temp_dir().join(format!("mavplayer-active-item-move-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let mut original = snapshot("left.mp4", 10.0);
+        for name in ["moved.mp4", "right.mp4"] {
+            let item = snapshot(name, 0.0);
+            original.sources.extend(item.sources);
+            original.ids.extend(item.ids);
+        }
+        original.current = Some(2);
+        original.custom_titles.insert(1, "Moved title".into());
+        let existing = snapshot("existing.mp4", 20.0);
+        source.capture(original.clone(), true, true);
+        target.capture(existing.clone(), true, true);
+        source.flush().unwrap();
+        target.flush().unwrap();
+        let source_id = source.active_playlist_id().unwrap();
+        let target_id = target.active_playlist_id().unwrap();
+        source.queue_item_move_recorded(destination, target_id, &original, &[1]).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        let CollectionHistoryAction::RemoteItemMove { request, compensated: false } =
+            &source.collection_history_undo.back().unwrap().action
+        else {
+            panic!("Expected recorded item move")
+        };
+        let previous: MoveRequest = serde_json::from_slice(request).unwrap();
+        target.poll_moves(&target.snapshot().clone(), &mut MoveProgress::default()).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut MoveProgress::default()).unwrap();
+        assert_eq!(previous.state(&paths).unwrap(), MoveState::Completed);
+        let without_moved = vec![original.ids[0], original.ids[2]];
+        let with_moved = vec![existing.ids[0], original.ids[1]];
+        assert_eq!(source.snapshot().ids, without_moved);
+        assert_eq!(target.snapshot().ids, with_moved);
+        assert_eq!(source.snapshot().current, Some(1));
+        assert_eq!(target.snapshot().current, Some(0));
+
+        // The initiating workspace must not have a different live draft.
+        let mut draft = source.snapshot().clone();
+        draft.custom_titles.insert(0, "Unsaved title".into());
+        assert!(source.replay_item_move_at(&root, false, Some(&draft)).is_err());
+        assert!(!source.has_pending_remote_history());
+        // Reject before staging if the current owner is playing a moved row.
+        assert!(source.replay_item_move_at(&root, false, Some(&source.snapshot().clone())).unwrap());
+        let mut playing_moved = target.snapshot().clone();
+        playing_moved.current = Some(1);
+        playing_moved.position = Some(4.0);
+        target.poll_playlist_copy_replays(Some(&playing_moved)).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert_eq!(target.snapshot().ids, with_moved);
+
+        for cycle in 0..2 {
+            assert!(source.replay_item_move_at(&root, false, Some(&source.snapshot().clone())).unwrap());
+            let mut receiving_live = source.snapshot().clone();
+            receiving_live.position = Some(30.0 + f64::from(cycle));
+            let source_revision = source.slots[source.active].stored.as_ref().unwrap().manifest.revision;
+            source.capture(receiving_live.clone(), true, true);
+            source.flush().unwrap();
+            assert_eq!(source.slots[source.active].stored.as_ref().unwrap().manifest.revision, source_revision);
+            assert!(target.poll_playlist_copy_replays(Some(&target.snapshot().clone())).unwrap().0);
+            let mut sending_live = target.snapshot().clone();
+            let target_revision = target.slots[target.active].stored.as_ref().unwrap().manifest.revision;
+            // Playback may advance or select a different item after staging.
+            // The on-disk move intent must stay unchanged.
+            sending_live.current = Some(1);
+            sending_live.position = Some(7.0);
+            target.capture(sending_live.clone(), true, true);
+            target.flush().unwrap();
+            assert_eq!(target.slots[target.active].stored.as_ref().unwrap().manifest.revision, target_revision);
+            let mut received = MoveProgress::default();
+            source.poll_moves(&receiving_live, &mut received).unwrap();
+            assert!(received.active_reconciled);
+            assert_eq!(source.snapshot().ids, original.ids);
+            assert_eq!(source.snapshot().current, Some(2));
+            assert_eq!(source.snapshot().position, receiving_live.position);
+            assert_eq!(source.snapshot().custom_titles, original.custom_titles);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            let mut waiting = MoveProgress::default();
+            target.poll_moves(&sending_live, &mut waiting).unwrap();
+            assert!(waiting.retry);
+            assert_eq!(waiting.finished, 0);
+            assert_eq!(target.snapshot().ids, with_moved);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+
+            sending_live.current = Some(0);
+            sending_live.position = Some(45.0 + f64::from(cycle));
+            target.capture(sending_live.clone(), true, true);
+            target.flush().unwrap();
+            let mut removed = MoveProgress::default();
+            target.poll_moves(&sending_live, &mut removed).unwrap();
+            assert!(removed.active_reconciled);
+            assert_eq!(removed.finished, 1);
+            assert_eq!(target.snapshot().ids, existing.ids);
+            assert_eq!(target.snapshot().current, Some(0));
+            assert_eq!(target.snapshot().position, sending_live.position);
+            target.poll_playlist_copy_replays(Some(&target.snapshot().clone())).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert_eq!(source.collection_history_sequence(true), sequence);
+
+            assert!(source.replay_item_move_at(&root, true, Some(&source.snapshot().clone())).unwrap());
+            let mut target_live = target.snapshot().clone();
+            target_live.position = Some(60.0 + f64::from(cycle));
+            let target_revision = target.slots[target.active].stored.as_ref().unwrap().manifest.revision;
+            target.capture(target_live.clone(), true, true);
+            target.flush().unwrap();
+            assert_eq!(target.slots[target.active].stored.as_ref().unwrap().manifest.revision, target_revision);
+            let mut progress = MoveProgress::default();
+            target.poll_moves(&target_live, &mut progress).unwrap();
+            assert!(progress.active_reconciled);
+            assert_eq!(target.snapshot().ids, with_moved);
+            assert_eq!(target.snapshot().position, target_live.position);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            let mut source_live = source.snapshot().clone();
+            source_live.position = Some(75.0 + f64::from(cycle));
+            source.capture(source_live.clone(), true, true);
+            source.flush().unwrap();
+            let mut progress = MoveProgress::default();
+            source.poll_moves(&source_live, &mut progress).unwrap();
+            assert!(progress.active_reconciled);
+            assert_eq!(source.snapshot().ids, without_moved);
+            assert_eq!(source.snapshot().current, Some(1));
+            assert_eq!(source.snapshot().position, source_live.position);
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(source.active_playlist_id(), Some(source_id));
+            assert_eq!(target.active_playlist_id(), Some(target_id));
+        }
+        // Playback cursor persistence resumes when the reservation ends.
+        let final_snapshot = source.snapshot().clone();
+        source.capture(final_snapshot.clone(), true, true);
+        source.flush().unwrap();
+        assert_eq!(source.slots[source.active].saved, final_snapshot);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_move_direct_active_workspace_preserves_playback() {
+        let root = std::env::temp_dir().join(format!("mavplayer-direct-active-item-move-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let mut original = snapshot("left.mp4", 10.0);
+        for name in ["moved.mp4", "right.mp4"] {
+            let item = snapshot(name, 0.0);
+            original.sources.extend(item.sources);
+            original.ids.extend(item.ids);
+        }
+        original.current = Some(2);
+        original.custom_titles.insert(1, "Moved title".into());
+        let existing = snapshot("existing.mp4", 20.0);
+        source.capture(original.clone(), true, true);
+        target.capture(existing.clone(), true, true);
+        source.flush().unwrap();
+        target.flush().unwrap();
+        let target_id = target.active_playlist_id().unwrap();
+        source.queue_item_move_recorded(destination, target_id, &original, &[1]).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        target.poll_moves(&existing, &mut MoveProgress::default()).unwrap();
+        source.poll_moves(&original, &mut MoveProgress::default()).unwrap();
+        let without_moved = vec![original.ids[0], original.ids[2]];
+        let with_moved = vec![existing.ids[0], original.ids[1]];
+        assert_eq!(source.snapshot().ids, without_moved);
+        assert_eq!(target.snapshot().ids, with_moved);
+        drop(target);
+
+        for cycle in 0..2 {
+            let mut live = source.snapshot().clone();
+            live.current = Some(1);
+            live.position = Some(30.0 + f64::from(cycle));
+            let mut unsaved = live.clone();
+            unsaved.custom_titles.insert(0, "Unsaved title".into());
+            assert!(source.replay_item_move_at(&root, false, Some(&unsaved)).is_err());
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert!(!source.replay_item_move_at(&root, false, Some(&live)).unwrap());
+            assert_eq!(source.snapshot().ids, original.ids);
+            assert_eq!(source.snapshot().current, Some(2));
+            assert_eq!(source.snapshot().position, live.position);
+            assert_eq!(source.snapshot().custom_titles, original.custom_titles);
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, existing.ids);
+            drop(target);
+
+            let mut playing_moved = source.snapshot().clone();
+            playing_moved.current = Some(1);
+            assert!(source.replay_item_move_at(&root, true, Some(&playing_moved)).is_err());
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert_eq!(source.snapshot().ids, original.ids);
+            let mut live = source.snapshot().clone();
+            live.position = Some(45.0 + f64::from(cycle));
+            assert!(!source.replay_item_move_at(&root, true, Some(&live)).unwrap());
+            assert_eq!(source.snapshot().ids, without_moved);
+            assert_eq!(source.snapshot().current, Some(1));
+            assert_eq!(source.snapshot().position, live.position);
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+            drop(target);
+        }
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_move_reverse_owner_coordination() {
+        use super::super::collections::transfer::{MoveRequest, MoveState};
+        let root = std::env::temp_dir().join(format!("mavplayer-item-reverse-owner-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut source = Library::open(&root).unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let mut original = snapshot("left.mp4", 0.0);
+        for name in ["moved.mp4", "right.mp4"] {
+            let item = snapshot(name, 0.0);
+            original.sources.extend(item.sources);
+            original.ids.extend(item.ids);
+        }
+        original.current = None;
+        original.position = None;
+        original.custom_titles.insert(1, "Moved title".into());
+        let mut existing = snapshot("existing.mp4", 0.0);
+        existing.current = None;
+        existing.position = None;
+        source.capture(original.clone(), true, true);
+        target.capture(existing.clone(), true, true);
+        source.flush().unwrap();
+        target.flush().unwrap();
+        let source_id = source.active_playlist_id().unwrap();
+        let target_id = target.active_playlist_id().unwrap();
+        source.create("Other".into());
+        target.create("Other".into());
+        source.flush().unwrap();
+        target.flush().unwrap();
+        assert!(source.switch(0));
+        source.flush().unwrap();
+        source.queue_item_move_recorded(destination, target_id, &original, &[1]).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        let CollectionHistoryAction::RemoteItemMove { request, compensated: false } =
+            &source.collection_history_undo.back().unwrap().action
+        else {
+            panic!("Expected recorded item move")
+        };
+        let mut previous: MoveRequest = serde_json::from_slice(request).unwrap();
+        assert!(source.switch(1));
+        source.flush().unwrap();
+        let active = (source.active_playlist_id(), target.active_playlist_id());
+        let mut progress = MoveProgress::default();
+        target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        assert_eq!(previous.state(&paths).unwrap(), MoveState::Completed);
+        let without_moved = vec![original.ids[0], original.ids[2]];
+        let with_moved = vec![existing.ids[0], original.ids[1]];
+        assert_eq!(source.playlist_browse_snapshot(source_id).unwrap().ids, without_moved);
+        assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+
+        for _ in 0..2 {
+            let ticket = source.begin_remote_history_replay(false).unwrap();
+            let destination_manifest =
+                source.slots[source.playlist_index(source_id).unwrap()].stored.as_ref().unwrap().manifest.clone();
+            let inverse =
+                target.plan_reverse_item_move(&previous, &destination_manifest, ticket.attempt, None).unwrap();
+            target.stage_reverse_playlist_move(&inverse).unwrap();
+            inverse.publish(&paths).unwrap();
+            assert!(source.is_reserved_item_move(&inverse));
+            let mut unrelated = inverse.clone();
+            unrelated.id = uuid::Uuid::new_v4();
+            assert!(!source.is_reserved_item_move(&unrelated));
+            assert!(!source.confirm_reserved_item_move(&unrelated).unwrap());
+            assert!(!source.confirm_reserved_item_move(&inverse).unwrap());
+            let mut progress = MoveProgress::default();
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert_eq!(progress.received, 1);
+            assert_eq!(progress.history_changed_playlists, vec![source_id]);
+            assert_eq!(source.playlist_browse_snapshot(source_id), Some(&original));
+            assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+            assert_eq!(inverse.state(&paths).unwrap(), MoveState::Received);
+            assert!(!source.confirm_reserved_item_move(&inverse).unwrap());
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            assert_eq!(progress.finished, 1);
+            assert_eq!(target.playlist_browse_snapshot(target_id), Some(&existing));
+            assert!(source.confirm_reserved_item_move(&inverse).unwrap());
+            assert!(!source.confirm_reserved_item_move(&inverse).unwrap());
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert!(!source.has_pending_remote_history());
+
+            let ticket = source.begin_remote_history_replay(true).unwrap();
+            let destination_manifest =
+                target.slots[target.playlist_index(target_id).unwrap()].stored.as_ref().unwrap().manifest.clone();
+            let forward = source.plan_reverse_item_move(&inverse, &destination_manifest, ticket.attempt, None).unwrap();
+            source.stage_reverse_playlist_move(&forward).unwrap();
+            forward.publish(&paths).unwrap();
+            assert!(source.is_reserved_item_move(&forward));
+            let mut progress = MoveProgress::default();
+            target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
+            assert!(!source.confirm_reserved_item_move(&forward).unwrap());
+            source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+            assert_eq!(source.playlist_browse_snapshot(source_id).unwrap().ids, without_moved);
+            assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+            assert!(source.confirm_reserved_item_move(&forward).unwrap());
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert!(!source.has_pending_remote_history());
+            assert_eq!((source.active_playlist_id(), target.active_playlist_id()), active);
+            previous = forward;
+        }
+
+        // A stale destination proposal can still describe a valid inverse,
+        // but must be rejected before importing anything into the live playlist.
+        let ticket = source.begin_remote_history_replay(false).unwrap();
+        let mut stale =
+            source.slots[source.playlist_index(source_id).unwrap()].stored.as_ref().unwrap().manifest.clone();
+        stale.revision += 1;
+        let inverse = target.plan_reverse_item_move(&previous, &stale, ticket.attempt, None).unwrap();
+        target.stage_reverse_playlist_move(&inverse).unwrap();
+        inverse.publish(&paths).unwrap();
+        assert!(source.is_reserved_item_move(&inverse));
+        let mut progress = MoveProgress::default();
+        source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
+        assert_eq!(progress.received, 0);
+        assert!(!inverse.import_started(&paths).unwrap());
+        assert_eq!(inverse.state(&paths).unwrap(), MoveState::Cancelled);
+        assert!(source.confirm_reserved_item_move(&inverse).is_err());
+        assert!(!source.has_pending_remote_history());
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(source.collection_history_sequence(true).is_none());
+        assert_eq!(source.playlist_browse_snapshot(source_id).unwrap().ids, without_moved);
+        assert_eq!(target.playlist_browse_snapshot(target_id).unwrap().ids, with_moved);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn remote_item_move_compensation_reloads_both_workspaces() {
         use super::super::collections::transfer::MoveTarget;
         let root = std::env::temp_dir().join(format!("mavplayer-item-move-compensation-{}", uuid::Uuid::new_v4()));
@@ -9665,15 +12897,117 @@ mod tests {
         assert!(target.undo_remote_item_copy(&result).is_err());
         target.slots[index].draft = None;
         for _ in 0..3 {
-            let deletion = target.undo_remote_item_copy(&result).unwrap();
+            let attempt = uuid::Uuid::new_v4();
+            let deletion = target.undo_remote_item_copy_with_id(&result, Some(attempt)).unwrap();
+            assert_eq!(deletion, attempt);
+            let trash = super::super::collections::trash::TrashStore::new(&CollectionPaths::new(&root), collection);
+            let record = trash.read(attempt, super::super::collections::trash::TrashState::Committed).unwrap();
+            assert_eq!(record.id, attempt);
+            assert!(target.check_remote_item_copy_undo(&result, None).is_err());
             assert_eq!(target.slots[index].saved.ids, original.ids);
             assert_eq!(target.active_playlist_id(), active);
             assert_eq!(target.redo_remote_item_copy(&result, deletion).unwrap(), 1);
             assert!(target.slots[index].saved.same_contents(&copied));
             assert!(target.slots[index].saved.ids.contains(&ids[0]));
+            assert!(target.check_remote_item_copy_redo(&result, deletion, None).is_err());
         }
         drop(target);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_item_copy_recovers_redo_before_receipt() {
+        use super::super::collections::inbox::read_item_copy_result;
+        use super::super::collections::replay::{ReplayKind, ReplayOutcome, ReplayRequest, ReplayState};
+        use super::super::collections::trash::{TrashState, TrashStore};
+        // 0: no playlist save; 1: save completed; 2: trash cleanup completed.
+        for stage in 0..3 {
+            let root = std::env::temp_dir().join(format!("mavplayer-item-redo-recovery-{}", uuid::Uuid::new_v4()));
+            let source = Library::open(&root).unwrap();
+            let destination = Library::create_collection(&root, "Destination").unwrap();
+            let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+            let playlist = target.active_playlist_id().unwrap();
+            let original = snapshot("existing.mp4", 0.0);
+            target.capture(original.clone(), true, true);
+            target.flush().unwrap();
+            target.create("Other".into());
+            target.flush().unwrap();
+            let (copy, ids) =
+                Library::queue_item_copy(&root, destination, playlist, &snapshot("copy.mp4", 0.0), &[0]).unwrap();
+            assert_eq!(target.poll_inbox(&mut Vec::new()).unwrap(), 1);
+            let paths = CollectionPaths::new(&root);
+            let result = read_item_copy_result(&paths, destination, playlist, copy).unwrap();
+            let copied = target.slots[target.playlist_index(playlist).unwrap()].saved.clone();
+            let deletion = target.undo_remote_item_copy_with_id(&result, Some(uuid::Uuid::new_v4())).unwrap();
+            assert!(target.recover_item_copy_undo(&result, deletion).unwrap());
+            assert!(!target.recover_item_copy_undo(&result, uuid::Uuid::new_v4()).unwrap());
+            assert_eq!(target.slots[target.playlist_index(playlist).unwrap()].saved.ids, original.ids);
+            // Simulate interruption after the playlist save but before the
+            // Undo deletion record was promoted from prepared to committed.
+            let directory = paths.collection_dir(destination).join("trash-v1");
+            fs::rename(directory.join(format!("{deletion}.json")), directory.join(format!("{deletion}.pending")))
+                .unwrap();
+            sync_directory(&directory).unwrap();
+            drop(target);
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            assert!(target.recover_item_copy_undo(&result, deletion).unwrap());
+            let trash = TrashStore::new(&paths, destination);
+            let request = ReplayRequest::new(
+                uuid::Uuid::new_v4(),
+                1,
+                true,
+                source.collection_id().unwrap(),
+                destination,
+                playlist,
+                ReplayKind::ItemCopy,
+                serde_json::to_vec(&(&result, Some(deletion))).unwrap(),
+            )
+            .unwrap();
+            request.publish(&paths).unwrap();
+            assert!(request.claim_execution(&paths).unwrap());
+            assert!(trash.purge(deletion).is_err());
+            let record = trash.read(deletion, TrashState::Committed).unwrap();
+            let store = PlaylistStore::new(&paths, destination, playlist);
+            let mut loaded = store.load().unwrap();
+            let next = record.restore_selected_into(&loaded.manifest, &ids).unwrap();
+            assert!(trash.prepare_selected_restore(&record, &loaded.manifest, &next, &ids).is_err());
+            trash.prepare_selected_restore_for_replay(&record, &loaded.manifest, &next, &ids, Some(&request)).unwrap();
+            if stage > 0 {
+                loaded.manifest = next.clone();
+                store.save(&mut loaded).unwrap();
+                assert_eq!(loaded.manifest, next);
+                assert!(!target.recover_item_copy_undo(&result, deletion).unwrap());
+            }
+            if stage == 2 {
+                let directory = paths.collection_dir(destination).join("trash-v1");
+                fs::remove_file(directory.join(format!("{deletion}.json"))).unwrap();
+                sync_directory(&directory).unwrap();
+            }
+            assert!(request.destination_outcome(&paths).unwrap().is_none());
+            drop(target);
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            let saved = &target.slots[target.playlist_index(playlist).unwrap()].saved;
+            assert!(trash.pending_restores().unwrap().is_empty());
+            if stage == 0 {
+                assert_eq!(saved.ids, original.ids);
+                assert_eq!(request.destination_state(&paths).unwrap(), ReplayState::RecoveryRequired);
+                assert!(trash.read(deletion, TrashState::Committed).is_ok());
+            } else {
+                assert!(saved.same_contents(&copied));
+                assert_eq!(saved.ids.iter().filter(|id| **id == ids[0]).count(), 1);
+                assert!(trash.read(deletion, TrashState::Committed).is_err());
+                assert!(request.outcome(&paths).unwrap().is_none());
+                request.notify_source(&paths).unwrap();
+                request.notify_source(&paths).unwrap();
+                assert_eq!(
+                    request.outcome(&paths).unwrap(),
+                    Some(ReplayOutcome::Committed(serde_json::to_vec(&None::<uuid::Uuid>).unwrap()))
+                );
+            }
+            drop(target);
+            drop(source);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -9917,6 +13251,56 @@ mod tests {
     }
 
     #[test]
+    fn remote_move_direct_active_idle_workspace() {
+        let root = std::env::temp_dir().join(format!("mavplayer-direct-active-move-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let fallback = source.active_playlist_id();
+        source.create("Transfer".into());
+        let original = snapshot("transfer.mp4", 12.5);
+        source.capture(original.clone(), true, true);
+        source.flush().unwrap();
+        let id = source.active_playlist_id().unwrap();
+        assert!(source.switch(0));
+        source.flush().unwrap();
+        let remote = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(remote), false).unwrap();
+        let remote_fallback = target.active_playlist_id();
+        source.move_inactive_playlist_recorded(id, &mut target).unwrap();
+        let sequence = source.collection_history_sequence(false);
+        assert!(target.switch(target.playlist_index(id).unwrap()));
+        target.flush().unwrap();
+        drop(target);
+        for _ in 0..2 {
+            // A closed collection's remembered active playlist is not playing.
+            assert!(!source.replay_whole_move_at(&root, false).unwrap());
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            let target = Library::open_selected(&root, Some(remote), false).unwrap();
+            assert_eq!(target.active_playlist_id(), remote_fallback);
+            assert!(target.playlist_index(id).is_none());
+            drop(target);
+            assert!(source.switch(source.playlist_index(id).unwrap()));
+            source.flush().unwrap();
+            let live = source.snapshot().clone();
+            assert!(source.replay_whole_move_with_live(&root, true, Some(&live), false).is_err());
+            let mut draft = live.clone();
+            draft.custom_titles.insert(0, "Unsaved title".into());
+            assert!(source.replay_whole_move_with_live(&root, true, Some(&draft), true).is_err());
+            assert_eq!(source.active_playlist_id(), Some(id));
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert!(!source.replay_whole_move_with_live(&root, true, Some(&live), true).unwrap());
+            assert_eq!(source.active_playlist_id(), fallback);
+            assert!(source.playlist_index(id).is_none());
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            let mut target = Library::open_selected(&root, Some(remote), false).unwrap();
+            assert!(target.playlist_browse_snapshot(id).unwrap().same_contents(&original));
+            assert!(target.switch(target.playlist_index(id).unwrap()));
+            target.flush().unwrap();
+        }
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn collection_roundtrip_preserves_ids_and_independent_drafts() {
         let root = std::env::temp_dir().join(format!("mavplayer-session-{}", uuid::Uuid::new_v4()));
         let mut lib = Library::open(&root).unwrap();
@@ -10076,6 +13460,244 @@ mod tests {
         drop(target);
         drop(source);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_remote_restore_undo_source_preparation() {
+        use crate::playlist::collections::trash::TrashContent;
+        let root = std::env::temp_dir().join(format!("mavplayer-remote-restore-source-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.set_autosave(true);
+        let mut before = snapshot("first.mp4", 10.0);
+        for name in ["second.mp4", "third.mp4"] {
+            before.sources.push(MediaSource::File(root.join(name)));
+            before.ids.push(PlaylistItemId::new());
+        }
+        let ids = before.ids.clone();
+        source.capture(before.clone(), true, true);
+        source.flush().unwrap();
+        assert!(source.trash_delete_items(before, &ids).unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        drop(target);
+        let result = source
+            .trash_restore_items_with_result(&root, record.id, Some(&[ids[2], ids[0]]), destination, playlist)
+            .unwrap();
+        assert_eq!(result.original, record);
+        assert_eq!(result.destination, destination);
+        assert_eq!(result.destination_index, 0);
+        assert_eq!(result.selected, vec![ids[0], ids[2]]);
+        assert!(result.before.as_ref().unwrap().entries.is_empty());
+        assert_eq!(result.after.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(), result.selected);
+        let remaining = source.trash_records().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, record.id);
+        let TrashContent::Items { removed, .. } = &remaining[0].content else { panic!("Expected item deletion") };
+        assert_eq!(removed, &vec![ids[1]]);
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.snapshot().ids, vec![ids[0], ids[2]]);
+        assert_eq!(target.slots[0].stored.as_ref().unwrap().manifest, result.after);
+        target.create("Unrelated".into());
+        let unrelated = snapshot("unrelated.mp4", 0.0);
+        target.capture(unrelated.clone(), true, true);
+        target.flush().unwrap();
+        let active = target.active_playlist_id();
+        let trash = crate::playlist::collections::trash::TrashStore::new(
+            &CollectionPaths::new(&root),
+            source.collection_id().unwrap(),
+        );
+        trash.check_cross_restore_reinstatement(&result.original, &result.selected).unwrap();
+        assert!(trash.check_cross_restore_reinstatement(&result.original, &[ids[1]]).is_err());
+        let planned = result.plan_destination_removal(&result.after).unwrap().unwrap();
+        assert!(planned.entries.is_empty());
+        let mut changed = result.after.clone();
+        changed.entries.pop();
+        assert!(result.plan_destination_removal(&changed).is_err());
+        use crate::playlist::collections::replay::{ReplayKind, ReplayRequest};
+        let paths = CollectionPaths::new(&root);
+        let request = ReplayRequest::new(
+            uuid::Uuid::new_v4(),
+            1,
+            false,
+            source.collection_id().unwrap(),
+            destination,
+            playlist,
+            ReplayKind::Restore,
+            serde_json::to_vec(&result).unwrap(),
+        )
+        .unwrap();
+        request.publish(&paths).unwrap();
+        assert!(trash.purge(record.id).is_err());
+        assert!(trash.reinstate_remote_restore_source(&request).is_err());
+        assert_eq!(source.trash_records().unwrap(), remaining);
+        assert!(!target.dispatch_restore_undo_replay(&request, None).unwrap());
+        assert!(request.execution_started(&paths).unwrap());
+        let plan = request.restore_destination_plan(&paths).unwrap().unwrap();
+        assert!(!target.dispatch_restore_undo_replay(&request, None).unwrap());
+        assert!(plan.finish_destination(&paths, &request).is_err());
+        assert_eq!(target.playlist_browse_snapshot(playlist).unwrap().ids, vec![ids[0], ids[2]]);
+        // Simulate interruption after the source intent, before writing the record.
+        request.mark_restore_source_started(&paths).unwrap();
+        assert!(!request.restore_source_ready(&paths).unwrap());
+        trash.reinstate_remote_restore_source(&request).unwrap();
+        assert!(request.restore_source_ready(&paths).unwrap());
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        // Simulate a lost ready marker after the record became durable.
+        fs::remove_file(
+            paths
+                .collection_dir(request.source)
+                .join("outbox")
+                .join(format!("{}.history-restore-ready", request.attempt)),
+        )
+        .unwrap();
+        assert!(!request.restore_source_ready(&paths).unwrap());
+        trash.reinstate_remote_restore_source(&request).unwrap();
+        assert!(request.restore_source_ready(&paths).unwrap());
+        assert!(trash.purge(record.id).is_err());
+        assert!(!trash.expired_ids(u64::MAX, 1).unwrap().contains(&record.id));
+        assert_eq!(target.playlist_browse_snapshot(playlist).unwrap().ids, vec![ids[0], ids[2]]);
+        assert!(request.destination_outcome(&paths).unwrap().is_none());
+        // Simulate a process exit after the destination pair was saved but
+        // before any history result was published. Reopening must not remove
+        // the restored entries a second time or advance the revision again.
+        let committed = plan.finish_destination(&paths, &request).unwrap().unwrap().manifest;
+        assert_eq!(committed, planned);
+        assert!(request.destination_outcome(&paths).unwrap().is_none());
+        drop(target);
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert!(target.dispatch_restore_undo_replay(&request, None).unwrap());
+        assert_eq!(target.active_playlist_id(), active);
+        assert_eq!(target.snapshot(), &unrelated);
+        assert!(target.playlist_browse_snapshot(playlist).unwrap().ids.is_empty());
+        assert_eq!(target.slots[0].stored.as_ref().unwrap().manifest, committed);
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert_eq!(
+            request.outcome(&paths).unwrap(),
+            Some(super::super::collections::replay::ReplayOutcome::Committed(serde_json::to_vec(&()).unwrap()))
+        );
+        assert!(!target.dispatch_restore_undo_replay(&request, None).unwrap());
+        assert_eq!(target.slots[0].stored.as_ref().unwrap().manifest, committed);
+        let redo = source.prepare_remote_restore_redo(&root, &result, uuid::Uuid::new_v4()).unwrap();
+        assert!(source.remote_restore_redo_result(&result, &redo).unwrap().is_none());
+        let live = target.snapshot().clone();
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        assert!(source.remote_restore_redo_result(&result, &redo).unwrap().is_none());
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        let next = source.remote_restore_redo_result(&result, &redo).unwrap().unwrap();
+        assert_eq!(next.selected, result.selected);
+        assert_eq!(next.before.unwrap(), committed);
+        assert_eq!(target.playlist_browse_snapshot(playlist).unwrap().ids, vec![ids[0], ids[2]]);
+        assert_eq!(target.snapshot(), &unrelated);
+        let remaining = source.trash_records().unwrap();
+        assert_eq!(remaining.len(), 1);
+        let TrashContent::Items { removed, .. } = &remaining[0].content else { panic!("Expected item deletion") };
+        assert_eq!(removed, &vec![ids[1]]);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_remote_restore_undo_whole_playlist_recovers() {
+        use crate::playlist::collections::{
+            replay::{ReplayKind, ReplayOutcome, ReplayRequest},
+            trash::TrashStore,
+        };
+        for interrupted in [false, true] {
+            let root = std::env::temp_dir().join(format!("mavplayer-remote-restore-whole-{}", uuid::Uuid::new_v4()));
+            let mut source = Library::open(&root).unwrap();
+            source.create("Deleted".into());
+            let mut saved = snapshot("film.mp4", 12.0);
+            saved.artwork = Some(sample_artwork());
+            source.capture(saved, true, true);
+            source.flush().unwrap();
+            let deleted = source.active_playlist_id().unwrap();
+            assert!(source.delete_active().unwrap());
+            let record = source.trash_records().unwrap().remove(0);
+            let destination = Library::create_collection(&root, "Destination").unwrap();
+            let result =
+                source.trash_restore_playlist_with_result(&root, record.id, destination, Some("Restored")).unwrap();
+            let paths = CollectionPaths::new(&root);
+            let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+            let active = target.active_playlist_id();
+            if interrupted {
+                assert!(target.switch(target.playlist_index(deleted).unwrap()));
+                target.flush().unwrap();
+            }
+            let request = ReplayRequest::new(
+                uuid::Uuid::new_v4(),
+                1,
+                false,
+                source.collection_id().unwrap(),
+                destination,
+                deleted,
+                ReplayKind::Restore,
+                serde_json::to_vec(&result).unwrap(),
+            )
+            .unwrap();
+            request.publish(&paths).unwrap();
+            let live = target.snapshot().clone();
+            assert!(!target.dispatch_restore_undo_replay_with_playback(&request, Some(&live), true).unwrap());
+            assert!(request.execution_started(&paths).unwrap());
+            assert!(target.playlist_index(deleted).is_some());
+            assert!(source.trash_records().unwrap().is_empty());
+            let trash = TrashStore::new(&paths, request.source);
+            trash.reinstate_remote_restore_source(&request).unwrap();
+            assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+            assert!(request.restore_source_ready(&paths).unwrap());
+            assert!(trash.purge(record.id).is_err());
+            if interrupted {
+                // Simulate loss of the process after the membership write
+                // and removal of only one member of the JSON/M3U8 pair.
+                let plan = request.restore_destination_plan(&paths).unwrap().unwrap();
+                let (_, after) = plan.membership().unwrap();
+                assert_eq!(after.active_playlist, active);
+                write_atomic(&paths.collection_manifest(destination), &serde_json::to_vec_pretty(after).unwrap())
+                    .unwrap();
+                fs::remove_file(paths.playlist_manifest(destination, deleted)).unwrap();
+                assert!(paths.playlist_m3u8(destination, deleted).exists());
+                assert!(request.destination_outcome(&paths).unwrap().is_none());
+                drop(target);
+                target = Library::open_selected(&root, Some(destination), false).unwrap();
+            }
+            assert!(target.dispatch_restore_undo_replay(&request, None).unwrap());
+            assert_eq!(target.active_playlist_id(), active);
+            assert!(target.playlist_index(deleted).is_none());
+            assert!(!paths.playlist_manifest(destination, deleted).exists());
+            assert!(!paths.playlist_m3u8(destination, deleted).exists());
+            assert!(paths.playlist_manifest(request.source, deleted).exists());
+            assert!(paths.playlist_m3u8(request.source, deleted).exists());
+            assert_eq!(source.trash_records().unwrap(), vec![record]);
+            assert_eq!(
+                request.outcome(&paths).unwrap(),
+                Some(ReplayOutcome::Committed(serde_json::to_vec(&()).unwrap()))
+            );
+            assert!(!target.dispatch_restore_undo_replay(&request, None).unwrap());
+            let redo = source.prepare_remote_restore_redo(&root, &result, uuid::Uuid::new_v4()).unwrap();
+            assert_eq!(source.prepare_remote_restore_redo(&root, &result, redo.operation).unwrap(), redo);
+            assert!(source.remote_restore_redo_result(&result, &redo).unwrap().is_none());
+            let live = target.snapshot().clone();
+            let mut progress = RestoreProgress::default();
+            target.poll_queued_restores(&live, &mut progress).unwrap();
+            assert_eq!(progress.received, 1);
+            assert!(source.remote_restore_redo_result(&result, &redo).unwrap().is_none());
+            target.poll_restore_confirmations(&mut progress).unwrap();
+            source.poll_restore_confirmations(&mut progress).unwrap();
+            let next = source.remote_restore_redo_result(&result, &redo).unwrap().unwrap();
+            assert_eq!(next.original, result.original);
+            assert_eq!(next.after, result.after);
+            assert!(source.trash_records().unwrap().is_empty());
+            assert_eq!(target.active_playlist_id(), active);
+            assert_eq!(target.playlist_index(deleted), Some(next.destination_index));
+            drop(target);
+            drop(source);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -11108,6 +14730,528 @@ mod tests {
     }
 
     #[test]
+    fn trash_remote_restore_undo_automatic_dispatch() {
+        use crate::playlist::collections::trash::QueuedRestoreTarget;
+        let root = std::env::temp_dir().join(format!("mavplayer-restore-undo-auto-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.create("Deleted".into());
+        source.capture(snapshot("film.mp4", 12.0), true, true);
+        source.flush().unwrap();
+        let deleted = source.active_playlist_id().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let active = target.active_playlist_id().unwrap();
+        assert!(matches!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Playlist { name: None },
+                )
+                .unwrap(),
+            RestoreOutcome::Queued(_)
+        ));
+        let sequence = source.collection_history_sequence(false);
+        let live = target.snapshot().clone();
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        assert!(source.trash_records().unwrap().is_empty());
+        // An active restored playlist is rejected before source preparation.
+        assert!(target.switch(target.playlist_index(deleted).unwrap()));
+        target.flush().unwrap();
+        assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+        target.poll_playlist_copy_replays(None).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(source.collection_history_sequence(true).is_none());
+        assert!(source.trash_records().unwrap().is_empty());
+        assert!(target.playlist_index(deleted).is_some());
+        assert!(target.switch(target.playlist_index(active).unwrap()));
+        target.flush().unwrap();
+        // Normal owner-side ticks must drive the entire Undo, without another
+        // user command or closing the destination.
+        assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+        assert!(source.has_pending_remote_history());
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(source.trash_records().unwrap().is_empty());
+        assert!(source.poll_remote_replay_transport().unwrap());
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(target.playlist_index(deleted).is_some());
+        // Reopening the destination after source preparation is safe.
+        drop(target);
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(target.playlist_index(deleted).is_none());
+        assert_eq!(target.active_playlist_id(), Some(active));
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Committed { redo: false })
+        ));
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert!(!source.has_pending_remote_history());
+        assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        // Redo now works while the destination is still open. Simulate a
+        // lost initial publication; source recovery must reuse the operation.
+        assert!(source.replay_remote_restore_auto_at(&root, true).unwrap());
+        let request = source.pending_restore_redo_request().unwrap().unwrap();
+        let paths = CollectionPaths::new(&root);
+        assert!(request.history_redo);
+        assert_eq!(request.operation, source.pending_remote_history.unwrap().attempt);
+        fs::remove_file(request.inbox_path(&paths)).unwrap();
+        source.poll_restore_confirmations(&mut RestoreProgress::default()).unwrap();
+        let delivered: crate::playlist::collections::trash::QueuedRestoreRequest =
+            serde_json::from_slice(&fs::read(request.inbox_path(&paths)).unwrap()).unwrap();
+        assert_eq!(delivered, request);
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        let live = target.snapshot().clone();
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        assert_eq!(progress.history_changed_playlists, vec![deleted]);
+        assert_eq!(target.active_playlist_id(), Some(active));
+        assert!(target.playlist_index(deleted).is_some());
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        assert_eq!(progress.finished, 1);
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Committed { redo: true })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(source.trash_records().unwrap().is_empty());
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        // A second Undo uses the new receipt, then closed collections still
+        // use the existing direct Redo path.
+        assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+        assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(source.poll_remote_replay_transport().unwrap());
+        assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Committed { redo: false })
+        ));
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        drop(target);
+        assert!(!source.replay_remote_restore_auto_at(&root, true).unwrap());
+        assert!(source.trash_records().unwrap().is_empty());
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert!(target.playlist_index(deleted).is_some());
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_remote_restore_active_idle_workspace() {
+        use crate::playlist::collections::trash::QueuedRestoreTarget;
+        let root = std::env::temp_dir().join(format!("mavplayer-restore-active-whole-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.create("Deleted".into());
+        source.capture(snapshot("film.mp4", 12.0), true, true);
+        source.flush().unwrap();
+        let deleted = source.active_playlist_id().unwrap();
+        assert!(source.delete_active().unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let first = target.active_playlist_id().unwrap();
+        target.create("Neighbour".into());
+        target.flush().unwrap();
+        let fallback = target.active_playlist_id().unwrap();
+        assert_ne!(first, fallback);
+        assert!(matches!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Playlist { name: None },
+                )
+                .unwrap(),
+            RestoreOutcome::Queued(_)
+        ));
+        let sequence = source.collection_history_sequence(false);
+        let mut progress = RestoreProgress::default();
+        let live = target.snapshot().clone();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        assert!(source.trash_records().unwrap().is_empty());
+        assert!(target.switch(target.playlist_index(deleted).unwrap()));
+        target.flush().unwrap();
+        // A cursor saved after Restore is not a content edit.
+        let mut live = target.snapshot().clone();
+        live.position = Some(25.0);
+        target.capture(live.clone(), true, true);
+        target.flush().unwrap();
+        let mut draft = live.clone();
+        draft.custom_titles.insert(0, "Unsaved title".into());
+        for (workspace, idle) in [(&live, false), (&draft, true)] {
+            assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+            target.poll_replays_with_playback(Some(workspace), idle).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(target.active_playlist_id(), Some(deleted));
+            assert!(source.trash_records().unwrap().is_empty());
+        }
+        for cycle in 0..2 {
+            let mut live = target.snapshot().clone();
+            assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+            assert!(target.poll_replays_with_playback(Some(&live), true).unwrap().0);
+            assert!(source.poll_remote_replay_transport().unwrap());
+            assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+            let revision = target.slots[target.active].stored.as_ref().unwrap().manifest.revision;
+            live.position = Some(40.0 + f64::from(cycle));
+            target.capture(live.clone(), true, true);
+            target.flush().unwrap();
+            assert_eq!(target.slots[target.active].stored.as_ref().unwrap().manifest.revision, revision);
+            // Playback started after the claim: keep both sides intact.
+            assert!(target.poll_replays_with_playback(Some(&live), false).unwrap().0);
+            assert_eq!(target.active_playlist_id(), Some(deleted));
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            let expected_active = if cycle == 0 {
+                fallback
+            } else {
+                // Switching to an unrelated playlist is not a membership edit.
+                assert!(target.switch(target.playlist_index(first).unwrap()));
+                target.flush().unwrap();
+                live = target.snapshot().clone();
+                first
+            };
+            target.poll_replays_with_playback(Some(&live), cycle == 0).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert_eq!(target.active_playlist_id(), Some(expected_active));
+            assert!(target.playlist_index(deleted).is_none());
+            assert_eq!(
+                Library::read_collection(&CollectionPaths::new(&root), destination).unwrap().active_playlist,
+                Some(expected_active)
+            );
+            assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+            assert!(source.replay_remote_restore_auto_at(&root, true).unwrap());
+            let other = target.snapshot().clone();
+            let mut progress = RestoreProgress::default();
+            target.poll_queued_restores(&other, &mut progress).unwrap();
+            target.poll_restore_confirmations(&mut progress).unwrap();
+            source.poll_restore_confirmations(&mut progress).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(target.active_playlist_id(), Some(expected_active));
+            assert!(source.trash_records().unwrap().is_empty());
+            target.poll_restore_confirmations(&mut progress).unwrap();
+            assert!(target.switch(target.playlist_index(deleted).unwrap()));
+            target.flush().unwrap();
+        }
+        // The remembered active playlist of a closed collection is idle.
+        // Direct compensation must also replace that selection atomically.
+        drop(target);
+        assert!(!source.replay_remote_restore_auto_at(&root, false).unwrap());
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.active_playlist_id(), Some(fallback));
+        assert!(target.playlist_index(deleted).is_none());
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        drop(target);
+        assert!(!source.replay_remote_restore_auto_at(&root, true).unwrap());
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.active_playlist_id(), Some(fallback));
+        assert!(target.playlist_index(deleted).is_some());
+        assert!(source.trash_records().unwrap().is_empty());
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_remote_restore_redo_partial_automatic_dispatch() {
+        use crate::playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
+        let root = std::env::temp_dir().join(format!("mavplayer-restore-redo-partial-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.set_autosave(true);
+        let mut before = snapshot("first.mp4", 10.0);
+        for name in ["second.mp4", "third.mp4"] {
+            before.sources.push(MediaSource::File(root.join(name)));
+            before.ids.push(PlaylistItemId::new());
+        }
+        let ids = before.ids.clone();
+        source.capture(before.clone(), true, true);
+        source.flush().unwrap();
+        assert!(source.trash_delete_items(before, &ids).unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        target.create("Unrelated".into());
+        let unrelated = snapshot("unrelated.mp4", 0.0);
+        target.capture(unrelated.clone(), true, true);
+        target.flush().unwrap();
+        let active = target.active_playlist_id().unwrap();
+        assert!(matches!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Items { playlist, selected: vec![ids[2], ids[0]] },
+                )
+                .unwrap(),
+            RestoreOutcome::Queued(_)
+        ));
+        let sequence = source.collection_history_sequence(false);
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&unrelated, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        assert_eq!(target.playlist_browse_snapshot(playlist).unwrap().ids, vec![ids[0], ids[2]]);
+        assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+        assert!(target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(source.poll_remote_replay_transport().unwrap());
+        assert!(!target.poll_playlist_copy_replays(None).unwrap().0);
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Committed { redo: false })
+        ));
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert!(target.playlist_browse_snapshot(playlist).unwrap().ids.is_empty());
+
+        // An active destination with unsaved changes must still be rejected.
+        assert!(target.switch(target.playlist_index(playlist).unwrap()));
+        target.flush().unwrap();
+        assert!(source.replay_remote_restore_auto_at(&root, true).unwrap());
+        let rejected = source.pending_restore_redo_request().unwrap().unwrap();
+        let live = snapshot("unsaved.mp4", 0.0);
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&live, &mut progress).unwrap();
+        assert_eq!(progress.received, 0);
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        assert_eq!(progress.rejected, 1);
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Rejected { redo: true, .. })
+        ));
+        assert_eq!(source.collection_history_sequence(true), sequence);
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert!(target.playlist_browse_snapshot(playlist).unwrap().ids.is_empty());
+        target.poll_restore_confirmations(&mut progress).unwrap();
+
+        // The rejected attempt does not consume history; a new request can
+        // succeed against the unchanged saved destination, preserving the subset.
+        assert!(target.switch(target.playlist_index(active).unwrap()));
+        target.flush().unwrap();
+        assert!(source.replay_remote_restore_auto_at(&root, true).unwrap());
+        let request = source.pending_restore_redo_request().unwrap().unwrap();
+        assert_ne!(request.operation, rejected.operation);
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&unrelated, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        assert_eq!(progress.history_changed_playlists, vec![playlist]);
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        // Reopening the target after a durable receipt but before confirmation
+        // must not apply the restored items a second time.
+        drop(target);
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        assert!(matches!(
+            source.poll_remote_history_completion().unwrap(),
+            Some(RemoteHistoryCompletion::Committed { redo: true })
+        ));
+        assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(!source.has_pending_remote_history());
+        assert_eq!(target.playlist_browse_snapshot(playlist).unwrap().ids, vec![ids[0], ids[2]]);
+        assert_eq!(target.active_playlist_id(), Some(active));
+        assert_eq!(target.snapshot(), &unrelated);
+        let remaining = source.trash_records().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, record.id);
+        let TrashContent::Items { removed, .. } = &remaining[0].content else { panic!("Expected item deletion") };
+        assert_eq!(removed, &vec![ids[1]]);
+        target.poll_queued_restores(&unrelated, &mut RestoreProgress::default()).unwrap();
+        assert!(source.poll_remote_history_completion().unwrap().is_none());
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_remote_restore_active_workspace_preserves_playback() {
+        use crate::playlist::collections::trash::{QueuedRestoreTarget, TrashContent};
+        let root = std::env::temp_dir().join(format!("mavplayer-active-restore-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        source.set_autosave(true);
+        let mut before = snapshot("first.mp4", 10.0);
+        for name in ["second.mp4", "third.mp4"] {
+            let item = snapshot(name, 0.0);
+            before.sources.extend(item.sources);
+            before.ids.extend(item.ids);
+        }
+        before.custom_titles.insert(2, "Restored title".into());
+        let ids = before.ids.clone();
+        source.capture(before.clone(), true, true);
+        source.flush().unwrap();
+        assert!(source.trash_delete_items(before, &ids).unwrap());
+        let record = source.trash_records().unwrap().remove(0);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let playlist = target.active_playlist_id().unwrap();
+        let existing = snapshot("existing.mp4", 20.0);
+        target.capture(existing.clone(), true, true);
+        target.flush().unwrap();
+        assert!(matches!(
+            source
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Items { playlist, selected: vec![ids[2], ids[0]] },
+                )
+                .unwrap(),
+            RestoreOutcome::Queued(_)
+        ));
+        let sequence = source.collection_history_sequence(false);
+        let mut progress = RestoreProgress::default();
+        target.poll_queued_restores(&existing, &mut progress).unwrap();
+        assert_eq!(progress.received, 1);
+        assert_eq!(progress.active_added.len(), 2);
+        target.poll_restore_confirmations(&mut progress).unwrap();
+        source.poll_restore_confirmations(&mut progress).unwrap();
+        let expected = vec![existing.ids[0], ids[0], ids[2]];
+        assert_eq!(target.snapshot().ids, expected);
+        let remaining = source.trash_records().unwrap();
+        assert_eq!(remaining.len(), 1);
+        let TrashContent::Items { removed, .. } = &remaining[0].content else { panic!("Expected item deletion") };
+        assert_eq!(removed, &vec![ids[1]]);
+
+        // Neither the current restored item nor a conflicting live draft may
+        // be removed. Rejection must occur before source Trash is changed.
+        let mut current = target.snapshot().clone();
+        current.current = Some(1);
+        let mut draft = target.snapshot().clone();
+        draft.custom_titles.insert(0, "Unsaved title".into());
+        for live in [&current, &draft] {
+            assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+            target.poll_playlist_copy_replays(Some(live)).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Rejected { redo: false, .. })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(source.trash_records().unwrap(), remaining);
+            assert_eq!(target.snapshot().ids, expected);
+        }
+
+        for cycle in 0..2 {
+            assert!(source.replay_remote_restore_auto_at(&root, false).unwrap());
+            let live = target.snapshot().clone();
+            assert!(target.poll_playlist_copy_replays(Some(&live)).unwrap().0);
+            let revision = target.slots[target.active].stored.as_ref().unwrap().manifest.revision;
+            assert!(source.poll_remote_replay_transport().unwrap());
+            assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+
+            // The plan is already durable. A newer playback cursor must not
+            // change its saved revision, and removal must wait if unsafe.
+            let mut live = target.snapshot().clone();
+            live.current = Some(1);
+            live.position = Some(5.0);
+            target.capture(live.clone(), true, true);
+            target.flush().unwrap();
+            assert_eq!(target.slots[target.active].stored.as_ref().unwrap().manifest.revision, revision);
+            assert!(target.poll_playlist_copy_replays(Some(&live)).unwrap().0);
+            assert_eq!(target.snapshot().ids, expected);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+
+            live.current = Some(0);
+            live.position = Some(40.0 + f64::from(cycle));
+            target.capture(live.clone(), true, true);
+            target.flush().unwrap();
+            target.poll_playlist_copy_replays(Some(&live)).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: false })
+            ));
+            assert_eq!(source.collection_history_sequence(true), sequence);
+            assert_eq!(target.active_playlist_id(), Some(playlist));
+            assert_eq!(target.snapshot().ids, existing.ids);
+            assert_eq!(target.snapshot().current, Some(0));
+            assert_eq!(target.snapshot().position, live.position);
+            assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+
+            assert!(source.replay_remote_restore_auto_at(&root, true).unwrap());
+            let mut live = target.snapshot().clone();
+            live.position = Some(60.0 + f64::from(cycle));
+            let mut progress = RestoreProgress::default();
+            target.poll_queued_restores(&live, &mut progress).unwrap();
+            assert_eq!(progress.received, 1);
+            assert_eq!(progress.active_added.len(), 2);
+            assert!(progress.active_reconciled);
+            assert_eq!(progress.history_changed_playlists, vec![playlist]);
+            assert!(source.poll_remote_history_completion().unwrap().is_none());
+            target.poll_restore_confirmations(&mut progress).unwrap();
+            source.poll_restore_confirmations(&mut progress).unwrap();
+            assert!(matches!(
+                source.poll_remote_history_completion().unwrap(),
+                Some(RemoteHistoryCompletion::Committed { redo: true })
+            ));
+            assert_eq!(source.collection_history_sequence(false), sequence);
+            assert_eq!(source.trash_records().unwrap(), remaining);
+            assert_eq!(target.snapshot().ids, expected);
+            assert_eq!(target.snapshot().current, Some(0));
+            assert_eq!(target.snapshot().position, live.position);
+            assert_eq!(target.snapshot().custom_titles.get(&2).map(String::as_str), Some("Restored title"));
+            target.poll_restore_confirmations(&mut progress).unwrap();
+        }
+
+        // Playback cursor saving resumes after completion. A remembered active
+        // playlist in an exclusively opened collection is not live playback.
+        let final_snapshot = target.snapshot().clone();
+        target.capture(final_snapshot.clone(), true, true);
+        target.flush().unwrap();
+        assert_eq!(target.slots[target.active].saved, final_snapshot);
+        drop(target);
+        assert!(!source.replay_remote_restore_auto_at(&root, false).unwrap());
+        assert_eq!(source.trash_records().unwrap(), vec![record.clone()]);
+        assert!(!source.replay_remote_restore_auto_at(&root, true).unwrap());
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.snapshot().ids, expected);
+        assert_eq!(target.snapshot().position, final_snapshot.position);
+        assert_eq!(source.trash_records().unwrap(), remaining);
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trash_queued_restore_history_completed_replays() {
         use crate::playlist::collections::trash::QueuedRestoreTarget;
         let root = std::env::temp_dir().join(format!("mavplayer-completed-restore-{}", uuid::Uuid::new_v4()));
@@ -11138,8 +15282,25 @@ mod tests {
         target.poll_restore_confirmations(&mut progress).unwrap();
         source.poll_restore_confirmations(&mut progress).unwrap();
         assert!(source.trash_records().unwrap().is_empty());
-        assert!(source.replay_remote_restore_at(&root, false).is_err());
+        let err = source.replay_remote_restore_at(&root, false).unwrap_err();
+        assert!(
+            err.get_ref()
+                .and_then(|cause| cause.downcast_ref::<CollectionAlreadyOpen>())
+                .is_some_and(|busy| busy.id == destination)
+        );
         assert_eq!(source.collection_history_sequence(false), sequence);
+        assert!(source.collection_history_sequence(true).is_none());
+        let Some(CollectionHistoryAction::RemoteRestore { receipt, .. }) =
+            source.collection_history_undo.back().map(|entry| &entry.action)
+        else {
+            panic!("Completed restore must be promoted while the destination is open");
+        };
+        let promoted: CrossRestoreResult = serde_json::from_slice(receipt).unwrap();
+        assert_eq!(promoted.original, record);
+        assert_eq!(promoted.destination, destination);
+        assert_eq!(promoted.after.id, deleted);
+        assert_eq!(target.playlist_index(deleted), Some(promoted.destination_index));
+        assert!(source.trash_records().unwrap().is_empty());
         drop(target);
         for _ in 0..3 {
             source.replay_remote_restore_at(&root, false).unwrap();

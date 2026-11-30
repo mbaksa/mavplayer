@@ -217,7 +217,14 @@ pub(crate) enum TrashState {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum RestoreIntent {
-    Selected { before: PlaylistManifest, after: PlaylistManifest, record: TrashRecord, selected: Vec<PlaylistItemId> },
+    Selected {
+        before: PlaylistManifest,
+        after: PlaylistManifest,
+        record: TrashRecord,
+        selected: Vec<PlaylistItemId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<super::replay::ReplayRequest>,
+    },
     Legacy(PlaylistManifest, PlaylistManifest),
 }
 
@@ -337,9 +344,26 @@ pub(crate) struct QueuedRestoreRequest {
     pub record: TrashRecord,
     pub destination: CollectionId,
     pub target: QueuedRestoreTarget,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_redo: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl QueuedRestoreRequest {
+    pub(crate) fn history_redo(
+        operation: Uuid,
+        record: TrashRecord,
+        destination: CollectionId,
+        target: QueuedRestoreTarget,
+    ) -> io::Result<Self> {
+        let request = Self { version: VERSION, operation, record, destination, target, history_redo: true };
+        request.validate()?;
+        Ok(request)
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         self.record.validate()?;
         if self.version != VERSION
@@ -1337,15 +1361,17 @@ impl RestoreCompensationIntent {
             };
             before.validate().map_err(io::Error::other)?;
             after.validate().map_err(io::Error::other)?;
-            let mut expected = before.clone();
-            expected.playlist_order.retain(|id| *id != self.before.id);
+            let expected = restore_membership_after(before, self.before.id)?;
             let mut restored = original.clone();
             restored.name = self.before.name.clone();
             restored.revision = self.before.revision;
+            // Playback position is not a content edit. The original source
+            // record remains unchanged; the plan pins the actual target pair.
+            restored.current = self.before.current;
+            restored.position = self.before.position;
             if self.destination == self.original.collection
                 || before.id != self.destination
                 || !before.playlist_order.contains(&self.before.id)
-                || before.active_playlist == Some(self.before.id)
                 || expected != *after
                 || !self.selected.is_empty()
                 || self.before != self.after
@@ -1476,6 +1502,218 @@ impl RestoreCompensationIntent {
     }
 }
 
+// Preserve the selected playlist unless it is being removed. In that case
+// choose the next neighbour, or the preceding one at the end of the list.
+fn restore_membership_after(
+    before: &super::CollectionManifest,
+    playlist: PlaylistId,
+) -> io::Result<super::CollectionManifest> {
+    let index = before
+        .playlist_order
+        .iter()
+        .position(|id| *id == playlist)
+        .ok_or_else(|| io::Error::other("The restored playlist no longer exists"))?;
+    if before.playlist_order.len() <= 1 {
+        return Err(io::Error::other("It is the last playlist in the destination collection"));
+    }
+    let mut after = before.clone();
+    after.playlist_order.remove(index);
+    if before.active_playlist == Some(playlist) {
+        after.active_playlist = Some(after.playlist_order[index.min(after.playlist_order.len() - 1)]);
+    }
+    after.validate().map_err(io::Error::other)?;
+    Ok(after)
+}
+
+// A change of selected playlist is navigation, not a membership edit.
+fn same_restore_membership(a: &super::CollectionManifest, b: &super::CollectionManifest) -> bool {
+    let mut expected = b.clone();
+    expected.active_playlist = a.active_playlist;
+    *a == expected
+}
+
+/// Destination-owned half of remote Restore Undo. Unlike the direct
+/// compensation journal, this plan never writes to the source collection.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemoteRestoreUndoPlan {
+    intent: RestoreCompensationIntent,
+    // Exact bytes are needed to distinguish a partially removed orphan pair
+    // from a changed playlist when membership removal has already committed.
+    whole_pair: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl RemoteRestoreUndoPlan {
+    pub(crate) fn prepare(
+        paths: &CollectionPaths,
+        request: &super::replay::ReplayRequest,
+        collection: &super::CollectionManifest,
+        live: &PlaylistManifest,
+    ) -> io::Result<Self> {
+        let result: crate::playlist::session::CrossRestoreResult = serde_json::from_slice(&request.payload)?;
+        let next = result.plan_destination_removal(live)?;
+        let (membership, whole_pair) = if next.is_none() {
+            let after = restore_membership_after(collection, live.id)?;
+            let json = fs::read(paths.playlist_manifest(collection.id, live.id))?;
+            let m3u = fs::read(paths.playlist_m3u8(collection.id, live.id))?;
+            (Some((collection.clone(), after)), Some((json, m3u)))
+        } else {
+            (None, None)
+        };
+        let plan = Self {
+            intent: RestoreCompensationIntent {
+                original: result.original,
+                selected: result.selected,
+                destination: collection.id,
+                before: live.clone(),
+                after: next.unwrap_or_else(|| live.clone()),
+                membership,
+            },
+            whole_pair,
+        };
+        plan.validate_request(request)?;
+        Ok(plan)
+    }
+
+    pub(crate) fn validate_request(&self, request: &super::replay::ReplayRequest) -> io::Result<()> {
+        use super::replay::ReplayKind;
+        self.intent.validate()?;
+        let result: crate::playlist::session::CrossRestoreResult = serde_json::from_slice(&request.payload)?;
+        let next = result.plan_destination_removal(&self.intent.before)?;
+        if request.kind != ReplayKind::Restore
+            || request.redo
+            || result.original.collection != request.source
+            || result.destination != request.destination
+            || result.after.id != request.playlist
+            || self.intent.original != result.original
+            || self.intent.selected != result.selected
+            || self.intent.destination != request.destination
+            || next.as_ref().unwrap_or(&self.intent.before) != &self.intent.after
+            || next.is_none() != self.intent.membership.is_some()
+            || next.is_none() != self.whole_pair.is_some()
+        {
+            return Err(io::Error::other("Invalid Restore Undo destination plan"));
+        }
+        if let Some((json, _)) = &self.whole_pair {
+            if serde_json::from_slice::<PlaylistManifest>(json)? != self.intent.before {
+                return Err(io::Error::other("Invalid saved Restore Undo playlist pair"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn membership(&self) -> Option<&(super::CollectionManifest, super::CollectionManifest)> {
+        self.intent.membership.as_ref()
+    }
+
+    /// Destination owner only. The caller must reconcile its live workspace
+    /// after a successful write, or reopen after an interrupted write.
+    /// A matching source ready marker AND the actual restored record are
+    /// required before removing any destination reference.
+    pub(crate) fn finish_destination(
+        &self,
+        paths: &CollectionPaths,
+        request: &super::replay::ReplayRequest,
+    ) -> io::Result<Option<super::storage::LoadedPlaylist>> {
+        self.validate_request(request)?;
+        if !request.execution_started(paths)?
+            || !request.restore_source_ready(paths)?
+            || request.destination_outcome(paths)?.is_some()
+        {
+            return Err(io::Error::other("Restore Undo source preparation is unavailable"));
+        }
+        let original = &self.intent.original;
+        let trash = TrashStore::new(paths, request.source);
+        if trash.read(original.id, TrashState::Committed)? != *original {
+            return Err(io::Error::other("The prepared Recycle Bin entry changed"));
+        }
+        let collection: super::CollectionManifest =
+            serde_json::from_slice(&fs::read(paths.collection_manifest(request.destination))?)?;
+        collection.validate().map_err(io::Error::other)?;
+        if collection.id != request.destination {
+            return Err(io::Error::other("The destination collection changed"));
+        }
+        let store = PlaylistStore::new(paths, request.destination, request.playlist);
+        if let Some((before, after)) = &self.intent.membership {
+            // The retained original pair must still be usable for a later
+            // local Restore of the source Recycle Bin entry.
+            let source: super::CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(request.source))?)?;
+            let retained = PlaylistStore::new(paths, request.source, original.playlist().id).load()?;
+            if source.id != request.source
+                || source.playlist_order.contains(&original.playlist().id)
+                || retained.externally_edited
+                || retained.manifest != *original.playlist()
+            {
+                return Err(io::Error::other("The original deleted playlist changed"));
+            }
+            let is_before = same_restore_membership(&collection, before);
+            let is_after = same_restore_membership(&collection, after);
+            if !is_before && !is_after {
+                return Err(io::Error::other("The destination collection changed during Restore Undo"));
+            }
+            let json_path = paths.playlist_manifest(request.destination, request.playlist);
+            let m3u_path = paths.playlist_m3u8(request.destination, request.playlist);
+            if json_path.with_extension("pending.json").try_exists()? {
+                return Err(io::Error::other("The restored playlist has a pending write"));
+            }
+            let (json, m3u) = self.whole_pair.as_ref().unwrap();
+            // Check both files before removing either. Missing files are
+            // acceptable only after exact membership removal has committed.
+            for (path, expected) in [(&json_path, json), (&m3u_path, m3u)] {
+                match fs::read(path) {
+                    Ok(bytes) if bytes == *expected => (),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && is_after => (),
+                    Ok(_) => return Err(io::Error::other("The restored playlist pair changed")),
+                    Err(err) => return Err(err),
+                }
+            }
+            if is_before {
+                let live = store.load()?;
+                if live.externally_edited || live.manifest != self.intent.before {
+                    return Err(io::Error::other("The restored playlist changed"));
+                }
+                // Selection may have changed since the durable plan was
+                // prepared. Derive the replacement from today's membership,
+                // while keeping the planned order and exact pair checks.
+                let next = restore_membership_after(&collection, request.playlist)?;
+                write_atomic(&paths.collection_manifest(request.destination), &serde_json::to_vec_pretty(&next)?)?;
+            }
+            // Also sync on the recovery path, where a rename may have
+            // succeeded before its original directory sync returned.
+            sync_directory(&paths.collection_dir(request.destination))?;
+            for path in [&json_path, &m3u_path] {
+                match fs::remove_file(path) {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                    Err(err) => return Err(err),
+                }
+            }
+            sync_directory(&paths.playlists_dir(request.destination))?;
+            return Ok(None);
+        }
+        // Item compensation may target an active playlist. The owning
+        // Library has already checked its actual live cursor and draft.
+        if !collection.playlist_order.contains(&request.playlist) {
+            return Err(io::Error::other("The destination playlist no longer exists"));
+        }
+        // Recovery of a partially written pair is performed by collection
+        // open. Never overwrite an unknown manifest or replay another edit.
+        let mut live = store.load()?;
+        if live.externally_edited || (live.manifest != self.intent.before && live.manifest != self.intent.after) {
+            return Err(io::Error::other("The destination playlist changed during Restore Undo"));
+        }
+        if live.manifest != self.intent.after {
+            live.manifest = self.intent.after.clone();
+            store.save(&mut live)?;
+            if live.manifest != self.intent.after {
+                return Err(io::Error::other("Unexpected Restore Undo playlist revision"));
+            }
+        }
+        sync_directory(&paths.playlists_dir(request.destination))?;
+        Ok(Some(live))
+    }
+}
+
 fn restore_compensation_lock(paths: &CollectionPaths) -> io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -1540,8 +1778,7 @@ pub(crate) fn compensate_playlist_restore(
         }
     }
     let before: super::CollectionManifest = serde_json::from_slice(&fs::read(paths.collection_manifest(destination))?)?;
-    let mut after = before.clone();
-    after.playlist_order.retain(|id| *id != live.id);
+    let after = restore_membership_after(&before, live.id)?;
     let intent = RestoreCompensationIntent {
         original: original.clone(),
         selected: Vec::new(),
@@ -1668,6 +1905,65 @@ impl TrashStore {
             return Err(io::Error::other("The original Recycle Bin entry has changed"));
         }
         Ok(())
+    }
+
+    /// Source owner only. Restore the original deletion after the destination
+    /// has claimed the request, without modifying the destination playlist.
+    /// A durable ready marker is published only after the record is durable.
+    pub(crate) fn reinstate_remote_restore_source(&self, request: &super::replay::ReplayRequest) -> io::Result<()> {
+        use super::replay::ReplayKind;
+        let result: crate::playlist::session::CrossRestoreResult = serde_json::from_slice(&request.payload)?;
+        if request.kind != ReplayKind::Restore
+            || request.redo
+            || request.source != self.collection
+            || result.original.collection != self.collection
+            || result.destination != request.destination
+            || result.after.id != request.playlist
+            || !request.execution_started(&self.paths)?
+            || request.destination_outcome(&self.paths)?.is_some()
+        {
+            return Err(io::Error::other("Invalid Restore Undo source request"));
+        }
+        let plan = request
+            .restore_destination_plan(&self.paths)?
+            .ok_or_else(|| io::Error::other("Missing Restore Undo destination plan"))?;
+        plan.validate_request(request)?;
+        let original = &result.original;
+        original.validate()?;
+        self.ensure_no_cross_restore(original.id)?;
+        if self.path(original.id, TrashState::Prepared).try_exists()?
+            || self.restore_path(original.id).try_exists()?
+            || self.playlist_restore_path(original.id).try_exists()?
+        {
+            return Err(io::Error::other("A deletion is still pending"));
+        }
+        if matches!(&original.content, TrashContent::Playlist { .. }) {
+            let collection: super::CollectionManifest =
+                serde_json::from_slice(&fs::read(self.paths.collection_manifest(self.collection))?)?;
+            let retained = PlaylistStore::new(&self.paths, self.collection, original.playlist().id).load()?;
+            if collection.id != self.collection
+                || collection.playlist_order.contains(&original.playlist().id)
+                || retained.externally_edited
+                || retained.manifest != *original.playlist()
+            {
+                return Err(io::Error::other("The original deleted playlist changed"));
+            }
+        }
+        let path = self.path(original.id, TrashState::Committed);
+        let started = request.restore_source_started(&self.paths)?;
+        let already_restored =
+            started && path.try_exists()? && self.read(original.id, TrashState::Committed)? == *original;
+        if !already_restored {
+            if request.restore_source_ready(&self.paths)? {
+                return Err(io::Error::other("The prepared Recycle Bin entry changed"));
+            }
+            self.check_cross_restore_reinstatement(original, &result.selected)?;
+            request.mark_restore_source_started(&self.paths)?;
+            fs::create_dir_all(&self.root)?;
+            sync_directory(self.root.parent().ok_or_else(|| io::Error::other("Missing trash parent"))?)?;
+            write_atomic(&path, &serde_json::to_vec(original)?)?;
+        }
+        request.mark_restore_source_ready(&self.paths)
     }
 
     // Write intent before modifying any live data. Retrying the identical
@@ -1814,6 +2110,19 @@ impl TrashStore {
         destination: CollectionId,
         target: QueuedRestoreTarget,
     ) -> io::Result<Uuid> {
+        self.enqueue_restore_for(paths, record, destination, target, None)
+    }
+
+    /// A history replay uses its reserved operation identity, not an existing
+    /// unrelated restore of the same deletion.
+    pub(crate) fn enqueue_restore_for(
+        &self,
+        paths: &CollectionPaths,
+        record: &TrashRecord,
+        destination: CollectionId,
+        target: QueuedRestoreTarget,
+        attempt: Option<Uuid>,
+    ) -> io::Result<Uuid> {
         self.ensure_no_replay_recovery(record.id, None)?;
         if self.read(record.id, TrashState::Committed)? != *record
             || self.path(record.id, TrashState::Prepared).try_exists()?
@@ -1829,7 +2138,12 @@ impl TrashStore {
             Ok(bytes) => {
                 let existing: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
                 existing.validate()?;
-                if existing.record != *record || existing.destination != destination || existing.target != target {
+                if existing.record != *record
+                    || existing.destination != destination
+                    || existing.target != target
+                    || existing.history_redo != attempt.is_some()
+                    || attempt.is_some_and(|id| existing.operation != id)
+                {
                     return Err(io::Error::other("This deletion already has a different restoration request"));
                 }
                 existing
@@ -1837,10 +2151,11 @@ impl TrashStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let request = QueuedRestoreRequest {
                     version: VERSION,
-                    operation: Uuid::new_v4(),
+                    operation: attempt.unwrap_or_else(Uuid::new_v4),
                     record: record.clone(),
                     destination,
                     target,
+                    history_redo: attempt.is_some(),
                 };
                 request.validate()?;
                 if request.outbox_path(paths) != path {
@@ -1900,21 +2215,42 @@ impl TrashStore {
         paths: &CollectionPaths,
         republish: bool,
     ) -> io::Result<QueuedRestoreCompletion> {
-        let entries = match fs::read_dir(&self.outbox) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(QueuedRestoreCompletion::default()),
-            Err(err) => return Err(err),
+        self.recover_queued_outgoing_for(paths, republish, None)
+    }
+
+    /// While history is reserved, only its own request may change Trash.
+    pub(crate) fn recover_queued_outgoing_for(
+        &self,
+        paths: &CollectionPaths,
+        republish: bool,
+        reserved: Option<&QueuedRestoreRequest>,
+    ) -> io::Result<QueuedRestoreCompletion> {
+        let entries = if let Some(request) = reserved {
+            vec![request.outbox_path(paths)]
+        } else {
+            match fs::read_dir(&self.outbox) {
+                Ok(entries) => entries.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<Vec<_>>>()?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(QueuedRestoreCompletion::default()),
+                Err(err) => return Err(err),
+            }
         };
         let mut completion = QueuedRestoreCompletion::default();
-        for entry in entries {
-            let path = entry?.path();
+        for path in entries {
             if path.extension().is_none_or(|ext| ext != "restore-request") {
                 continue;
             }
-            let request: QueuedRestoreRequest = serde_json::from_slice(&fs::read(&path)?)?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if reserved.is_some() && err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let request: QueuedRestoreRequest = serde_json::from_slice(&bytes)?;
             request.validate()?;
-            if request.record.collection != self.collection || request.outbox_path(paths) != path {
-                return Err(io::Error::other("Invalid source restoration request path"));
+            if request.record.collection != self.collection
+                || request.outbox_path(paths) != path
+                || reserved.is_some_and(|expected| expected != &request)
+            {
+                return Err(io::Error::other("Invalid source restoration request identity or path"));
             }
             let rejection = read_queued_rejection(paths, &request)?;
             let ack = read_queued_ack(paths, &request)?;
@@ -2077,6 +2413,7 @@ impl TrashStore {
         after: &PlaylistManifest,
         selected: &[PlaylistItemId],
     ) -> io::Result<()> {
+        self.ensure_no_replay_recovery(record.id, None)?;
         self.ensure_no_cross_restore(record.id)?;
         if self.read(record.id, TrashState::Committed)? != *record
             || self.path(record.id, TrashState::Prepared).try_exists()?
@@ -2415,7 +2752,20 @@ impl TrashStore {
         after: &PlaylistManifest,
         selected: &[PlaylistItemId],
     ) -> io::Result<()> {
+        self.prepare_selected_restore_for_replay(record, before, after, selected, None)
+    }
+
+    pub(crate) fn prepare_selected_restore_for_replay(
+        &self,
+        record: &TrashRecord,
+        before: &PlaylistManifest,
+        after: &PlaylistManifest,
+        selected: &[PlaylistItemId],
+        replay: Option<&super::replay::ReplayRequest>,
+    ) -> io::Result<()> {
+        self.ensure_no_replay_recovery(record.id, replay.map(|request| request.attempt))?;
         self.ensure_no_cross_restore(record.id)?;
+        self.validate_item_restore_replay(record, before, selected, replay)?;
         if self.read(record.id, TrashState::Committed)? != *record
             || record.restore_selected_into(before, selected)? != *after
         {
@@ -2430,8 +2780,46 @@ impl TrashStore {
             after: after.clone(),
             record: record.clone(),
             selected: selected.to_vec(),
+            replay: replay.cloned(),
         };
         write_atomic(&path, &serde_json::to_vec(&intent)?)
+    }
+
+    fn validate_item_restore_replay(
+        &self,
+        record: &TrashRecord,
+        before: &PlaylistManifest,
+        selected: &[PlaylistItemId],
+        replay: Option<&super::replay::ReplayRequest>,
+    ) -> io::Result<()> {
+        let Some(request) = replay else { return Ok(()) };
+        let (copy, deletion): (super::inbox::ItemCopyResult, Option<Uuid>) = serde_json::from_slice(&request.payload)?;
+        let TrashContent::Items { before: deleted, removed } = &record.content else {
+            return Err(io::Error::other("Invalid remote item restoration record"));
+        };
+        if request.kind != super::replay::ReplayKind::ItemCopy
+            || !request.redo
+            || request.destination != self.collection
+            || copy.destination != self.collection
+            || record.collection != self.collection
+            || request.playlist != before.id
+            || copy.playlist != before.id
+            || deleted.id != before.id
+            || record.is_draft_save()
+            || record.restore_origin.is_some()
+            || deletion != Some(record.id)
+            || selected.is_empty()
+            || selected.len() != removed.len()
+            || selected.len() != copy.entries.len()
+            || copy.entries.iter().map(|(_, entry)| entry.id).collect::<HashSet<_>>().len() != selected.len()
+            || !selected.iter().all(|id| removed.contains(id))
+            || !copy.entries.iter().all(|(_, entry)| selected.contains(&entry.id) && deleted.entries.contains(entry))
+            || !request.execution_started(&self.paths)?
+            || super::inbox::read_item_copy_result(&self.paths, self.collection, copy.playlist, copy.request)? != copy
+        {
+            return Err(io::Error::other("Invalid remote item restoration intent"));
+        }
+        Ok(())
     }
 
     pub fn recover_restore(&self, id: Uuid, live: &PlaylistManifest) -> io::Result<()> {
@@ -2440,7 +2828,8 @@ impl TrashStore {
         let committed = self.path(id, TrashState::Committed);
         let current = if committed.try_exists()? { Some(self.read(id, TrashState::Committed)?) } else { None };
         match intent {
-            RestoreIntent::Selected { before, after, record, selected } => {
+            RestoreIntent::Selected { before, after, record, selected, replay } => {
+                self.validate_item_restore_replay(&record, &before, &selected, replay.as_ref())?;
                 record.validate()?;
                 if record.id != id
                     || record.collection != self.collection
@@ -2462,6 +2851,12 @@ impl TrashStore {
                         return Err(io::Error::other("Trash record changed during restoration"));
                     }
                     sync_directory(&self.root)?;
+                    if let Some(request) = &replay {
+                        request.persist_outcome(
+                            &self.paths,
+                            super::replay::ReplayOutcome::Committed(serde_json::to_vec(&None::<Uuid>)?),
+                        )?;
+                    }
                 } else {
                     return Err(io::Error::other("Could not reconcile an interrupted restoration"));
                 }
@@ -2835,6 +3230,57 @@ mod tests {
         assert_eq!(queued_restore_outcome(&paths, &request).unwrap(), QueuedRestoreOutcome::Cancelled);
         assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
         assert_eq!(store.load().unwrap().manifest, before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_reserved_restore_redo_only_confirms_its_own_request() {
+        let root = std::env::temp_dir().join(format!("mav-reserved-restore-redo-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        let trash = TrashStore::new(&paths, source);
+        let target = PlaylistManifest::new("Target".into());
+        let mut requests = Vec::new();
+        for (history_redo, name) in [(true, "redo.mp4"), (false, "ordinary.mp4")] {
+            let mut original = PlaylistManifest::new(name.into());
+            original.entries.push(PlaylistEntry::new(MediaSource::File(root.join(name))));
+            let selected = vec![original.entries[0].id];
+            let record =
+                TrashRecord::new(source, TrashContent::Items { before: original, removed: selected.clone() }).unwrap();
+            trash.prepare(&record).unwrap();
+            trash.commit(record.id).unwrap();
+            let kind = QueuedRestoreTarget::Items { playlist: target.id, selected };
+            let attempt = history_redo.then(Uuid::new_v4);
+            let operation = trash.enqueue_restore_for(&paths, &record, destination, kind, attempt).unwrap();
+            let bytes = fs::read(trash.queued_restore_path(record.id)).unwrap();
+            let request: QueuedRestoreRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request.operation, operation);
+            assert_eq!(request.history_redo, history_redo);
+            // Legacy ordinary requests have no new field and retain their
+            // original byte representation for publication retries.
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json.get("history_redo").is_some(), history_redo);
+            assert_eq!(serde_json::to_vec(&request).unwrap(), bytes);
+            assert!(reject_queued_restore(&paths, &request).unwrap());
+            requests.push(request);
+        }
+        assert_eq!(
+            trash.recover_queued_outgoing_for(&paths, false, Some(&requests[0])).unwrap(),
+            QueuedRestoreCompletion { rejected: 1, ..Default::default() }
+        );
+        assert_eq!(queued_restore_outcome(&paths, &requests[0]).unwrap(), QueuedRestoreOutcome::Rejected);
+        assert_eq!(queued_restore_outcome(&paths, &requests[1]).unwrap(), QueuedRestoreOutcome::Pending);
+        assert!(trash.has_queued_restore(requests[1].record.id).unwrap());
+        for request in &requests {
+            assert_eq!(trash.read(request.record.id, TrashState::Committed).unwrap(), request.record);
+        }
+        assert_eq!(
+            trash.recover_queued_outgoing(&paths, false).unwrap(),
+            QueuedRestoreCompletion { rejected: 1, ..Default::default() }
+        );
+        assert_eq!(queued_restore_outcome(&paths, &requests[1]).unwrap(), QueuedRestoreOutcome::Rejected);
+        service_queued_confirmations(&paths, destination).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

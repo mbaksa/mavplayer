@@ -169,6 +169,94 @@ impl ReplayRequest {
         Ok(true)
     }
 
+    /// Source-side preparation is independent of the destination claim.
+    /// A started marker permits recovery of a write whose result was not yet
+    /// published; a ready marker proves the source has reinstated the record.
+    pub(crate) fn restore_source_started(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        self.restore_source_marker(paths, "history-restore-started")
+    }
+
+    pub(crate) fn restore_source_ready(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        self.restore_source_marker(paths, "history-restore-ready")
+    }
+
+    fn restore_source_marker(&self, paths: &CollectionPaths, extension: &str) -> io::Result<bool> {
+        self.verify_intent(paths)?;
+        if self.kind != ReplayKind::Restore || self.redo {
+            return Err(invalid("Invalid Restore Undo request"));
+        }
+        match read_optional(&self.message_path(paths, false).with_extension(extension))? {
+            None => Ok(false),
+            Some(bytes) if bytes == serde_json::to_vec(self)? => Ok(true),
+            Some(_) => Err(invalid("Restore Undo source marker does not match request")),
+        }
+    }
+
+    pub(crate) fn mark_restore_source_started(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.restore_source_started(paths)?;
+        if !self.execution_started(paths)? || self.destination_outcome(paths)?.is_some() {
+            return Err(invalid("Restore Undo has no outstanding destination claim"));
+        }
+        persist(
+            &paths.collection_dir(self.source),
+            &self.message_path(paths, false).with_extension("history-restore-started"),
+            &serde_json::to_vec(self)?,
+        )
+    }
+
+    pub(crate) fn mark_restore_source_ready(&self, paths: &CollectionPaths) -> io::Result<()> {
+        if !self.restore_source_started(paths)?
+            || !self.execution_started(paths)?
+            || self.destination_outcome(paths)?.is_some()
+        {
+            return Err(invalid("Restore Undo source preparation is unavailable"));
+        }
+        persist(
+            &paths.collection_dir(self.source),
+            &self.message_path(paths, false).with_extension("history-restore-ready"),
+            &serde_json::to_vec(self)?,
+        )
+    }
+
+    /// Destination owner: persist the exact removal plan before allowing
+    /// the source to reinstate its trash record. This plan is immutable.
+    pub(crate) fn persist_restore_destination_plan(
+        &self,
+        paths: &CollectionPaths,
+        plan: &super::trash::RemoteRestoreUndoPlan,
+    ) -> io::Result<()> {
+        self.verify_intent(paths)?;
+        if self.kind != ReplayKind::Restore
+            || self.redo
+            || self.execution_started(paths)?
+            || self.destination_outcome(paths)?.is_some()
+        {
+            return Err(invalid("Restore Undo destination plan cannot be changed"));
+        }
+        persist(
+            &paths.collection_dir(self.destination),
+            &self.message_path(paths, true).with_extension("history-restore-plan"),
+            &serde_json::to_vec(&(self, plan))?,
+        )
+    }
+
+    pub(crate) fn restore_destination_plan(
+        &self,
+        paths: &CollectionPaths,
+    ) -> io::Result<Option<super::trash::RemoteRestoreUndoPlan>> {
+        self.verify_intent(paths)?;
+        if self.kind != ReplayKind::Restore || self.redo {
+            return Err(invalid("Invalid Restore Undo destination plan request"));
+        }
+        let path = self.message_path(paths, true).with_extension("history-restore-plan");
+        let Some(bytes) = read_optional(&path)? else { return Ok(None) };
+        let (request, plan): (Self, super::trash::RemoteRestoreUndoPlan) = serde_json::from_slice(&bytes)?;
+        if request != *self {
+            return Err(invalid("Restore Undo destination plan does not match request"));
+        }
+        Ok(Some(plan))
+    }
+
     fn read_receipt(&self, path: &Path) -> io::Result<Option<ReplayOutcome>> {
         let Some(bytes) = read_optional(path)? else { return Ok(None) };
         let receipt: Receipt = serde_json::from_slice(&bytes)?;
@@ -276,7 +364,7 @@ pub(crate) fn requests(
     Ok(result)
 }
 
-/// Protect the exact trash records needed by unresolved whole-copy replays.
+/// Protect the exact trash records needed by unresolved playlist and item copy replays.
 /// The destination owner calls this before destructive trash operations.
 pub(crate) fn protected_copy_deletions(
     paths: &CollectionPaths,
@@ -285,18 +373,45 @@ pub(crate) fn protected_copy_deletions(
 ) -> io::Result<std::collections::HashSet<Uuid>> {
     let mut ids = std::collections::HashSet::new();
     for request in requests(paths, collection, true)? {
-        if request.kind != ReplayKind::PlaylistCopy
+        if !matches!(request.kind, ReplayKind::PlaylistCopy | ReplayKind::ItemCopy)
             || except == Some(request.attempt)
             || request.destination_state(paths)? != ReplayState::RecoveryRequired
         {
             continue;
         }
-        let (_, deletion): (super::inbox::CopyResult, Option<Uuid>) = serde_json::from_slice(&request.payload)?;
+        let deletion = match request.kind {
+            ReplayKind::PlaylistCopy => {
+                serde_json::from_slice::<(super::inbox::CopyResult, Option<Uuid>)>(&request.payload)?.1
+            }
+            ReplayKind::ItemCopy => {
+                serde_json::from_slice::<(super::inbox::ItemCopyResult, Option<Uuid>)>(&request.payload)?.1
+            }
+            _ => continue,
+        };
         ids.insert(if request.redo {
             deletion.ok_or_else(|| invalid("Missing remote Redo deletion"))?
         } else {
             request.attempt
         });
+    }
+    // The original deletion (including any remaining subset) belongs to
+    // the source owner. Protect it even before the destination claims Undo.
+    for request in requests(paths, collection, false)? {
+        if request.kind != ReplayKind::Restore
+            || request.redo
+            || except == Some(request.attempt)
+            || request.destination_outcome(paths)?.is_some()
+        {
+            continue;
+        }
+        let result: crate::playlist::session::CrossRestoreResult = serde_json::from_slice(&request.payload)?;
+        if result.original.collection != collection
+            || result.destination != request.destination
+            || result.after.id != request.playlist
+        {
+            return Err(invalid("Invalid Restore Undo source record"));
+        }
+        ids.insert(result.original.id);
     }
     Ok(ids)
 }
