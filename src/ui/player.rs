@@ -254,13 +254,48 @@ pub struct ModalDragOrigin {
     pub limits: (f32, f32, f32, f32),
 }
 
+type ParkedPlaylistHistoryEntry =
+    (playlist::collections::PlaylistId, String, PlaylistSnapshot, playlist::ParkedPlaylistHistory);
+type ParkedPlaylistHistories = VecDeque<ParkedPlaylistHistoryEntry>;
+
+struct ClosedCollectionHistory {
+    collection: playlist::session::ParkedCollectionHistory,
+    playlists: ParkedPlaylistHistories,
+}
+
+impl ClosedCollectionHistory {
+    fn estimated_bytes(&self) -> usize {
+        self.collection.estimated_bytes()
+            + self.playlists.capacity() * std::mem::size_of::<ParkedPlaylistHistoryEntry>()
+            + self
+                .playlists
+                .iter()
+                .map(|(_, name, snapshot, history)| {
+                    name.capacity() + snapshot.history_bytes() + history.estimated_bytes()
+                })
+                .sum::<usize>()
+    }
+
+    fn clear_redo(&mut self) {
+        self.collection.clear_redo();
+        for (_, _, _, history) in &mut self.playlists {
+            history.clear_redo_history();
+        }
+        self.playlists.retain(|(_, _, _, history)| !history.is_empty());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.collection.is_empty() && self.playlists.is_empty()
+    }
+}
+
 pub struct PlayerView {
     pub player: Player,
     pub settings: Settings,
     pub resume: ResumeStore,
     pub playlist: Playlist,
-    parked_playlist_history:
-        VecDeque<(playlist::collections::PlaylistId, String, PlaylistSnapshot, playlist::ParkedPlaylistHistory)>,
+    parked_playlist_history: ParkedPlaylistHistories,
+    closed_collection_history: VecDeque<(playlist::collections::CollectionId, ClosedCollectionHistory)>,
     last_history_edit: u64,
     pub(super) playlist_library: PlaylistLibrary,
     pub(super) playlist_artwork_preview: super::playlist_settings::ArtworkPreviewCache,
@@ -784,6 +819,7 @@ impl PlayerView {
         let mut v = Self {
             playlist: Playlist::new(settings.repeat, settings.shuffle),
             parked_playlist_history: VecDeque::new(),
+            closed_collection_history: VecDeque::new(),
             last_history_edit: 0,
             playlist_library,
             playlist_save_at: Instant::now(),
@@ -4177,6 +4213,7 @@ impl PlayerView {
                     self.osd(format!("Could not close temporary collection: {err}"), cx);
                     return;
                 }
+                self.park_collection_workspace_history();
                 self.playlist_library = next;
                 self.restore_playlist_workspace(window, cx);
             }
@@ -4207,6 +4244,7 @@ impl PlayerView {
                     self.osd(format!("Could not close temporary collection: {err}"), cx);
                     return;
                 }
+                self.park_collection_workspace_history();
                 self.playlist_library = next;
                 self.restore_playlist_workspace(window, cx);
             }
@@ -4628,27 +4666,21 @@ impl PlayerView {
                     autosave,
                     snapshot.clone(),
                 )
-                .map(|result| {
-                    (
-                        result.manifest.id,
-                        result.manifest.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
-                        Some(result),
-                    )
-                })
+                .map(|result| (result, true))
             } else {
-                PlaylistLibrary::open_for_switch(destination).and_then(|mut target| {
-                    let result = target.copy_playlist_with_result(&name, autosave, snapshot.clone())?;
-                    Ok((
-                        result.manifest.id,
-                        result.manifest.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
-                        Some(result),
-                    ))
-                })
+                PlaylistLibrary::copy_or_queue_playlist(
+                    &crate::settings::config_dir(),
+                    destination,
+                    &name,
+                    autosave,
+                    snapshot.clone(),
+                )
             };
             match result {
-                Ok((id, ids, result)) => {
-                    let history =
-                        result.as_ref().map(|result| self.playlist_library.record_remote_copy(result)).transpose();
+                Ok((result, queued)) => {
+                    let id = result.manifest.id;
+                    let ids: Vec<_> = result.manifest.entries.iter().map(|entry| entry.id).collect();
+                    let history = self.playlist_library.record_remote_copy(&result);
                     self.enforce_history_budget();
                     self.copy_inactive_thumbnail_records(source, id, &snapshot, &ids, cx);
                     if let Err(err) = history {
@@ -4737,17 +4769,16 @@ impl PlayerView {
             return;
         }
         let snapshot = self.playlist_snapshot();
-        let result = PlaylistLibrary::open_for_switch(id).and_then(|mut target| {
-            let result = target.copy_playlist_with_result(
-                self.playlist_library.name(),
-                self.playlist_library.autosave(),
-                snapshot,
-            )?;
-            let ids: Vec<_> = result.manifest.entries.iter().map(|entry| entry.id).collect();
-            Ok((result, ids))
-        });
+        let result = PlaylistLibrary::copy_or_queue_playlist(
+            &crate::settings::config_dir(),
+            id,
+            self.playlist_library.name(),
+            self.playlist_library.autosave(),
+            snapshot,
+        );
         match result {
-            Ok((result, ids)) => {
+            Ok((result, queued)) => {
+                let ids: Vec<_> = result.manifest.entries.iter().map(|entry| entry.id).collect();
                 let name = result.manifest.name.clone();
                 let destination = Some(result.manifest.id);
                 let history = self.playlist_library.record_remote_copy(&result);
@@ -4759,11 +4790,12 @@ impl PlayerView {
                     cx,
                 );
                 match history {
+                    Ok(()) if queued => self.osd(format!("Playlist '{name}' queued for copying"), cx),
                     Ok(()) => self.osd(format!("Copied playlist: {name}"), cx),
                     Err(err) => self.osd(format!("Copied playlist '{name}', but could not record Undo - {err}"), cx),
                 }
             }
-            Err(err) => self.osd(format!("Could not confirm playlist copy: {err}"), cx),
+            Err(err) => self.osd(format!("Could not copy playlist - {err}"), cx),
         }
         cx.notify();
     }
@@ -5181,6 +5213,11 @@ impl PlayerView {
         for (owner, _, _, history) in &self.parked_playlist_history {
             history.collect_cache_protection(*owner, &mut protection);
         }
+        for (_, parked) in &self.closed_collection_history {
+            for (owner, _, _, history) in &parked.playlists {
+                history.collect_cache_protection(*owner, &mut protection);
+            }
+        }
         protection
     }
 
@@ -5207,6 +5244,10 @@ impl PlayerView {
             self.parked_playlist_history.iter_mut().map(|(_, _, _, history)| history),
         ) {
             self.parked_playlist_history.retain(|(_, _, _, history)| !history.is_empty());
+            for (_, parked) in &mut self.closed_collection_history {
+                parked.clear_redo();
+            }
+            self.closed_collection_history.retain(|(_, parked)| !parked.is_empty());
         }
     }
 
@@ -5245,6 +5286,12 @@ impl PlayerView {
         self.invalidate_redo_after_new_edit();
         self.prune_unreachable_parked_history();
         let budget = playlist::HISTORY_BUDGET_BYTES;
+        // Closed collections are not executable history owners. Discard their
+        // oldest cached workspace first rather than keeping storage locks or
+        // allowing the cache to grow beyond the existing window budget.
+        while self.estimated_history_bytes() > budget && !self.closed_collection_history.is_empty() {
+            self.closed_collection_history.pop_front();
+        }
         if self.estimated_history_bytes() <= budget {
             return;
         }
@@ -5277,6 +5324,9 @@ impl PlayerView {
         self.playlist
             .history_bytes()
             .saturating_add(self.playlist_library.collection_history_bytes())
+            .saturating_add(
+                self.closed_collection_history.iter().map(|(_, parked)| parked.estimated_bytes()).sum::<usize>(),
+            )
             .saturating_add(
                 parked.capacity()
                     * std::mem::size_of::<(
@@ -5363,9 +5413,35 @@ impl PlayerView {
         }
     }
 
+    fn park_collection_workspace_history(&mut self) {
+        let Some(id) = self.playlist_library.collection_id() else { return };
+        self.enforce_history_budget();
+        self.park_active_playlist_history();
+        self.closed_collection_history.retain(|(owner, _)| *owner != id);
+        if self.parked_playlist_history.is_empty()
+            && !self.playlist_library.has_collection_history(false)
+            && !self.playlist_library.has_collection_history(true)
+        {
+            return;
+        }
+        if let Some(collection) = self.playlist_library.park_collection_history() {
+            let parked =
+                ClosedCollectionHistory { collection, playlists: std::mem::take(&mut self.parked_playlist_history) };
+            if !parked.is_empty() {
+                self.closed_collection_history.push_back((id, parked));
+            }
+        }
+    }
+
     fn restore_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Collection replacement is a history boundary, even if IDs coincide.
         self.parked_playlist_history.clear();
+        if let Some(id) = self.playlist_library.collection_id()
+            && let Some(index) = self.closed_collection_history.iter().position(|(owner, _)| *owner == id)
+            && let Some((_, parked)) = self.closed_collection_history.remove(index)
+            && self.playlist_library.resume_collection_history(parked.collection)
+        {
+            self.parked_playlist_history = parked.playlists;
+        }
         self.restore_playlist_workspace_with_target(None, window, cx);
     }
 

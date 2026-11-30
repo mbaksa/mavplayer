@@ -1502,6 +1502,7 @@ impl Playlist {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn record_whole_restore(&mut self, restore: WholeRestoreHistory) {
         let order = self.item_order();
         self.push_history(ReorderCommand {

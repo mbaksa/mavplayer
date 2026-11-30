@@ -4840,9 +4840,116 @@ fn trash_playlist_groups<'a, 'b>(
     groups
 }
 
-// Trash stores UTC Unix seconds. Display the same timestamp on every platform,
-// including when a collection is opened in another time zone.
+// Trash stores UTC Unix seconds; localize only for display.
 fn trash_deleted_at(seconds: u64) -> String {
+    if seconds >= 253_402_300_800 {
+        return "Unknown date".into();
+    }
+    local_trash_timestamp(seconds).unwrap_or_else(|| trash_deleted_at_utc(seconds))
+}
+
+#[cfg(unix)]
+fn local_trash_timestamp(seconds: u64) -> Option<String> {
+    let timestamp = libc::time_t::try_from(seconds).ok()?;
+    // Use a private locale rather than changing the process-wide C locale.
+    unsafe {
+        let mut local = std::mem::zeroed::<libc::tm>();
+        if libc::localtime_r(&timestamp, &mut local).is_null() {
+            return None;
+        }
+        let locale = libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut());
+        if locale.is_null() {
+            return None;
+        }
+        let mut buffer = [0u8; 256];
+        let len = libc::strftime_l(buffer.as_mut_ptr().cast(), buffer.len(), c"%x %X".as_ptr(), &local, locale);
+        libc::freelocale(locale);
+        if len == 0 {
+            return None;
+        }
+        String::from_utf8(buffer[..len].to_vec()).ok()
+    }
+}
+
+#[cfg(windows)]
+fn local_trash_timestamp(seconds: u64) -> Option<String> {
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(file: *const FileTime, system: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTimeEx(
+            zone: *const std::ffi::c_void,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+        fn GetDateFormatEx(
+            locale: *const u16,
+            flags: u32,
+            date: *const SystemTime,
+            format: *const u16,
+            output: *mut u16,
+            size: i32,
+            calendar: *const u16,
+        ) -> i32;
+        fn GetTimeFormatEx(
+            locale: *const u16,
+            flags: u32,
+            time: *const SystemTime,
+            format: *const u16,
+            output: *mut u16,
+            size: i32,
+        ) -> i32;
+    }
+    let ticks = seconds.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let file = FileTime { low: ticks as u32, high: (ticks >> 32) as u32 };
+    let mut utc = SystemTime::default();
+    let mut local = SystemTime::default();
+    let mut date = [0u16; 128];
+    let mut time = [0u16; 128];
+    let null = std::ptr::null::<u16>();
+    // Null locale/zone selects the user's regional settings and local time zone.
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+        let d = GetDateFormatEx(null, 1, &local, null, date.as_mut_ptr(), date.len() as i32, null);
+        let t = GetTimeFormatEx(null, 0, &local, null, time.as_mut_ptr(), time.len() as i32);
+        if d <= 1 || t <= 1 {
+            return None;
+        }
+        Some(format!(
+            "{} {}",
+            String::from_utf16(&date[..d as usize - 1]).ok()?,
+            String::from_utf16(&time[..t as usize - 1]).ok()?
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_trash_timestamp(_seconds: u64) -> Option<String> {
+    None
+}
+
+// Keep an explicitly labelled UTC fallback when native formatting fails.
+fn trash_deleted_at_utc(seconds: u64) -> String {
     // Limit to four-digit Gregorian years, including corrupted/out-of-range timestamps.
     if seconds >= 253_402_300_800 {
         return "Unknown date".into();
@@ -4864,8 +4971,8 @@ fn trash_deleted_at(seconds: u64) -> String {
 #[cfg(test)]
 mod trash_display_tests {
     use super::{
-        SearchQuery, TrashSelection, trash_deleted_at, trash_entry_matches, trash_playlist_groups,
-        trash_visible_selection,
+        SearchQuery, TrashSelection, trash_deleted_at, trash_deleted_at_utc, trash_entry_matches,
+        trash_playlist_groups, trash_visible_selection,
     };
     use crate::engine::MediaSource;
     use crate::playlist::collections::trash::{TrashContent, TrashRecord};
@@ -4961,11 +5068,21 @@ mod trash_display_tests {
     }
 
     #[test]
-    fn trash_deletion_timestamp_uses_utc() {
-        assert_eq!(trash_deleted_at(0), "1970-01-01 00:00 UTC");
-        assert_eq!(trash_deleted_at(951_782_400), "2000-02-29 00:00 UTC");
-        assert_eq!(trash_deleted_at(1_704_067_199), "2023-12-31 23:59 UTC");
-        assert_eq!(trash_deleted_at(253_402_300_799), "9999-12-31 23:59 UTC");
+    fn trash_deletion_timestamp_utc_fallback() {
+        assert_eq!(trash_deleted_at_utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(trash_deleted_at_utc(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(trash_deleted_at_utc(1_704_067_199), "2023-12-31 23:59 UTC");
+        assert_eq!(trash_deleted_at_utc(253_402_300_799), "9999-12-31 23:59 UTC");
         assert_eq!(trash_deleted_at(u64::MAX), "Unknown date");
+    }
+
+    #[test]
+    fn trash_deletion_timestamp_display_is_valid() {
+        let displayed = trash_deleted_at(1_704_067_199);
+        assert!(!displayed.is_empty());
+        assert_ne!(displayed, "Unknown date");
+        if let Some(local) = super::local_trash_timestamp(1_704_067_199) {
+            assert_eq!(displayed, local);
+        }
     }
 }
