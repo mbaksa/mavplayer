@@ -57,8 +57,8 @@ memmap2 = "0.9"
 # System tray icon (StatusNotifierItem over D-Bus; KDE, and GNOME with the
 # AppIndicator extension). Same zbus and async-io as souvlaki's MPRIS.
 ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }
-# setsid(), dup2() and _exit() for the hand-over to the process that waits in
-# the system tray.
+# Native local date/time formatting; Linux also uses libc for tray and media I/O.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # The window handle the Windows media controls attach to.
