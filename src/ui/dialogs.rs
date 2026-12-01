@@ -31,7 +31,13 @@ pub enum Dialog {
     NewCollection,
     PromoteCollection,
     RenameCollection,
+    CollectionThumbnailQuality,
+    SelectSourceBarcodes(bool),
+    CollectionImportRules(Option<playlist::collections::CollectionId>),
+    PlaylistImportRules(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
+    PlaylistThumbnailQuality(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
     DeleteCollection,
+    SwitchCollectionDrafts(playlist::collections::CollectionId, playlist::collections::CollectionId),
     EditPlaylistItemTitle(u64),
     DuplicatePlaylist,
     DuplicateInactivePlaylist(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
@@ -39,6 +45,7 @@ pub enum Dialog {
     DeleteInactivePlaylist(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
     RecycleBin,
     Transactions(bool),
+    BackgroundTasks,
     ResolveSourceMove(Option<playlist::collections::CollectionId>, uuid::Uuid, bool),
     ResolveDestinationMove(Option<playlist::collections::CollectionId>, uuid::Uuid, bool),
     OpenDisc,
@@ -59,6 +66,8 @@ const SETTINGS_TABS: &[&str] = &[
     "Keyboard Shortcuts",
     "Network & Discs",
     "Advanced",
+    "Import Rules",
+    "Barcode Quality",
 ];
 /// The Preferences category that lists (and edits) every keyboard shortcut.
 pub const SHORTCUTS_TAB: usize = 7;
@@ -93,6 +102,7 @@ impl PlayerView {
         {
             self.menu = None;
         }
+        self.background_cancel_confirmation = false;
         self.dialog = Some(d);
         // Every dialog (and settings tab) opens scrolled to the top.
         self.modal_scroll.set_offset(gpui::Point::default());
@@ -645,7 +655,11 @@ impl PlayerView {
                                     .border_color(t.border)
                                     .child(f),
                             )
-                        }),
+                        })
+                        .when(
+                            self.dialog == Some(Dialog::BackgroundTasks) && self.background_cancel_confirmation,
+                            |d| d.child(self.background_cancel_overlay(cx)),
+                        ),
                 ),
         )
         .with_priority(
@@ -1073,11 +1087,26 @@ impl PlayerView {
         f: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.choice_impl(id, options, current, f, true, cx)
+    }
+
+    fn choice_impl<T: Clone + PartialEq + 'static>(
+        &self,
+        id: &str,
+        options: Vec<(String, T)>,
+        current: T,
+        f: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
+        global: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
         let label = options.iter().find(|(_, v)| *v == current).map(|(l, _)| l.clone()).unwrap_or_else(|| "—".into());
         let f = std::rc::Rc::new(f);
+        let anchor = std::rc::Rc::new(std::cell::Cell::new(gpui::point(px(0.), px(0.))));
+        let click_anchor = anchor.clone();
         div()
             .id(SharedString::from(format!("ch-{id}")))
+            .relative()
             .min_w(px(170.))
             .h(px(30.))
             .px_3()
@@ -1092,20 +1121,28 @@ impl PlayerView {
             .hover(|s| s.bg(t.hover))
             .child(div().flex_1().truncate().text_size(px(13.)).child(label))
             .child(icon(Icon::DropDown, px(12.), t.text_dim))
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            .child(
+                canvas(move |bounds, _, _| anchor.set(super::menu::below(bounds)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let items: Vec<M> = options
                     .iter()
                     .map(|(l, v)| {
                         let (v2, f2) = (v.clone(), f.clone());
                         M::action(l.clone(), move |this, _, cx| {
                             f2(this, v2.clone(), cx);
-                            this.apply_settings(cx);
+                            if global {
+                                this.apply_settings(cx);
+                            }
                         })
                         .selected(*v == current)
                     })
                     .collect();
-                let p = ev.position();
-                this.open_menu(items, gpui::point(p.x - px(20.), p.y + px(12.)), None, cx);
+                this.open_menu(items, click_anchor.get(), None, cx);
                 cx.stop_propagation();
             }))
             .into_any_element()
@@ -2480,6 +2517,399 @@ impl PlayerView {
         }
     }
 
+    fn background_tasks_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        use super::background_tasks::{GenerationPauses, GenerationQueue, TaskKind, TaskState};
+        let t = self.theme;
+        let mut tasks: Vec<_> = self.background_tasks.snapshots().collect();
+        let queued = tasks.iter().filter(|task| task.state == TaskState::Queued).count();
+        let finished = tasks.iter().filter(|task| task.state.terminal()).count();
+        let active = tasks.len() - queued - finished;
+        tasks.retain(|task| {
+            self.background_kind_filter.map_or(true, |kind| task.info.kind == kind)
+                && self.background_state_filter.map_or(true, |state| task.state == state)
+        });
+        // Independent queues have no single global execution order. Show their
+        // physical order; playback and compatibility may override dispatch.
+        let positions = self.background_queue_positions();
+        tasks.sort_by_key(|task| {
+            let group = if task.state.terminal() {
+                2
+            } else if task.state == TaskState::Queued {
+                1
+            } else {
+                0
+            };
+            let (queue, index) =
+                if group == 1 { positions.get(&task.id).copied().unwrap_or((usize::MAX, usize::MAX)) } else { (0, 0) };
+            (group, queue, index, std::cmp::Reverse(task.id))
+        });
+        let mut list = div().p_3().flex().flex_col().gap_2();
+        if tasks.is_empty() {
+            list = list.child(div().text_color(t.text_dim).child("No matching background tasks."));
+        }
+        for task in tasks {
+            let (kind, task_icon) = match task.info.kind {
+                TaskKind::PlaylistThumbnail => ("Playlist thumbnail", Icon::Screenshot),
+                TaskKind::Filmstrip => ("Filmstrip", Icon::Filmstrip),
+                TaskKind::Waveform => ("Audio waveform", Icon::Waveform),
+                TaskKind::SourceBarcodes => ("Source barcodes", Icon::Barcode),
+            };
+            let description = task.info.description.trim();
+            let detail = if description.is_empty() || description.eq_ignore_ascii_case(kind) {
+                kind.to_owned()
+            } else if description.starts_with("Playback filmstrip") {
+                description.to_owned()
+            } else {
+                format!("{kind} · {description}")
+            };
+            let state = match task.state {
+                TaskState::Queued => "Queued",
+                TaskState::Running => "Running",
+                TaskState::Pausing => "Pausing",
+                TaskState::Paused => "Paused",
+                TaskState::Cancelling => "Cancelling",
+                TaskState::Completed => "Completed",
+                TaskState::Cancelled => "Cancelled",
+                TaskState::Failed => "Failed",
+            };
+            let name = task.info.path.file_name().unwrap_or(task.info.path.as_os_str()).to_string_lossy().into_owned();
+            let status = match task.percent {
+                Some(percent) => format!("{state} · {percent}%"),
+                None => state.to_owned(),
+            };
+            let status = if task.state == TaskState::Queued {
+                match positions.get(&task.id) {
+                    Some((_, index)) => format!("{status} · Queue #{}", index + 1),
+                    None => status,
+                }
+            } else {
+                status
+            };
+            let status = if task.state == TaskState::Queued
+                && self.background_tasks.generation_pauses().is_paused(task.info.kind.generation_queue())
+            {
+                format!("{status} · Queue paused")
+            } else {
+                status
+            };
+            let id = task.id;
+            let mut header = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("background-kind-{id:?}")))
+                        .flex_none()
+                        .child(icon(task_icon, px(18.), t.text))
+                        .tooltip(tooltip(kind, t)),
+                )
+                .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+                .child(div().text_size(px(12.)).text_color(t.text_dim).child(status));
+            if !self.background_tasks.generation_pauses().is_paused(task.info.kind.generation_queue()) {
+                match task.state {
+                    TaskState::Running => {
+                        header = header.child(self.icon_button(
+                            SharedString::from(format!("background-pause-{id:?}")),
+                            Icon::Pause,
+                            "Pause task",
+                            t,
+                            move |this, _, _, cx| {
+                                this.pause_background_task(id, cx);
+                            },
+                            cx,
+                        ));
+                    }
+                    TaskState::Pausing | TaskState::Paused => {
+                        header = header.child(self.icon_button(
+                            SharedString::from(format!("background-resume-{id:?}")),
+                            Icon::Play,
+                            "Resume task",
+                            t,
+                            move |this, _, _, cx| {
+                                this.resume_background_task(id, cx);
+                            },
+                            cx,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if task.state == TaskState::Queued {
+                header = header.child(self.icon_button(
+                    SharedString::from(format!("background-priority-{id:?}")),
+                    Icon::Up,
+                    "Move to front of generation queue",
+                    t,
+                    move |this, _, _, cx| {
+                        this.prioritize_background_task(id, cx);
+                    },
+                    cx,
+                ));
+            }
+            if !task.state.terminal() && task.state != TaskState::Cancelling {
+                header = header.child(self.icon_button(
+                    SharedString::from(format!("background-cancel-{id:?}")),
+                    Icon::Stop,
+                    "Cancel task",
+                    t,
+                    move |this, _, _, cx| {
+                        this.cancel_background_task(id, cx);
+                    },
+                    cx,
+                ));
+            }
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(t.border)
+                .child(header)
+                .child(div().truncate().text_size(px(12.)).text_color(t.text_dim).child(detail))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(t.text_dim)
+                        .child(task.info.path.to_string_lossy().into_owned()),
+                );
+            if let Some(percent) = task.percent {
+                row = row.child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded(px(2.))
+                        .bg(t.track)
+                        .child(div().h_full().w(relative(f32::from(percent) / 100.)).rounded(px(2.)).bg(t.accent)),
+                );
+            }
+            if let Some(error) = &task.error {
+                row = row.child(div().text_size(px(12.)).child(error.clone()));
+            }
+            list = list.child(row);
+        }
+        let pauses = self.background_tasks.generation_pauses();
+        let all_paused = pauses == GenerationPauses::all(true);
+        let summary = format!(
+            "{active} active · {queued} queued · {finished} finished{}",
+            if all_paused {
+                " · All queues paused"
+            } else if pauses.any() {
+                " · Some queues paused"
+            } else {
+                ""
+            }
+        );
+        let mut queue_controls = div().flex().items_center().gap_2();
+        for (queue, id, label, glyph) in [
+            (GenerationQueue::Thumbnails, "background-queue-thumbnails", "Thumbnails", Icon::Filmstrip),
+            (GenerationQueue::Waveforms, "background-queue-waveforms", "Waveforms", Icon::Waveform),
+            (GenerationQueue::Barcodes, "background-queue-barcodes", "Barcodes", Icon::Barcode),
+        ] {
+            let paused = pauses.is_paused(queue);
+            queue_controls = queue_controls.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon(glyph, px(16.), t.text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .child(format!("{label}: {}", if paused { "Paused" } else { "Enabled" })),
+                    )
+                    .child(self.icon_button(
+                        id,
+                        if paused { Icon::Play } else { Icon::Pause },
+                        if paused { "Resume queue" } else { "Pause queue" },
+                        t,
+                        move |this, _, _, cx| {
+                            let paused = this.background_tasks.generation_pauses().is_paused(queue);
+                            this.set_generation_queue_paused(queue, !paused, cx);
+                        },
+                        cx,
+                    )),
+            );
+        }
+        let toolbar = div()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(summary))
+                    .when(!all_paused, |d| {
+                        d.child(self.text_button(
+                            "background-pause-all",
+                            "Pause all",
+                            false,
+                            |this, _, _, cx| this.pause_all_background_tasks(cx),
+                            cx,
+                        ))
+                    })
+                    .when(pauses.any(), |d| {
+                        d.child(self.text_button(
+                            "background-resume-all",
+                            "Resume all",
+                            false,
+                            |this, _, _, cx| this.resume_all_background_tasks(cx),
+                            cx,
+                        ))
+                    })
+                    .child(self.text_button(
+                        "background-cancel-all",
+                        "Cancel all…",
+                        false,
+                        |this, _, w, cx| {
+                            this.background_cancel_confirmation = true;
+                            this.modal_drag_origin = None;
+                            w.focus(&this.focus);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(queue_controls)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.choice_impl(
+                        "background-kind-filter",
+                        vec![
+                            ("All task types".into(), None),
+                            ("Playlist thumbnails".into(), Some(TaskKind::PlaylistThumbnail)),
+                            ("Filmstrips".into(), Some(TaskKind::Filmstrip)),
+                            ("Audio waveforms".into(), Some(TaskKind::Waveform)),
+                            ("Source barcodes".into(), Some(TaskKind::SourceBarcodes)),
+                        ],
+                        self.background_kind_filter,
+                        |this, value, cx| {
+                            this.background_kind_filter = value;
+                            this.modal_scroll.set_offset(gpui::Point::default());
+                            cx.notify();
+                        },
+                        false,
+                        cx,
+                    ))
+                    .child(self.choice_impl(
+                        "background-state-filter",
+                        vec![
+                            ("All states".into(), None),
+                            ("Queued".into(), Some(TaskState::Queued)),
+                            ("Running".into(), Some(TaskState::Running)),
+                            ("Pausing".into(), Some(TaskState::Pausing)),
+                            ("Paused".into(), Some(TaskState::Paused)),
+                            ("Cancelling".into(), Some(TaskState::Cancelling)),
+                            ("Completed".into(), Some(TaskState::Completed)),
+                            ("Cancelled".into(), Some(TaskState::Cancelled)),
+                            ("Failed".into(), Some(TaskState::Failed)),
+                        ],
+                        self.background_state_filter,
+                        |this, value, cx| {
+                            this.background_state_filter = value;
+                            this.modal_scroll.set_offset(gpui::Point::default());
+                            cx.notify();
+                        },
+                        false,
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .when(finished > 0, |d| {
+                        d.child(self.text_button(
+                            "background-clear-history",
+                            "Clear finished",
+                            false,
+                            |this, _, _, cx| {
+                                this.background_tasks.clear_finished();
+                                this.modal_scroll.set_offset(gpui::Point::default());
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                    }),
+            )
+            .child(div().text_size(px(11.)).text_color(t.text_dim).child("History retains up to 100 finished tasks."));
+        let body = div().h(px(520.)).min_h_0().flex().flex_col().child(toolbar).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("background-tasks-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.modal_scroll)
+                        .child(list),
+                )
+                .child(scrollbar("background-tasks-bar", &self.modal_scroll, t)),
+        );
+        let footer = self
+            .text_button("background-tasks-close", "Close", false, |this, _, w, cx| this.close_dialog(w, cx), cx)
+            .into_any_element();
+        self.modal_impl("Background Tasks", 680., body.into_any_element(), Some(footer), true, cx)
+    }
+
+    /// The confirmation covers the entire parent modal, including its title and footer.
+    fn background_cancel_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        div()
+            .id("background-cancel-confirmation-overlay")
+            .absolute()
+            .inset_0()
+            .bg(t.backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(440.))
+                    .max_w(relative(0.94))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .shadow_lg()
+                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Cancel all background tasks?"))
+                    .child("All running tasks will be stopped and queued tasks will be removed. Existing cache files will be kept.")
+                    .child(div().flex().justify_end().gap_2()
+                        .child(self.text_button("background-cancel-all-back", "Keep tasks", true,
+                            |this, _, w, cx| this.close_dialog(w, cx), cx))
+                        .child(self.text_button("background-cancel-all-confirm", "Cancel all tasks", false,
+                            |this, _, w, cx| {
+                                this.close_dialog(w, cx);
+                                this.cancel_all_background_tasks(cx);
+                            }, cx).text_color(t.danger).border_color(t.danger))),
+            )
+            .into_any_element()
+    }
+
     fn transactions_dialog(&self, show_history: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mut list = div().p_3().flex().flex_col().gap_2();
@@ -2549,6 +2979,118 @@ impl PlayerView {
         self.modal_impl("Transactions", 680., body.into_any_element(), Some(footer), true, cx)
     }
 
+    fn source_barcode_selection_dialog(&self, force: bool, cx: &mut Context<Self>) -> AnyElement {
+        use crate::settings::BarcodeImportRules;
+        let rules = self.barcode_dialog_rules;
+        let mut body = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(if self.barcode_dialog_inactive {
+                "Select barcode types for the selected playlist.".to_owned()
+            } else {
+                format!("Select barcode types for {} playlist items.", self.barcode_dialog_ids.len())
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.text_button(
+                        "barcode-select-all",
+                        "Select all",
+                        false,
+                        |this, _, _, cx| {
+                            for mode in BarcodeImportRules::MODES {
+                                this.barcode_dialog_rules.set_enabled(mode, true);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.text_button(
+                        "barcode-clear-all",
+                        "Clear all",
+                        false,
+                        |this, _, _, cx| {
+                            this.barcode_dialog_rules = Default::default();
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            );
+        for (index, mode) in BarcodeImportRules::MODES.into_iter().enumerate() {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.trash_checkbox(
+                        format!("barcode-select-{index}").into(),
+                        usize::from(rules.enabled(mode)),
+                        1,
+                        mode.label(),
+                        move |this, _, _, cx| {
+                            let enabled = this.barcode_dialog_rules.enabled(mode);
+                            this.barcode_dialog_rules.set_enabled(mode, !enabled);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(mode.label()),
+            );
+        }
+        let mut footer = div().flex().gap_2().child(self.text_button(
+            "barcode-select-cancel",
+            "Cancel",
+            false,
+            |this, _, w, cx| this.close_dialog(w, cx),
+            cx,
+        ));
+        if rules.enabled_modes().next().is_some()
+            && (self.barcode_dialog_inactive || !self.barcode_dialog_ids.is_empty())
+        {
+            footer = footer.child(self.text_button(
+                "barcode-select-submit",
+                if force { "Regenerate" } else { "Generate missing" },
+                true,
+                move |this, _, w, cx| {
+                    let ids = this.barcode_dialog_ids.clone();
+                    let rules = this.barcode_dialog_rules;
+                    let inactive = this.barcode_dialog_inactive;
+                    let owner = this.barcode_dialog_owner;
+                    let target = this.barcode_dialog_playlist;
+                    let valid = owner == this.playlist_library.collection_id()
+                        && if inactive {
+                            target.is_some_and(|id| this.playlist_library.playlist_index(id).is_some())
+                        } else {
+                            target == this.playlist_library.active_playlist_id()
+                        };
+                    this.close_dialog(w, cx);
+                    if valid {
+                        if inactive {
+                            if let Some(id) = target {
+                                this.generate_inactive_source_barcode_rules(owner, id, rules, force, cx);
+                            }
+                        } else {
+                            this.generate_playlist_source_barcode_rules(Some(&ids), rules, force, cx);
+                        }
+                    } else {
+                        this.osd("Could not generate barcodes - the selected playlist is no longer available.", cx);
+                    }
+                },
+                cx,
+            ));
+        }
+        self.modal(
+            if force { "Regenerate selected barcode types" } else { "Generate missing barcode types" },
+            440.,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+            cx,
+        )
+    }
+
     pub fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dialog?;
         // Keep text input colours in sync with the theme.
@@ -2558,10 +3100,55 @@ impl PlayerView {
         }
         Some(match d {
             Dialog::Settings(tab) => self.settings_dialog(tab, cx),
+            Dialog::SelectSourceBarcodes(force) => self.source_barcode_selection_dialog(force, cx),
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
             Dialog::MediaInfo => self.media_info_dialog(cx),
+            Dialog::CollectionThumbnailQuality => self.collection_thumbnail_quality_dialog(cx),
+            Dialog::CollectionImportRules(owner) => self.collection_import_rules_dialog(owner, cx),
+            Dialog::PlaylistImportRules(owner, id) => self.playlist_import_rules_dialog(owner, id, cx),
+            Dialog::PlaylistThumbnailQuality(owner, id) => self.playlist_thumbnail_quality_dialog(owner, id, cx),
             Dialog::RecycleBin => self.recycle_bin_dialog(cx),
             Dialog::Transactions(show_history) => self.transactions_dialog(show_history, cx),
+            Dialog::BackgroundTasks => self.background_tasks_dialog(cx),
+            Dialog::SwitchCollectionDrafts(source, destination) => {
+                let body = div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(format!(
+                        "Collection ‘{}’ contains unsaved playlist changes. Save them before switching?",
+                        self.playlist_library.collection_label()
+                    ))
+                    .child("Discarding changes also clears Undo and Redo history for this collection.")
+                    .into_any_element();
+                let footer = div()
+                    .flex()
+                    .gap_2()
+                    .child(self.text_button(
+                        "switch-drafts-cancel",
+                        "Cancel",
+                        false,
+                        |this, _, w, cx| this.close_dialog(w, cx),
+                        cx,
+                    ))
+                    .child(self.text_button(
+                        "switch-drafts-discard",
+                        "Discard and switch",
+                        false,
+                        move |this, _, w, cx| this.resolve_collection_switch_drafts(source, destination, false, w, cx),
+                        cx,
+                    ))
+                    .child(self.text_button(
+                        "switch-drafts-save",
+                        "Save and switch",
+                        true,
+                        move |this, _, w, cx| this.resolve_collection_switch_drafts(source, destination, true, w, cx),
+                        cx,
+                    ))
+                    .into_any_element();
+                self.modal("Unsaved playlist changes", 560., body, Some(footer), cx)
+            }
             Dialog::ResolveDestinationMove(collection, attempt, show_history) => {
                 let body = div().p_4().flex().flex_col().gap_2()
                     .child("Keep the received playlist as an independent playlist? The original playlist will not be removed by this move.")
@@ -3250,6 +3837,505 @@ impl PlayerView {
         cx.notify();
     }
 
+    pub(super) fn refresh_collection_thumbnail_quality(&mut self) {
+        let old = self.settings.thumbnail_policy_context();
+        self.settings.collection_thumbnail_overrides = match self.playlist_library.collection_thumbnail_overrides() {
+            Ok(value) => value,
+            Err(err) => {
+                log::warn!("Could not read collection thumbnail quality: {err}");
+                Default::default()
+            }
+        };
+        self.settings.playlist_thumbnail_overrides = self.playlist_library.snapshot().thumbnail_quality;
+        if old != self.settings.thumbnail_policy_context() {
+            self.thumbnail_policy_changed();
+        }
+    }
+
+    fn thumbnail_policy_changed(&mut self) {
+        self.playlist_previews.profile_changed();
+        self.cache_badges.invalidate_read_cache();
+        self.collection_panel.invalidate_media_previews();
+        self.trash_previews.clear();
+    }
+
+    fn collection_import_rules_dialog(
+        &self,
+        owner: Option<playlist::collections::CollectionId>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let parent = self.settings.import_rules();
+        let body = if self.playlist_library.collection_id() != owner
+            || owner.is_none()
+            || self.playlist_library.is_temporary()
+            || !self.playlist_library.writable
+        {
+            div().p_4().child("Reopen the collection for editing.").into_any_element()
+        } else {
+            match self.playlist_library.collection_import_overrides() {
+                Ok(current) => {
+                    macro_rules! rule {
+                        ($field:ident, $label:literal, $parent:expr) => {{
+                            let options = vec![
+                                (format!("Inherit ({})", if $parent { "Enabled" } else { "Disabled" }), None),
+                                ("Enabled".into(), Some(true)),
+                                ("Disabled".into(), Some(false)),
+                            ];
+                            self.row(
+                                $label,
+                                None,
+                                self.choice_impl(
+                                    concat!("collection-import-", stringify!($field)),
+                                    options,
+                                    current.$field,
+                                    move |this, value, cx| {
+                                        if this.playlist_library.collection_id() != owner {
+                                            return;
+                                        }
+                                        match this.playlist_library.collection_import_overrides() {
+                                            Ok(mut overrides) => {
+                                                overrides.$field = value;
+                                                if let Err(err) =
+                                                    this.playlist_library.set_collection_import_overrides(overrides)
+                                                {
+                                                    this.osd(
+                                                        format!("Could not save collection import rules: {err}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            Err(err) => {
+                                                this.osd(format!("Could not read collection import rules: {err}"), cx)
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                    false,
+                                    cx,
+                                ),
+                            )
+                        }};
+                    }
+                    div()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(self.playlist_library.collection_label().to_owned())
+                        .child("Inherit uses the global Import Rules setting.")
+                        .child(self.section("Video thumbnails"))
+                        .child(rule!(representative_thumbnail, "Playlist thumbnails", parent.representative_thumbnail))
+                        .child(rule!(filmstrip, "Timeline filmstrip", parent.filmstrip))
+                        .child(self.section("Audio waveforms"))
+                        .child(rule!(waveform_audio, "Audio files", parent.waveform_audio))
+                        .child(rule!(waveform_video, "Video files", parent.waveform_video))
+                        .child(self.section("Source-resolution barcodes"))
+                        .child(rule!(average_color, "Average color", parent.barcodes.average_color))
+                        .child(rule!(compressed_frames, "Compressed frames", parent.barcodes.compressed_frames))
+                        .child(rule!(dominant_colors, "Dominant colors", parent.barcodes.dominant_colors))
+                        .child(rule!(average_brightness, "Average brightness", parent.barcodes.average_brightness))
+                        .child(rule!(brightness_range, "Brightness range", parent.barcodes.brightness_range))
+                        .child(rule!(saturation, "Color saturation", parent.barcodes.saturation))
+                        .child(rule!(visual_complexity, "Visual complexity", parent.barcodes.visual_complexity))
+                        .child(rule!(frame_difference, "Frame difference", parent.barcodes.frame_difference))
+                        .child(
+                            "Overrides are saved immediately. Collection-specific import behavior is not active yet.",
+                        )
+                        .into_any_element()
+                }
+                Err(err) => {
+                    div().p_4().child(format!("Could not read collection import rules: {err}")).into_any_element()
+                }
+            }
+        };
+        let footer = self
+            .text_button("collection-import-close", "Close", false, |this, _, w, cx| this.close_dialog(w, cx), cx)
+            .into_any_element();
+        self.modal("Collection import rules", 580., body, Some(footer), cx)
+    }
+
+    fn playlist_import_rules_dialog(
+        &self,
+        owner: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = if self.playlist_library.collection_id() != owner || !self.playlist_library.writable {
+            div().p_4().child("Reopen the playlist for editing.").into_any_element()
+        } else {
+            match (
+                self.playlist_library.collection_import_overrides(),
+                self.playlist_library.playlist_browse_snapshot(id),
+            ) {
+                (Ok(collection), Some(snapshot)) => {
+                    let parent = collection.resolve(self.settings.import_rules());
+                    let current = snapshot.import_rules;
+                    macro_rules! rule {
+                        ($field:ident, $label:literal, $parent:expr) => {{
+                            let options = vec![
+                                (format!("Inherit ({})", if $parent { "Enabled" } else { "Disabled" }), None),
+                                ("Enabled".into(), Some(true)),
+                                ("Disabled".into(), Some(false)),
+                            ];
+                            self.row(
+                                $label,
+                                None,
+                                self.choice_impl(
+                                    concat!("playlist-import-", stringify!($field)),
+                                    options,
+                                    current.$field,
+                                    move |this, value, cx| {
+                                        if this.playlist_library.collection_id() != owner {
+                                            return;
+                                        }
+                                        match this.playlist_library.playlist_browse_snapshot(id) {
+                                            Some(snapshot) => {
+                                                let mut overrides = snapshot.import_rules;
+                                                overrides.$field = value;
+                                                if let Err(err) =
+                                                    this.playlist_library.set_playlist_import_overrides(id, overrides)
+                                                {
+                                                    this.osd(
+                                                        format!("Could not save playlist import rules: {err}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            None => this.osd("Playlist no longer exists", cx),
+                                        }
+                                        cx.notify();
+                                    },
+                                    false,
+                                    cx,
+                                ),
+                            )
+                        }};
+                    }
+                    div()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(self.playlist_library.playlist_browse_name(id).unwrap_or_default().to_owned())
+                        .child("Inherit uses the effective collection Import Rules setting.")
+                        .child(self.section("Video thumbnails"))
+                        .child(rule!(representative_thumbnail, "Playlist thumbnails", parent.representative_thumbnail))
+                        .child(rule!(filmstrip, "Timeline filmstrip", parent.filmstrip))
+                        .child(self.section("Audio waveforms"))
+                        .child(rule!(waveform_audio, "Audio files", parent.waveform_audio))
+                        .child(rule!(waveform_video, "Video files", parent.waveform_video))
+                        .child(self.section("Source-resolution barcodes"))
+                        .child(rule!(average_color, "Average color", parent.barcodes.average_color))
+                        .child(rule!(compressed_frames, "Compressed frames", parent.barcodes.compressed_frames))
+                        .child(rule!(dominant_colors, "Dominant colors", parent.barcodes.dominant_colors))
+                        .child(rule!(average_brightness, "Average brightness", parent.barcodes.average_brightness))
+                        .child(rule!(brightness_range, "Brightness range", parent.barcodes.brightness_range))
+                        .child(rule!(saturation, "Color saturation", parent.barcodes.saturation))
+                        .child(rule!(visual_complexity, "Visual complexity", parent.barcodes.visual_complexity))
+                        .child(rule!(frame_difference, "Frame difference", parent.barcodes.frame_difference))
+                        .child("Overrides are saved immediately. Playlist-specific import behavior is not active yet.")
+                        .into_any_element()
+                }
+                (Err(err), _) => {
+                    div().p_4().child(format!("Could not read collection import rules: {err}")).into_any_element()
+                }
+                (_, None) => div().p_4().child("Playlist no longer exists").into_any_element(),
+            }
+        };
+        let footer = self
+            .text_button("playlist-import-close", "Close", false, |this, _, w, cx| this.close_dialog(w, cx), cx)
+            .into_any_element();
+        self.modal("Playlist import rules", 580., body, Some(footer), cx)
+    }
+
+    fn collection_thumbnail_quality_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::engine::thumbnails::{ThumbnailFrequency as F, ThumbnailResolution as R};
+        let owner = self.playlist_library.collection_id();
+        let parent = self.settings.global_thumbnail_policy();
+        let body = match self.playlist_library.collection_thumbnail_overrides() {
+            Ok(current) => {
+                let mut frequencies = vec![(format!("Use global setting ({:?})", parent.frequency), None)];
+                frequencies.extend(
+                    [
+                        ("Low (0.5x)", F::Low),
+                        ("Standard (1x)", F::Standard),
+                        ("High (2x)", F::High),
+                        ("Very High (3x)", F::VeryHigh),
+                        ("Ultra (4x)", F::Ultra),
+                    ]
+                    .into_iter()
+                    .map(|(label, value)| (label.into(), Some(value))),
+                );
+                let mut resolutions = vec![(format!("Use global setting ({:?})", parent.resolution), None)];
+                resolutions.extend(
+                    [
+                        ("Low (160 x 90)", R::Low),
+                        ("Standard (240 x 135)", R::Standard),
+                        ("High (320 x 180)", R::High),
+                        ("Very High (480 x 270)", R::VeryHigh),
+                        ("Ultra (640 x 360)", R::Ultra),
+                    ]
+                    .into_iter()
+                    .map(|(label, value)| (label.into(), Some(value))),
+                );
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.playlist_library.collection_label().to_owned())
+                    .child(self.row(
+                        "Thumbnail frequency",
+                        None,
+                        self.choice_impl(
+                            "collection-thumb-frequency",
+                            frequencies,
+                            current.frequency,
+                            move |this, value, cx| {
+                                if this.playlist_library.collection_id() != owner {
+                                    return;
+                                }
+                                match this.playlist_library.collection_thumbnail_overrides() {
+                                    Ok(mut overrides) => {
+                                        overrides.frequency = value;
+                                        this.save_collection_thumbnail_quality(overrides, cx);
+                                    }
+                                    Err(err) => {
+                                        this.osd(format!("Could not read collection thumbnail quality: {err}"), cx)
+                                    }
+                                }
+                            },
+                            false,
+                            cx,
+                        ),
+                    ))
+                    .child(self.row(
+                        "Thumbnail resolution",
+                        None,
+                        self.choice_impl(
+                            "collection-thumb-resolution",
+                            resolutions,
+                            current.resolution,
+                            move |this, value, cx| {
+                                if this.playlist_library.collection_id() != owner {
+                                    return;
+                                }
+                                match this.playlist_library.collection_thumbnail_overrides() {
+                                    Ok(mut overrides) => {
+                                        overrides.resolution = value;
+                                        this.save_collection_thumbnail_quality(overrides, cx);
+                                    }
+                                    Err(err) => {
+                                        this.osd(format!("Could not read collection thumbnail quality: {err}"), cx)
+                                    }
+                                }
+                            },
+                            false,
+                            cx,
+                        ),
+                    ))
+                    .child("Changes apply immediately. Existing cache files are kept.")
+                    .into_any_element()
+            }
+            Err(err) => {
+                div().p_4().child(format!("Could not read collection thumbnail quality: {err}")).into_any_element()
+            }
+        };
+        let footer = self
+            .text_button("collection-quality-close", "Close", false, |this, _, w, cx| this.close_dialog(w, cx), cx)
+            .into_any_element();
+        self.modal("Collection thumbnail quality", 580., body, Some(footer), cx)
+    }
+
+    fn save_collection_thumbnail_quality(
+        &mut self,
+        overrides: crate::playlist::collections::thumbnail_quality::ThumbnailOverrides,
+        cx: &mut Context<Self>,
+    ) {
+        match self.playlist_library.set_collection_thumbnail_overrides(overrides) {
+            Ok(()) => {
+                self.refresh_collection_thumbnail_quality();
+                self.update_thumbnails(self.in_fullscreen);
+            }
+            Err(err) => self.osd(format!("Could not save collection thumbnail quality: {err}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn playlist_thumbnail_quality_dialog(
+        &self,
+        owner: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::engine::thumbnails::{ThumbnailFrequency as F, ThumbnailResolution as R};
+        let parent = self.settings.collection_thumbnail_policy();
+        let body = match self
+            .playlist_library
+            .playlist_browse_snapshot(id)
+            .filter(|_| self.playlist_library.collection_id() == owner)
+        {
+            Some(snapshot) => {
+                let current = snapshot.thumbnail_quality;
+                let mut frequencies = vec![(format!("Inherit from collection ({:?})", parent.frequency), None)];
+                frequencies.extend(
+                    [
+                        ("Low (0.5x)", F::Low),
+                        ("Standard (1x)", F::Standard),
+                        ("High (2x)", F::High),
+                        ("Very High (3x)", F::VeryHigh),
+                        ("Ultra (4x)", F::Ultra),
+                    ]
+                    .into_iter()
+                    .map(|(label, value)| (label.into(), Some(value))),
+                );
+                let mut resolutions = vec![(format!("Inherit from collection ({:?})", parent.resolution), None)];
+                resolutions.extend(
+                    [
+                        ("Low (160 x 90)", R::Low),
+                        ("Standard (240 x 135)", R::Standard),
+                        ("High (320 x 180)", R::High),
+                        ("Very High (480 x 270)", R::VeryHigh),
+                        ("Ultra (640 x 360)", R::Ultra),
+                    ]
+                    .into_iter()
+                    .map(|(label, value)| (label.into(), Some(value))),
+                );
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.playlist_library.playlist_browse_name(id).unwrap_or_default().to_owned())
+                    .child(self.row(
+                        "Thumbnail frequency",
+                        None,
+                        self.choice_impl(
+                            "playlist-quality-frequency",
+                            frequencies,
+                            current.frequency,
+                            move |this, value, cx| {
+                                if this.playlist_library.collection_id() != owner {
+                                    return;
+                                }
+                                match this.playlist_library.playlist_browse_snapshot(id) {
+                                    Some(snapshot) => {
+                                        let mut overrides = snapshot.thumbnail_quality;
+                                        overrides.frequency = value;
+                                        this.save_playlist_thumbnail_quality(id, overrides, cx);
+                                    }
+                                    None => this.osd("Playlist no longer exists", cx),
+                                }
+                            },
+                            false,
+                            cx,
+                        ),
+                    ))
+                    .child(self.row(
+                        "Thumbnail resolution",
+                        None,
+                        self.choice_impl(
+                            "playlist-quality-resolution",
+                            resolutions,
+                            current.resolution,
+                            move |this, value, cx| {
+                                if this.playlist_library.collection_id() != owner {
+                                    return;
+                                }
+                                match this.playlist_library.playlist_browse_snapshot(id) {
+                                    Some(snapshot) => {
+                                        let mut overrides = snapshot.thumbnail_quality;
+                                        overrides.resolution = value;
+                                        this.save_playlist_thumbnail_quality(id, overrides, cx);
+                                    }
+                                    None => this.osd("Playlist no longer exists", cx),
+                                }
+                            },
+                            false,
+                            cx,
+                        ),
+                    ))
+                    .child("Changes apply immediately. Existing cache files are kept.")
+                    .into_any_element()
+            }
+            None => div().p_4().child("Playlist no longer exists").into_any_element(),
+        };
+        let footer = self
+            .text_button("playlist-quality-close", "Close", false, |this, _, w, cx| this.close_dialog(w, cx), cx)
+            .into_any_element();
+        self.modal("Playlist thumbnail quality", 580., body, Some(footer), cx)
+    }
+
+    fn save_playlist_thumbnail_quality(
+        &mut self,
+        id: playlist::collections::PlaylistId,
+        overrides: crate::playlist::collections::thumbnail_quality::ThumbnailOverrides,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.playlist_library.playlist_browse_snapshot(id).map(|s| s.thumbnail_quality);
+        match self.playlist_library.set_playlist_thumbnail_overrides(id, overrides) {
+            Ok(()) => {
+                self.refresh_parked_playlist_quality(id, previous);
+                if self.playlist_library.active_playlist_id() == Some(id) {
+                    self.refresh_collection_thumbnail_quality();
+                    self.update_thumbnails(self.in_fullscreen);
+                }
+                self.collection_panel.invalidate_media_previews();
+            }
+            Err(err) => self.osd(format!("Could not save playlist thumbnail quality: {err}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn source_barcode_recipe_rows(
+        &self,
+        mode: Option<crate::settings::TimelineVisualization>,
+        index: usize,
+        recipe: crate::settings::SourceBarcodeRecipe,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::settings::{SourceBarcodeHeight, SourceBarcodeSampling, SourceBarcodeWidth};
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .child(self.row(
+                "Sampling frequency",
+                Some("Requested source frames per video"),
+                self.choice(
+                    &format!("barcode-sampling-{index}"),
+                    SourceBarcodeSampling::ALL.into_iter().map(|v| (format!("{v:?} ({})", v.count()), v)).collect(),
+                    recipe.sampling,
+                    move |t, v, _| t.settings.source_barcode_profiles.edit_recipe(mode, |r| r.sampling = v),
+                    cx,
+                ),
+            ))
+            .child(self.row(
+                "Output width",
+                Some("Raster width, independent of sampling frequency"),
+                self.choice(
+                    &format!("barcode-width-{index}"),
+                    SourceBarcodeWidth::ALL.into_iter().map(|v| (format!("{} px", v.pixels()), v)).collect(),
+                    recipe.width,
+                    move |t, v, _| t.settings.source_barcode_profiles.edit_recipe(mode, |r| r.width = v),
+                    cx,
+                ),
+            ));
+        if mode.is_none() || mode.and_then(|m| recipe.dimensions(m)).is_some_and(|(_, h)| h > 1) {
+            rows = rows.child(self.row(
+                "Output height",
+                Some("Only applies to multi-row barcodes"),
+                self.choice(
+                    &format!("barcode-height-{index}"),
+                    SourceBarcodeHeight::ALL.into_iter().map(|v| (format!("{} px", v.pixels()), v)).collect(),
+                    recipe.height,
+                    move |t, v, _| t.settings.source_barcode_profiles.edit_recipe(mode, |r| r.height = v),
+                    cx,
+                ),
+            ));
+        }
+        rows.into_any_element()
+    }
+
     fn settings_dialog(&mut self, tab: usize, cx: &mut Context<Self>) -> AnyElement {
         if tab == SHORTCUTS_TAB {
             let pane = self.shortcuts_pane(cx);
@@ -3444,11 +4530,6 @@ impl PlayerView {
                         video, true, false, |t, _| t.settings.timeline_thumbnails = !t.settings.timeline_thumbnails, cx,
                     ))
                     .child(self.option_toggle(
-                        "filmstrip-auto-video", "Create automatically for playlist items",
-                        "Sample videos as they are added or probed in the playlist, without waiting for playback.",
-                        s.filmstrip_auto_video, video, true, |t, _| t.settings.filmstrip_auto_video = !t.settings.filmstrip_auto_video, cx,
-                    ))
-                    .child(self.option_toggle(
                         "filmstrip-auto-playback", "Create automatically on playback",
                         "Sample the current video when playback starts, unless a filmstrip is already cached.",
                         s.filmstrip_auto_playback, video, true,
@@ -3465,14 +4546,16 @@ impl PlayerView {
                         audio, true, false, |t, _| t.settings.timeline_waveform = !t.settings.timeline_waveform, cx,
                     ))
                     .child(self.option_toggle(
-                        "waveform-auto-audio", "Analyze audio files automatically",
-                        "Analyze music and other files without video when they play or are added to the playlist. Their timeline shows the waveform in place of a video visualization.",
-                        s.waveform_auto_audio, audio, true, |t, _| t.settings.waveform_auto_audio = !t.settings.waveform_auto_audio, cx,
+                        "waveform-playback-audio", "Analyze audio files on playback",
+                        "Analyze music and other files without video when playback starts.",
+                        s.waveform_on_playback(false), audio, true,
+                        |t, _| t.settings.set_waveform_on_playback(false, !t.settings.waveform_on_playback(false)), cx,
                     ))
                     .child(self.option_toggle(
-                        "waveform-auto-video", "Analyze videos automatically",
-                        "Analyze the soundtrack of videos when they play or are added to the playlist. A waveform visualization analyzes the video playing either way.",
-                        s.waveform_auto_video, audio, true, |t, _| t.settings.waveform_auto_video = !t.settings.waveform_auto_video, cx,
+                        "waveform-playback-video", "Analyze videos on playback",
+                        "Analyze the soundtrack when playback starts. A selected waveform visualization can request analysis either way.",
+                        s.waveform_on_playback(true), audio, true,
+                        |t, _| t.settings.set_waveform_on_playback(true, !t.settings.waveform_on_playback(true)), cx,
                     ))
                     .child(self.section("Timeline"))
                     .child(self.option_toggle(
@@ -3502,14 +4585,46 @@ impl PlayerView {
                     .child(self.timeline_visualization_row(true, cx))
                     .child(self.visualization_number_row(true, false, cx))
                     .child(self.visualization_number_row(true, true, cx))
+                    .child(self.section("Thumbnail generation quality"))
+                    .child(self.row(
+                        "Thumbnail frequency", Some("Number of video samples relative to Standard. Existing filmstrip files are kept."),
+                        self.choice("thumb-frequency", [
+                            ("Low (0.5x)", crate::engine::thumbnails::ThumbnailFrequency::Low),
+                            ("Standard (1x)", crate::engine::thumbnails::ThumbnailFrequency::Standard),
+                            ("High (2x)", crate::engine::thumbnails::ThumbnailFrequency::High),
+                            ("Very High (3x)", crate::engine::thumbnails::ThumbnailFrequency::VeryHigh),
+                            ("Ultra (4x)", crate::engine::thumbnails::ThumbnailFrequency::Ultra),
+                        ].into_iter().map(|(label, value)| (label.into(), value)).collect(), s.thumbnail_frequency,
+                            |t, v, _| {
+                                if t.settings.thumbnail_frequency != v {
+                                    t.settings.thumbnail_frequency = v;
+                                    t.thumbnail_policy_changed();
+                                }
+                            }, cx),
+                    ))
+                    .child(self.row(
+                        "Thumbnail resolution", Some("Maximum thumbnail dimensions. Higher resolutions use more memory and disk space."),
+                        self.choice("thumb-resolution", [
+                            ("Low (160 x 90)", crate::engine::thumbnails::ThumbnailResolution::Low),
+                            ("Standard (240 x 135)", crate::engine::thumbnails::ThumbnailResolution::Standard),
+                            ("High (320 x 180)", crate::engine::thumbnails::ThumbnailResolution::High),
+                            ("Very High (480 x 270)", crate::engine::thumbnails::ThumbnailResolution::VeryHigh),
+                            ("Ultra (640 x 360)", crate::engine::thumbnails::ThumbnailResolution::Ultra),
+                        ].into_iter().map(|(label, value)| (label.into(), value)).collect(), s.thumbnail_resolution,
+                            |t, v, _| {
+                                if t.settings.thumbnail_resolution != v {
+                                    t.settings.thumbnail_resolution = v;
+                                    t.thumbnail_policy_changed();
+                                }
+                            }, cx),
+                    ))
                     .child(self.section("Thumbnail and waveform cache"))
                     .child(self.row(
                         "Cache directory",
                         Some(&s.thumbnail_cache_dir().display().to_string()),
                         div().flex().gap_2()
                             .child(self.text_button("thumbdir-reset", "Restore default", false, |t, _, _, cx| {
-                                t.settings.thumbnail_cache_dir = None;
-                                t.apply_settings(cx);
+                                t.set_generation_cache_directory(None, cx);
                             }, cx))
                             .child(self.text_button("thumbdir", "Choose…", false, |_, _, w, cx| {
                                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -3523,8 +4638,7 @@ impl PlayerView {
                                         && let Some(p) = p.into_iter().next()
                                     {
                                         let _ = this.update(cx, |v, cx| {
-                                            v.settings.thumbnail_cache_dir = Some(p);
-                                            v.apply_settings(cx);
+                                            v.set_generation_cache_directory(Some(p), cx);
                                         });
                                     }
                                 }).detach();
@@ -3546,6 +4660,14 @@ impl PlayerView {
                             |t, v, _| t.settings.thumbnail_cache_mb = v, cx),
                     ))
                     .child(self.row(
+                        "Decoded thumbnail RAM budget", Some("Shared target for timeline and retained playlist preview sets; temporary decoding may exceed it."),
+                        self.choice("thumb-ram-mb", [("64 MiB", 64), ("128 MiB", 128), ("256 MiB", 256),
+                            ("512 MiB", 512), ("1 GiB", 1024), ("2 GiB", 2048), ("4 GiB", 4096), ("8 GiB", 8192)]
+                            .into_iter().map(|(label, value)| (label.into(), value)).collect(),
+                            (s.thumbnail_decoded_ram_bytes() / (1024 * 1024)) as u32,
+                            |t, v, _| t.settings.thumbnail_decoded_ram_mb = v, cx),
+                    ))
+                    .child(self.row(
                         "Current cache size", Some(&self.thumbnails.cache_label()),
                         self.text_button("thumb-clear", "Clear cache", false, |t, _, _, cx| {
                             t.playlist_previews.clear();
@@ -3557,8 +4679,6 @@ impl PlayerView {
             2 => {
                 use crate::settings::PlaylistThumbnails;
                 let video = s.timeline_thumbnails;
-                let filmstrips_auto = video && s.filmstrip_auto_video;
-                let inline = s.playlist_thumbnails.inline();
                 let playlist_desc = match s.playlist_thumbnails {
                     PlaylistThumbnails::None => "Show only an icon for each item.",
                     PlaylistThumbnails::StaticInline => "Show one picture from each video next to its title.",
@@ -3578,13 +4698,6 @@ impl PlayerView {
                     format!("{playlist_desc} Scrubbing works on videos that have video thumbnails.")
                 } else {
                     playlist_desc.to_string()
-                };
-                let representative_desc = if !inline {
-                    "Only used when the playlist shows a picture next to each title."
-                } else if filmstrips_auto {
-                    "Already covered: video thumbnails are created automatically and include this picture."
-                } else {
-                    "Create one picture for each video added to the playlist, unless one is already cached."
                 };
                 c = c
                     .child(self.section("Windowed"))
@@ -3664,17 +4777,7 @@ impl PlayerView {
                     ))
                     .child(self.section("Thumbnail display"))
                     .child(self.playlist_mode_cards(PlaylistThumbnails::ALL.len(), cx))
-                    .child(div().text_size(px(12.)).text_color(self.theme.text_dim).child(playlist_desc))
-                    .child(self.option_toggle(
-                        "playlist-thumb-auto-video",
-                        "Create pictures automatically",
-                        representative_desc,
-                        s.playlist_thumbnail_auto_video || (inline && filmstrips_auto),
-                        inline && !filmstrips_auto,
-                        true,
-                        |t, _| t.settings.playlist_thumbnail_auto_video = !t.settings.playlist_thumbnail_auto_video,
-                        cx,
-                    ));
+                    .child(div().text_size(px(12.)).text_color(self.theme.text_dim).child(playlist_desc));
             }
             3 => {
                 c = c
@@ -4154,6 +5257,91 @@ impl PlayerView {
                         ),
                     );
             }
+            10 => {
+                let rules = s.import_rules();
+                c = c
+                    .child(self.section("Video thumbnails"))
+                    .child(self.option_toggle(
+                        "playlist-thumb-auto-video", "Playlist thumbnails",
+                        "Create a representative picture for videos added to the playlist. Currently used by inline thumbnail modes.",
+                        rules.representative_thumbnail, true, false,
+                        |t, _| t.settings.playlist_thumbnail_auto_video = !t.settings.playlist_thumbnail_auto_video, cx,
+                    ))
+                    .child(self.option_toggle(
+                        "filmstrip-auto-video", "Timeline filmstrip",
+                        "Sample videos as they are added or probed in the playlist. Requires video thumbnails to be enabled.",
+                        rules.filmstrip, true, false,
+                        |t, _| t.settings.filmstrip_auto_video = !t.settings.filmstrip_auto_video, cx,
+                    ))
+                    .child(self.section("Audio waveforms"))
+                    .child(self.option_toggle(
+                        "waveform-auto-audio", "Audio files", "Analyze audio files added to the playlist.",
+                        rules.waveform_audio, true, false,
+                        |t, _| t.settings.set_waveform_on_import(false, !t.settings.waveform_auto_audio), cx,
+                    ))
+                    .child(self.option_toggle(
+                        "waveform-auto-video", "Video files", "Analyze the soundtrack of videos added to the playlist.",
+                        rules.waveform_video, true, false,
+                        |t, _| t.settings.set_waveform_on_import(true, !t.settings.waveform_auto_video), cx,
+                    ))
+                    .child(self.section("Source-resolution barcodes"))
+                    .child(div().text_size(px(12.)).text_color(self.theme.text_dim)
+                        .child("Selected barcodes are generated on import using source-resolution frames."));
+                for (index, mode) in crate::settings::BarcodeImportRules::MODES.into_iter().enumerate() {
+                    c = c.child(self.option_toggle(
+                        &format!("import-barcode-{index}"),
+                        mode.label(),
+                        "Generate this barcode from source-resolution frames on import.",
+                        rules.barcodes.enabled(mode),
+                        true,
+                        false,
+                        move |t, _| {
+                            let enabled = t.settings.barcode_import_rules.enabled(mode);
+                            t.settings.barcode_import_rules.set_enabled(mode, !enabled);
+                        },
+                        cx,
+                    ));
+                }
+            }
+            11 => {
+                let profiles = s.source_barcode_profiles;
+                c = c
+                    .child(self.section("Default source barcode quality"))
+                    .child(div().text_size(px(12.)).text_color(self.theme.text_dim).child(
+                        "Quality changes do not generate barcodes automatically. Existing cache files are kept.",
+                    ))
+                    .child(self.source_barcode_recipe_rows(None, 0, profiles.default, cx));
+                for (index, mode) in crate::settings::BarcodeImportRules::MODES.into_iter().enumerate() {
+                    let custom = profiles.override_for(mode).flatten();
+                    c = c.child(self.section(mode.label())).child(self.row(
+                        "Quality profile",
+                        None,
+                        self.choice(
+                            &format!("barcode-profile-{index}"),
+                            vec![("Use default".into(), false), ("Custom".into(), true)],
+                            custom.is_some(),
+                            move |t, enabled, _| {
+                                let profiles = &mut t.settings.source_barcode_profiles;
+                                let recipe = if enabled { profiles.recipe_for(mode) } else { None };
+                                profiles.set_override(mode, recipe);
+                            },
+                            cx,
+                        ),
+                    ));
+                    if let Some(recipe) = custom {
+                        c = c.child(self.source_barcode_recipe_rows(Some(mode), index + 1, recipe, cx));
+                    } else if let Some(recipe) = profiles.recipe_for(mode) {
+                        if let Some((w, h)) = recipe.dimensions(mode) {
+                            c = c.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(self.theme.text_dim)
+                                    .child(format!("{} samples, {w} x {h} px", recipe.sampling.count())),
+                            );
+                        }
+                    }
+                }
+            }
             _ => {
                 c = c
                     .child(self.section("Performance"))
@@ -4216,7 +5404,17 @@ impl PlayerView {
                                 false,
                                 |this, _, w, cx| {
                                     let recent = std::mem::take(&mut this.settings.recent);
-                                    this.settings = crate::settings::Settings { recent, ..Default::default() };
+                                    let old_policy = this.settings.thumbnail_policy_context();
+                                    let collection_thumbnail_overrides = this.settings.collection_thumbnail_overrides;
+                                    this.settings = crate::settings::Settings {
+                                        recent,
+                                        collection_thumbnail_overrides,
+                                        playlist_thumbnail_overrides: this.settings.playlist_thumbnail_overrides,
+                                        ..Default::default()
+                                    };
+                                    if old_policy != this.settings.thumbnail_policy_context() {
+                                        this.thumbnail_policy_changed();
+                                    }
                                     this.show_playlist = this.settings.show_playlist;
                                     this.fs_playlist = this.settings.fullscreen_playlist_initially_visible();
                                     this.playlist_autohide_open = false;

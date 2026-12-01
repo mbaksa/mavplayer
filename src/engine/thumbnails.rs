@@ -21,7 +21,25 @@ pub struct ThumbnailSpec {
     pub height: u32,
 }
 
-pub const MAX_THUMBNAILS: u32 = 480;
+pub const MAX_THUMBNAILS: u32 = 960;
+const LEGACY_MAX_THUMBNAILS: u32 = 480;
+const LEGACY_MAX_PIXELS: u64 = 16_000_000;
+pub(crate) const DECODED_SET_BUDGET: u64 = 128 * 1024 * 1024;
+
+pub(crate) fn validate_decoded_set(width: u32, height: u32, count: usize) -> anyhow::Result<()> {
+    validate_decoded_set_with_budget(width, height, count, DECODED_SET_BUDGET)
+}
+
+pub(crate) fn validate_decoded_set_with_budget(
+    width: u32,
+    height: u32,
+    count: usize,
+    budget: u64,
+) -> anyhow::Result<()> {
+    let bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4).saturating_mul(count as u64);
+    anyhow::ensure!(bytes <= budget, "decoded thumbnail set exceeds memory budget");
+    Ok(())
+}
 
 /// Stable variation per file: avoid identical intro frames across episodes.
 pub fn representative_fraction(path: &Path) -> f64 {
@@ -56,26 +74,112 @@ impl GenerationProgress {
     }
 }
 
-pub fn sample_count(duration: f64) -> u32 {
-    if duration <= 60.0 {
-        20
-    } else if duration <= 600.0 {
-        60
-    } else if duration <= 3600.0 {
-        120
-    } else {
-        240
+/// Candidate presets. Only Standard is used by production callers until the
+/// resource limits and cache consumers support every combination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)] // Higher tiers are activated in the subsequent integration.
+pub enum ThumbnailFrequency {
+    Low,
+    #[default]
+    Standard,
+    High,
+    VeryHigh,
+    Ultra,
+}
+
+impl ThumbnailFrequency {
+    pub fn count(self, duration: f64) -> u32 {
+        let standard = if duration <= 60.0 {
+            20
+        } else if duration <= 600.0 {
+            60
+        } else if duration <= 3600.0 {
+            120
+        } else {
+            240
+        };
+        match self {
+            Self::Low => standard / 2,
+            Self::Standard => standard,
+            Self::High => standard * 2,
+            Self::VeryHigh => standard * 3,
+            Self::Ultra => standard * 4,
+        }
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)] // Higher tiers are activated in the subsequent integration.
+pub enum ThumbnailResolution {
+    Low,
+    #[default]
+    Standard,
+    High,
+    VeryHigh,
+    Ultra,
+}
+
+impl ThumbnailResolution {
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Low => (160, 90),
+            Self::Standard => (240, 135),
+            Self::High => (320, 180),
+            Self::VeryHigh => (480, 270),
+            Self::Ultra => (640, 360),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ThumbnailPolicy {
+    pub frequency: ThumbnailFrequency,
+    pub resolution: ThumbnailResolution,
+}
+
+impl ThumbnailPolicy {
+    /// Reject requests outside current engine limits; never silently lower quality.
+    #[allow(dead_code)] // Used by settings integration after resource-limit work.
+    pub fn spec(self, stream: usize, duration: f64) -> anyhow::Result<ThumbnailSpec> {
+        anyhow::ensure!(duration.is_finite() && duration > 0.0, "invalid thumbnail duration");
+        let (width, height) = self.resolution.dimensions();
+        let spec = ThumbnailSpec { stream, count: self.frequency.count(duration), width, height };
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+pub fn sample_count(duration: f64) -> u32 {
+    ThumbnailFrequency::default().count(duration)
+}
+
 impl ThumbnailSpec {
+    pub fn standard(stream: usize, count: u32) -> Self {
+        let (width, height) = ThumbnailResolution::default().dimensions();
+        Self { stream, count, width, height }
+    }
+
+    /// Whether this generated recipe can satisfy a preview request for the
+    /// same source revision. Counts describe requested sampling positions,
+    /// not distinct decoded frames (keyframe deduplication is intentional).
+    /// A single representative frame uses a different sampling recipe.
+    pub(crate) fn satisfies(self, requested: Self) -> bool {
+        self.validate().is_ok()
+            && requested.validate().is_ok()
+            && self.stream == requested.stream
+            && (self.count == 1) == (requested.count == 1)
+            && self.count >= requested.count
+            && self.width >= requested.width
+            && self.height >= requested.height
+            && u64::from(self.width) * u64::from(requested.height)
+                == u64::from(requested.width) * u64::from(self.height)
+    }
+
     pub fn validate(self) -> anyhow::Result<()> {
         anyhow::ensure!((1..=MAX_THUMBNAILS).contains(&self.count), "invalid thumbnail count");
-        anyhow::ensure!((1..=512).contains(&self.width) && (1..=512).contains(&self.height), "invalid thumbnail size");
-        anyhow::ensure!(
-            u64::from(self.count) * u64::from(self.width) * u64::from(self.height) <= 16_000_000,
-            "thumbnail set too large"
-        );
+        anyhow::ensure!((1..=640).contains(&self.width) && (1..=640).contains(&self.height), "invalid thumbnail size");
         Ok(())
     }
 }
@@ -90,16 +194,70 @@ fn cancelled(stop: &AtomicBool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Call on a dedicated worker, never the UI or playback thread.
-/// `stream` is the selected embedded video stream index, not its ordinal.
-/// Samples are approximate; repeated keyframes are deduplicated.
-pub fn generate(
+/// Deliver each distinct frame immediately. Chapter samples may arrive out of
+/// timestamp order; consumers that need sorted records must sort their output.
+/// A consumer error stops extraction and is returned to the worker.
+fn generate_each(
     path: &Path,
     cfg: &EngineConfig,
     spec: ThumbnailSpec,
     stop: &AtomicBool,
     progress: &GenerationProgress,
-) -> anyhow::Result<Vec<Thumbnail>> {
+    mut publish: impl FnMut(Thumbnail) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    generate_each_impl(path, cfg, spec, false, None, stop, progress, |_, sample| publish(sample)).map(|_| ())
+}
+
+/// Stream source-resolution analysis frames without writing a thumbnail cache.
+/// Sampling uses uniform media-time targets, not the thumbnail resolution policy.
+/// Consumers must process and release each frame before the next callback.
+#[allow(dead_code)] // Wired into the barcode worker in the next integration step.
+pub(crate) fn generate_source_samples(
+    path: &Path,
+    cfg: &EngineConfig,
+    stream: usize,
+    count: u32,
+    stop: &AtomicBool,
+    progress: &GenerationProgress,
+    mut publish: impl FnMut(Thumbnail) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!((2..=MAX_THUMBNAILS).contains(&count), "invalid source sample count");
+    generate_each_impl(path, cfg, ThumbnailSpec::standard(stream, count), true, None, stop, progress, |_, sample| {
+        publish(sample)
+    })
+    .map(|_| ())
+}
+
+/// Decode a sorted union of normalized sample positions with one decoder.
+/// Each callback identifies the requested target, even if two targets resolve
+/// to the same actual frame. Consumers deduplicate within their own recipe.
+pub(crate) fn generate_source_targets(
+    path: &Path,
+    cfg: &EngineConfig,
+    stream: usize,
+    targets: &[f64],
+    stop: &AtomicBool,
+    progress: &GenerationProgress,
+    publish: impl FnMut(usize, Thumbnail) -> anyhow::Result<()>,
+) -> anyhow::Result<f64> {
+    anyhow::ensure!(!targets.is_empty() && targets.len() <= 1800, "invalid source target count");
+    anyhow::ensure!(
+        targets.iter().all(|&t| t.is_finite() && t > 0.0 && t < 1.0) && targets.windows(2).all(|w| w[0] < w[1]),
+        "invalid source target order"
+    );
+    generate_each_impl(path, cfg, ThumbnailSpec::standard(stream, 960), true, Some(targets), stop, progress, publish)
+}
+
+fn generate_each_impl(
+    path: &Path,
+    cfg: &EngineConfig,
+    spec: ThumbnailSpec,
+    source_resolution: bool,
+    source_targets: Option<&[f64]>,
+    stop: &AtomicBool,
+    progress: &GenerationProgress,
+    mut publish: impl FnMut(usize, Thumbnail) -> anyhow::Result<()>,
+) -> anyhow::Result<f64> {
     spec.validate()?;
     cancelled(stop)?;
     let source = MediaSource::File(path.to_path_buf());
@@ -123,7 +281,7 @@ pub fn generate(
     let mut converter = super::present::Converter::new();
     let mut packet = Packet::new();
     let mut frame = Frame::new();
-    let mut out: Vec<Thumbnail> = Vec::new();
+    let mut times: Vec<f64> = Vec::new();
     unsafe {
         // HEVC random access can emit decoder diagnostics even when a usable
         // preview is produced. Keep them at info level in this decoder only.
@@ -141,15 +299,21 @@ pub fn generate(
                 )
             })
             .collect();
-        for chapter in info.chapters.iter().filter(|_| spec.count > 1) {
+        if let Some(fractions) = source_targets {
+            targets = fractions.iter().map(|&f| (info.duration * f, None)).collect();
+        }
+        // Preserve the historical chapter sampling limit for existing cache keys.
+        let pixels = u64::from(spec.width) * u64::from(spec.height);
+        let legacy = spec.count <= LEGACY_MAX_THUMBNAILS
+            && spec.width <= 512
+            && spec.height <= 512
+            && u64::from(spec.count) * pixels <= LEGACY_MAX_PIXELS;
+        let chapter_limit =
+            if legacy { LEGACY_MAX_THUMBNAILS.min((LEGACY_MAX_PIXELS / pixels) as u32) } else { MAX_THUMBNAILS };
+        for chapter in info.chapters.iter().filter(|_| !source_resolution && spec.count > 1) {
             let start = chapter.start.max(0.0);
             let end = chapter.end.min(info.duration);
-            if start.is_finite()
-                && end.is_finite()
-                && end > start
-                && targets.len() < MAX_THUMBNAILS as usize
-                && (targets.len() as u64 + 1) * u64::from(spec.width) * u64::from(spec.height) <= 16_000_000
-            {
+            if start.is_finite() && end.is_finite() && end > start && targets.len() < chapter_limit as usize {
                 targets.push((start + (end - start) * 0.25, Some((start, end))));
             }
         }
@@ -162,7 +326,7 @@ pub fn generate(
             progress.done.store(index as u32, Ordering::Relaxed);
             cancelled(stop)?;
             if let Some((start, end)) = chapter
-                && out.iter().any(|t| t.time >= start && t.time < end)
+                && times.iter().any(|&time| time >= start && time < end)
             {
                 continue;
             }
@@ -171,7 +335,8 @@ pub fn generate(
             // it, unless that keyframe is close anyway: decoding forward from it
             // costs up to a whole GOP of frames for every thumbnail.
             let tolerance = (info.duration / f64::from(spec.count) * 0.25).min(1.0);
-            let precise = chapter.is_some()
+            let precise = source_resolution
+                || chapter.is_some()
                 || (info.duration <= 60.0
                     && keyframe_before(stream, ts).is_none_or(|k| ts - k > (tolerance / tb) as i64));
             // On the way to a precise target, frames nothing refers to need not be
@@ -215,11 +380,14 @@ pub fn generate(
                             }
                             continue;
                         }
-                        if !out.iter().any(|t| (t.time - time).abs() < 0.000_001)
-                            && let Some(image) = convert(&mut converter, &frame, &si, spec)
+                        if (source_targets.is_some()
+                            || !times.iter().any(|&previous| (previous - time).abs() < 0.000_001))
+                            && let Some(image) = convert(&mut converter, &frame, &si, spec, source_resolution)
                         {
-                            out.push(Thumbnail { time, image });
-                            progress.extracted.store(out.len() as u32, Ordering::Relaxed);
+                            cancelled(stop)?;
+                            publish(index, Thumbnail { time, image })?;
+                            times.push(time);
+                            progress.extracted.store(times.len() as u32, Ordering::Relaxed);
                         }
                         break;
                     }
@@ -248,9 +416,8 @@ pub fn generate(
         progress.done.store(total, Ordering::Relaxed);
     }
     cancelled(stop)?;
-    out.sort_by(|a, b| a.time.total_cmp(&b.time));
-    anyhow::ensure!(!out.is_empty(), "no thumbnails decoded");
-    Ok(out)
+    anyhow::ensure!(!times.is_empty(), "no thumbnails decoded");
+    Ok(info.duration)
 }
 
 /// Where the keyframe a backward seek to `ts` lands on is, going by the
@@ -266,25 +433,39 @@ unsafe fn keyframe_before(stream: *mut ff::AVStream, ts: i64) -> Option<i64> {
     }
 }
 
+/// Limit temporary allocation for malformed or unusually large input, without
+/// silently downscaling analysis frames. 8K UHD fits within this limit.
+fn source_sample_dimensions(width: i32, height: i32) -> Option<(u32, u32)> {
+    let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 64 * 1024 * 1024).then_some((w, h))
+}
+
 fn convert(
     converter: &mut super::present::Converter,
     frame: &Frame,
     si: &super::video::StreamInfo,
     spec: ThumbnailSpec,
+    source_resolution: bool,
 ) -> Option<RgbaImage> {
     if frame.width() <= 0 || frame.height() <= 0 {
         return None;
     }
-    let sar = frame.raw().sample_aspect_ratio;
-    let sar = if sar.num > 0 && sar.den > 0 { av::q2d(sar) } else { si.sar };
-    let aspect = frame.width() as f64 * sar / frame.height() as f64;
-    if !aspect.is_finite() || aspect <= 0.0 {
-        return None;
-    }
-    let (mw, mh) = if matches!(si.rotation, 90 | 270) { (spec.height, spec.width) } else { (spec.width, spec.height) };
-    let h = (f64::from(mw) / aspect).min(f64::from(mh));
-    let w = (h * aspect).round().clamp(1.0, f64::from(mw)) as u32;
-    let h = h.round().clamp(1.0, f64::from(mh)) as u32;
+    let (w, h) = if source_resolution {
+        source_sample_dimensions(frame.width(), frame.height())?
+    } else {
+        let sar = frame.raw().sample_aspect_ratio;
+        let sar = if sar.num > 0 && sar.den > 0 { av::q2d(sar) } else { si.sar };
+        let aspect = frame.width() as f64 * sar / frame.height() as f64;
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return None;
+        }
+        let (mw, mh) =
+            if matches!(si.rotation, 90 | 270) { (spec.height, spec.width) } else { (spec.width, spec.height) };
+        let h = (f64::from(mw) / aspect).min(f64::from(mh));
+        let w = (h * aspect).round().clamp(1.0, f64::from(mw)) as u32;
+        let h = h.round().clamp(1.0, f64::from(mh)) as u32;
+        (w, h)
+    };
     let mut pixels = converter.convert(frame, w, h, 0, ScaleQuality::Linear)?;
     for p in pixels.as_chunks_mut::<4>().0 {
         p.swap(0, 2); // BGRA -> RGBA
@@ -304,6 +485,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_sample_dimensions_preserve_native_pixels() {
+        for (w, h) in [(1920, 1080), (3840, 2160), (7680, 4320), (720, 576)] {
+            assert_eq!(source_sample_dimensions(w, h), Some((w as u32, h as u32)));
+        }
+        assert_eq!(source_sample_dimensions(0, 1080), None);
+        assert_eq!(source_sample_dimensions(-1, 1080), None);
+        assert_eq!(source_sample_dimensions(i32::MAX, i32::MAX), None);
+    }
+
+    #[test]
     fn representative_fraction_is_stable_and_varies_by_file() {
         let a = Path::new("series/episode01.mkv");
         let b = Path::new("series/episode02.mkv");
@@ -321,6 +512,86 @@ mod tests {
         {
             assert_eq!(sample_count(duration), count);
         }
+    }
+
+    #[test]
+    fn thumbnail_policy_preserves_standard_and_separates_axes() {
+        let default = ThumbnailPolicy::default();
+        let standard = default.spec(2, 601.0).unwrap();
+        assert_eq!(standard, ThumbnailSpec::standard(2, 120));
+        let low_frequency = ThumbnailPolicy { frequency: ThumbnailFrequency::Low, ..default };
+        let low_resolution = ThumbnailPolicy { resolution: ThumbnailResolution::Low, ..default };
+        assert_eq!(low_frequency.spec(2, 601.0).unwrap(), ThumbnailSpec { count: 60, ..standard });
+        assert_eq!(low_resolution.spec(2, 601.0).unwrap(), ThumbnailSpec { width: 160, height: 90, ..standard });
+    }
+
+    #[test]
+    fn thumbnail_policy_accepts_all_presets_and_rejects_invalid_specs() {
+        use ThumbnailFrequency as F;
+        use ThumbnailResolution as R;
+        for frequency in [F::Low, F::Standard, F::High, F::VeryHigh, F::Ultra] {
+            for resolution in [R::Low, R::Standard, R::High, R::VeryHigh, R::Ultra] {
+                for duration in [30.0, 60.01, 600.01, 3600.01] {
+                    assert!(ThumbnailPolicy { frequency, resolution }.spec(0, duration).is_ok());
+                }
+            }
+        }
+        let standard = ThumbnailSpec::standard(0, 240);
+        assert!(ThumbnailSpec { count: 961, ..standard }.validate().is_err());
+        assert!(ThumbnailSpec { width: 641, ..standard }.validate().is_err());
+        assert!(ThumbnailSpec { height: 0, ..standard }.validate().is_err());
+        assert!(ThumbnailPolicy::default().spec(0, f64::NAN).is_err());
+        assert!(ThumbnailPolicy::default().spec(0, 0.0).is_err());
+    }
+
+    #[test]
+    fn thumbnail_compatibility_is_independent_on_both_axes() {
+        use ThumbnailFrequency as F;
+        use ThumbnailResolution as R;
+        let frequencies = [F::Low, F::Standard, F::High, F::VeryHigh, F::Ultra];
+        let resolutions = [R::Low, R::Standard, R::High, R::VeryHigh, R::Ultra];
+        for duration in [30.0, 60.01, 600.01, 3600.01] {
+            for (fi, frequency) in frequencies.into_iter().enumerate() {
+                for (ri, resolution) in resolutions.into_iter().enumerate() {
+                    let candidate = ThumbnailPolicy { frequency, resolution }.spec(2, duration).unwrap();
+                    for (fj, frequency) in frequencies.into_iter().enumerate() {
+                        for (rj, resolution) in resolutions.into_iter().enumerate() {
+                            let requested = ThumbnailPolicy { frequency, resolution }.spec(2, duration).unwrap();
+                            assert_eq!(candidate.satisfies(requested), fi >= fj && ri >= rj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_compatibility_rejects_different_recipes_and_invalid_specs() {
+        let requested = ThumbnailSpec::standard(2, 240);
+        assert!(!ThumbnailSpec { stream: 3, ..requested }.satisfies(requested));
+        assert!(!ThumbnailSpec { width: 640, height: 480, ..requested }.satisfies(requested));
+        assert!(!ThumbnailSpec { count: 961, ..requested }.satisfies(requested));
+        assert!(!requested.satisfies(ThumbnailSpec { height: 0, ..requested }));
+        let single = ThumbnailSpec { count: 1, ..requested };
+        assert!(!single.satisfies(requested));
+        assert!(!requested.satisfies(single));
+        assert!(ThumbnailSpec { width: 640, height: 360, ..single }.satisfies(single));
+    }
+
+    #[test]
+    fn decoded_set_budget_rejects_oversized_eager_sets() {
+        assert!(validate_decoded_set(240, 135, 480).is_ok());
+        assert!(validate_decoded_set(320, 180, 480).is_ok());
+        assert!(validate_decoded_set(640, 360, 960).is_err());
+        assert!(validate_decoded_set_with_budget(640, 360, 960, 1024 * 1024 * 1024).is_ok());
+        assert!(validate_decoded_set(u32::MAX, u32::MAX, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn thumbnail_policy_serialization_round_trip() {
+        let policy = ThumbnailPolicy { frequency: ThumbnailFrequency::VeryHigh, resolution: ThumbnailResolution::High };
+        let json = serde_json::to_string(&policy).unwrap();
+        assert_eq!(serde_json::from_str::<ThumbnailPolicy>(&json).unwrap(), policy);
     }
 
     #[test]
@@ -349,3 +620,5 @@ mod tests {
 pub mod barcode_cache;
 /// Persistent JPEG cache shared by filmstrip and hover preview.
 pub mod cache;
+
+pub(crate) mod source_barcode;

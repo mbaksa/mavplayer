@@ -4,7 +4,7 @@ use super::collection_browse::{RowKey, first_cached_thumbnail, media_cached_thum
 use super::player::{Drag, PlayerView};
 use super::thumbnails::Preview;
 use super::widgets::{format_time, icon, scrollbar, tooltip};
-use crate::engine::thumbnails::Thumbnail;
+use crate::engine::thumbnails::{Thumbnail, ThumbnailPolicy};
 use crate::fuzzy::{SearchField, SearchQuery};
 use crate::icons::Icon;
 use crate::playlist::collections::summary::{DurationLookup, PlaylistSummary, SummaryCache};
@@ -75,7 +75,7 @@ fn row_height(show_artwork: bool) -> f32 {
 #[derive(Clone, PartialEq)]
 enum ArtworkKey {
     Custom(PlaylistArtwork),
-    Automatic { rows: Vec<RowKey>, directory: PathBuf, color: Hsla },
+    Automatic { rows: Vec<RowKey>, directory: PathBuf, color: Hsla, policy: ThumbnailPolicy },
 }
 
 impl ArtworkKey {
@@ -91,7 +91,10 @@ impl ArtworkKey {
                     return None;
                 }
             },
-            Self::Automatic { rows, color, .. } => first_cached_thumbnail(playlist, rows, settings, *color, cancel)?,
+            Self::Automatic { rows, color, policy, .. } => {
+                let settings = settings.with_thumbnail_policy(*policy);
+                first_cached_thumbnail(playlist, rows, &settings, *color, cancel)?
+            }
         };
         // Keep the decoded row image small while preserving the original aspect
         // ratio and enough pixels for high-DPI displays. Stored artwork is not changed.
@@ -115,6 +118,7 @@ struct ScrubTarget {
     custom_title: Option<String>,
     runtime_title: Option<String>,
     runtime_duration: Option<String>,
+    policy: ThumbnailPolicy,
     directory: PathBuf,
     color: Hsla,
 }
@@ -714,6 +718,28 @@ impl PlayerView {
                 })
                 .enabled(has_files && self.settings.timeline_waveform),
             );
+            for force in [false, true] {
+                let mut entries = vec![
+                    MenuItem::action("All barcode types", move |this, _, cx| {
+                        this.generate_inactive_source_barcodes(collection, id, None, force, cx);
+                    }),
+                    MenuItem::action("Selected barcode types…", move |this, window, cx| {
+                        this.open_inactive_source_barcode_selection(collection, id, force, window, cx);
+                    }),
+                ];
+                for mode in crate::settings::BarcodeImportRules::MODES {
+                    entries.push(MenuItem::action(mode.label(), move |this, _, cx| {
+                        this.generate_inactive_source_barcodes(collection, id, Some(mode), force, cx);
+                    }));
+                }
+                items.push(
+                    MenuItem::submenu(
+                        if force { "Regenerate source barcodes" } else { "Generate missing source barcodes" },
+                        entries,
+                    )
+                    .enabled(has_files),
+                );
+            }
         }
         self.open_playlist_management(id, items, window.mouse_position(), active, cx);
     }
@@ -907,6 +933,11 @@ impl PlayerView {
             custom_title,
             runtime_title,
             runtime_duration,
+            policy: self
+                .playlist_library
+                .playlist_browse_snapshot(playlist)?
+                .thumbnail_quality
+                .resolve(self.settings.collection_thumbnail_policy()),
             directory: self.settings.thumbnail_cache_dir(),
             color: self.theme.accent,
         })
@@ -960,7 +991,7 @@ impl PlayerView {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         scrub.pending = Some(cancel.clone());
-        let settings = self.settings.clone();
+        let settings = self.settings.with_thumbnail_policy(target.policy);
         let worker_cancel = cancel.clone();
         let existing = scrub.pack.take().filter(|(id, dir, _)| *id == target.playlist && dir == &target.directory);
         let task = cx.background_executor().spawn(async move {
@@ -1159,7 +1190,12 @@ impl PlayerView {
                 })
                 .collect()
         };
-        Some(ArtworkKey::Automatic { rows, directory: self.settings.thumbnail_cache_dir(), color: self.theme.accent })
+        Some(ArtworkKey::Automatic {
+            rows,
+            directory: self.settings.thumbnail_cache_dir(),
+            color: self.theme.accent,
+            policy: snapshot.thumbnail_quality.resolve(self.settings.collection_thumbnail_policy()),
+        })
     }
 
     fn request_collection_artwork(&mut self, indices: &[usize], window: &mut Window, cx: &mut Context<Self>) {
@@ -1934,6 +1970,7 @@ mod tests {
             custom_title: Some("Forest".into()),
             runtime_title: None,
             runtime_duration: None,
+            policy: ThumbnailPolicy::default(),
             directory: PathBuf::new(),
             color: gpui::rgb(0x419cff).into(),
         };

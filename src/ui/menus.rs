@@ -291,7 +291,15 @@ impl PlayerView {
 
     fn menu_management(&self, cx: &App) -> Vec<M> {
         let mut items = self.history_menu_items(cx);
-        items.extend([M::Separator, self.transfers_menu_item(), M::Separator, self.recycle_bin_menu_item()]);
+        items.extend([
+            M::Separator,
+            M::action("Background Tasks…", |this, w, cx| {
+                this.show_dialog(super::dialogs::Dialog::BackgroundTasks, w, cx)
+            }),
+            self.transfers_menu_item(),
+            M::Separator,
+            self.recycle_bin_menu_item(),
+        ]);
         items
     }
 
@@ -390,11 +398,7 @@ impl PlayerView {
                             this.player.seek(start, false, true)
                         })
                         .selected(cur);
-                        if let Some(preview) = self.thumbnails.for_chapter(&st, &self.settings, c.start, c.end) {
-                            item.thumbnail(preview)
-                        } else {
-                            item
-                        }
+                        item.chapter_thumbnail(&st, c.start, c.end)
                     })
                     .collect()
             })

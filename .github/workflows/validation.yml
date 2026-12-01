@@ -33,7 +33,13 @@ jobs:
         with: { submodules: true }
       - run: cargo fmt --check
       - run: cargo check --locked --release --tests
-      - run: cargo test --locked --release
+      # Run these explicitly so concurrency regressions are visible in CI logs.
+      - name: Cross-process cache replacement
+        run: cargo test --locked --release cache_concurrent_process_replacement -- --test-threads=1
+      - name: Background task control and recovery
+        run: cargo test --locked --release background_tasks_
+      - name: Full regression suite
+        run: cargo test --locked --release
       - run: cargo build --locked --release
       - name: Check without DVD menus
         run: MAVPLAYER_NO_DVDNAV=1 cargo check --locked --release --tests
@@ -58,7 +64,13 @@ jobs:
           (Join-Path $ffmpeg 'bin') >> $env:GITHUB_PATH
       - run: cargo fmt --check
       - run: cargo check --locked --release --tests
-      - run: cargo test --locked --release
+      # Run these explicitly so concurrency regressions are visible in CI logs.
+      - name: Cross-process cache replacement
+        run: cargo test --locked --release cache_concurrent_process_replacement -- --test-threads=1
+      - name: Background task control and recovery
+        run: cargo test --locked --release background_tasks_
+      - name: Full regression suite
+        run: cargo test --locked --release
       - run: cargo build --locked --release
 
   macos:
@@ -94,5 +106,11 @@ jobs:
         run: echo "PKG_CONFIG_PATH=$PWD/ffmpeg-build/prefix/lib/pkgconfig" >> "$GITHUB_ENV"
       - run: cargo fmt --check
       - run: cargo check --locked --release --tests --features static-ffmpeg
-      - run: cargo test --locked --release --features static-ffmpeg
+      # Run these explicitly so concurrency regressions are visible in CI logs.
+      - name: Cross-process cache replacement
+        run: cargo test --locked --release --features static-ffmpeg cache_concurrent_process_replacement -- --test-threads=1
+      - name: Background task control and recovery
+        run: cargo test --locked --release --features static-ffmpeg background_tasks_
+      - name: Full regression suite
+        run: cargo test --locked --release --features static-ffmpeg
       - run: cargo build --locked --release --features static-ffmpeg

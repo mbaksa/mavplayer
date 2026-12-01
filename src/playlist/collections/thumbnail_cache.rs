@@ -26,7 +26,30 @@ pub(crate) struct Selection {
     pub path: PathBuf,
     pub stream: usize,
     pub count: u32,
+    #[serde(default = "legacy_width")]
+    pub width: u32,
+    #[serde(default = "legacy_height")]
+    pub height: u32,
     pub target: f64,
+}
+
+// MAVPLJ02 records written before profile support used these fixed dimensions.
+fn legacy_width() -> u32 {
+    240
+}
+fn legacy_height() -> u32 {
+    135
+}
+
+impl Selection {
+    pub(crate) fn spec(&self) -> crate::engine::thumbnails::ThumbnailSpec {
+        crate::engine::thumbnails::ThumbnailSpec {
+            stream: self.stream,
+            count: self.count,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 /// Same cheap media identity used by the general thumbnail cache. Missing
@@ -995,6 +1018,22 @@ impl Pack {
         })
     }
 
+    /// Reuse a video representative only for the same source and requested
+    /// frame choice. Audio and single-frame recipes retain exact matching.
+    pub(crate) fn compatible_selection(&self, item: PlaylistItemId, requested: &Selection) -> Option<Selection> {
+        let stored = self.browse_selection(item, &requested.path)?;
+        if stored == *requested
+            || (stored.count > 1
+                && requested.count > 1
+                && stored.target == requested.target
+                && stored.spec().satisfies(requested.spec()))
+        {
+            Some(stored)
+        } else {
+            None
+        }
+    }
+
     pub fn invalidate_path(&mut self, path: &Path) -> io::Result<()> {
         let affected: Vec<_> = self
             .entries
@@ -1107,7 +1146,14 @@ mod tests {
             let live = PlaylistItemId::new();
             let unknown = PlaylistItemId::new();
             let invalidated = PlaylistItemId::new();
-            let selection = Selection { path: root.join("offline.mp4"), stream: 0, count: 20, target: 5.0 };
+            let selection = Selection {
+                path: root.join("offline.mp4"),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 5.0,
+            };
             let mut pack = Pack::open(&root, playlist)?;
             pack.append(live, selection.clone(), 4.0, b"old")?;
             let obsolete = pack.end - 8;
@@ -1164,8 +1210,10 @@ mod tests {
             let copied_video = PlaylistItemId::new();
             let copied_audio = PlaylistItemId::new();
             let missing = PlaylistItemId::new();
-            let video_selection = Selection { path: "offline.mp4".into(), stream: 0, count: 20, target: 5.0 };
-            let audio_selection = Selection { path: "offline.flac".into(), stream: 0, count: 0, target: 0.0 };
+            let video_selection =
+                Selection { path: "offline.mp4".into(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
+            let audio_selection =
+                Selection { path: "offline.flac".into(), stream: 0, count: 0, width: 240, height: 135, target: 0.0 };
             let peaks = vec![[-100, 200]; 4096];
             let mut reader = Pack::open(&root, source)?;
             reader.append(video, video_selection.clone(), 4.0, b"jpeg")?;
@@ -1205,7 +1253,8 @@ mod tests {
             let source = PlaylistId::new();
             let destination = PlaylistId::new();
             let item = PlaylistItemId::new();
-            let selection = Selection { path: "offline.mp4".into(), stream: 0, count: 20, target: 5.0 };
+            let selection =
+                Selection { path: "offline.mp4".into(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
             let entries = [TransferEntry { source: item, destination: item, selection: selection.clone() }];
             assert_eq!(transfer_entries(&root, source, destination, &entries)?, 0);
             assert!(!root.exists());
@@ -1240,7 +1289,8 @@ mod tests {
             let source = PlaylistId::new();
             let destination = PlaylistId::new();
             let item = PlaylistItemId::new();
-            let selection = Selection { path: "offline.mp4".into(), stream: 0, count: 20, target: 5.0 };
+            let selection =
+                Selection { path: "offline.mp4".into(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
             let mut writer = Pack::open(&root, source)?;
             writer.append(item, selection.clone(), 4.0, b"jpeg")?;
             drop(writer);
@@ -1271,7 +1321,8 @@ mod tests {
             fs::write(&path, b"original")?;
             let playlist = PlaylistId::new();
             let item = PlaylistItemId::new();
-            let selection = Selection { path: path.clone(), stream: 0, count: 20, target: 5.0 };
+            let selection =
+                Selection { path: path.clone(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
             let mut pack = Pack::open(&root, playlist)?;
             pack.append(item, selection.clone(), 5.0, b"jpeg")?;
             assert!(pack.contains(item, &selection));
@@ -1299,8 +1350,8 @@ mod tests {
             fs::create_dir_all(&root)?;
             let path = root.join("media.mp4");
             fs::write(&path, b"unchanged media")?;
-            let video = Selection { path: path.clone(), stream: 0, count: 20, target: 5.0 };
-            let audio = Selection { path: path.clone(), stream: 0, count: 0, target: 0.0 };
+            let video = Selection { path: path.clone(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
+            let audio = Selection { path: path.clone(), stream: 0, count: 0, width: 240, height: 135, target: 0.0 };
             let other_stream = Selection { stream: 1, ..video.clone() };
             let item = PlaylistItemId::new();
             let audio_item = PlaylistItemId::new();
@@ -1353,7 +1404,8 @@ mod tests {
         let result = (|| {
             let playlist = PlaylistId::new();
             let item = PlaylistItemId::new();
-            let selection = Selection { path: "offline.flac".into(), stream: 0, count: 0, target: 0.0 };
+            let selection =
+                Selection { path: "offline.flac".into(), stream: 0, count: 0, width: 240, height: 135, target: 0.0 };
             let peaks = vec![[-100, 200]; 4096];
             let mut pack = Pack::open(&root, playlist)?;
             pack.append_waveform(item, selection.clone(), b"mask", &peaks)?;
@@ -1376,7 +1428,8 @@ mod tests {
             assert!(Pack::open_for_browse(&root, playlist, &cancel).is_err());
             assert!(!root.exists());
             let item = PlaylistItemId::new();
-            let selection = Selection { path: "offline.mp4".into(), stream: 0, count: 20, target: 2.0 };
+            let selection =
+                Selection { path: "offline.mp4".into(), stream: 0, count: 20, width: 240, height: 135, target: 2.0 };
             let mut writer = Pack::open(&root, playlist)?;
             writer.append(item, selection.clone(), 2.0, b"jpeg")?;
             writer.file.seek(SeekFrom::End(0))?;
@@ -1412,7 +1465,14 @@ mod tests {
             let clean = PlaylistId::new();
             let broken = PlaylistId::new();
             let item = PlaylistItemId::new();
-            let selection = Selection { path: root.join("offline.mp4"), stream: 0, count: 20, target: 5.0 };
+            let selection = Selection {
+                path: root.join("offline.mp4"),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 5.0,
+            };
             let cancel = AtomicBool::new(false);
             let _normal_workspace = super::super::maintenance_lock::workspace_access(&config)?;
             let mut active = Pack::open(&cache, busy)?;
@@ -1477,7 +1537,14 @@ mod tests {
             let playlist = PlaylistId::new();
             let live = PlaylistItemId::new();
             let gone = PlaylistItemId::new();
-            let selection = Selection { path: root.join("offline.mp4"), stream: 0, count: 20, target: 5.0 };
+            let selection = Selection {
+                path: root.join("offline.mp4"),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 5.0,
+            };
             let cancel = AtomicBool::new(false);
             let mut pack = Pack::open(&cache, playlist)?;
             pack.append(live, selection.clone(), 4.0, b"old")?;
@@ -1531,7 +1598,14 @@ mod tests {
             let dir = cache.join("playlist-v2");
             let playlist = PlaylistId::new();
             let item = PlaylistItemId::new();
-            let selection = Selection { path: root.join("offline.mp4"), stream: 0, count: 20, target: 5.0 };
+            let selection = Selection {
+                path: root.join("offline.mp4"),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 5.0,
+            };
             let cancel = AtomicBool::new(false);
             let mut pack = Pack::open(&cache, playlist)?;
             pack.append(item, selection.clone(), 4.0, b"old")?;
@@ -1597,7 +1671,7 @@ mod tests {
             fs::write(paths.collection_manifest(collection.id), serde_json::to_vec(&collection)?)?;
             fs::write(paths.playlist_manifest(collection.id, playlist.id), serde_json::to_vec(&playlist)?)?;
             assert!(inspect_cache_inventory(&config, &cache, &cancel)?.packs.is_empty());
-            let selection = Selection { path: media, stream: 0, count: 20, target: 5.0 };
+            let selection = Selection { path: media, stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
             let mut pack = Pack::open(&cache, playlist.id)?;
             pack.append(item.id, selection.clone(), 4.0, b"old")?;
             pack.append(item.id, selection.clone(), 5.0, b"new")?;
@@ -1678,13 +1752,84 @@ mod tests {
     }
 
     #[test]
+    fn pack_profile_legacy_selection_and_resolution_identity() -> io::Result<()> {
+        let legacy = serde_json::json!({"path": "offline.mp4", "stream": 0, "count": 20, "target": 5.0});
+        let selection: Selection = serde_json::from_value(legacy).unwrap();
+        assert_eq!(selection.spec(), crate::engine::thumbnails::ThumbnailSpec::standard(0, 20));
+        let high = Selection { width: 640, height: 360, ..selection.clone() };
+        let roundtrip: Selection = serde_json::from_value(serde_json::to_value(&high).unwrap()).unwrap();
+        assert_eq!(roundtrip, high);
+        assert_ne!(selection, high);
+        let root = std::env::temp_dir().join(format!("mav-pack-profile-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let playlist = PlaylistId::new();
+            let item = PlaylistItemId::new();
+            let mut pack = Pack::open(&root, playlist)?;
+            pack.append(item, selection.clone(), 5.0, b"standard jpeg")?;
+            assert!(pack.contains(item, &selection));
+            assert!(!pack.contains(item, &high));
+            assert!(pack.read(item, &high)?.is_none());
+            pack.append(item, high.clone(), 5.0, b"high jpeg")?;
+            drop(pack);
+            let mut pack = Pack::open(&root, playlist)?;
+            assert_eq!(pack.browse_selection(item, &high.path), Some(high.clone()));
+            assert_eq!(pack.read(item, &high)?, Some((5.0, b"high jpeg".to_vec())));
+            assert!(pack.read(item, &selection)?.is_none());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    #[test]
+    fn pack_compatible_profile_preserves_actual_recipe_and_target() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("mav-pack-compatible-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let item = PlaylistItemId::new();
+            let mut pack = Pack::open(&root, PlaylistId::new())?;
+            let requested = Selection {
+                path: root.join("offline.mp4"),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 5.0,
+            };
+            let rich = Selection { count: 80, width: 640, height: 360, ..requested.clone() };
+            pack.append(item, rich.clone(), 5.0, b"jpeg")?;
+            assert_eq!(pack.compatible_selection(item, &requested), Some(rich.clone()));
+            assert_eq!(pack.read(item, &rich)?, Some((5.0, b"jpeg".to_vec())));
+            for incompatible in [
+                Selection { target: 6.0, ..requested.clone() },
+                Selection { stream: 1, ..requested.clone() },
+                Selection { count: 0, ..requested.clone() },
+                Selection { count: 1, ..requested.clone() },
+                Selection { count: 120, ..requested.clone() },
+                Selection { path: root.join("other.mp4"), ..requested.clone() },
+            ] {
+                assert!(pack.compatible_selection(item, &incompatible).is_none());
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    #[test]
     fn packed_jpeg_roundtrip_and_partial_tail() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("mav-pack-{}", uuid::Uuid::new_v4()));
         let result = (|| {
             let playlist = PlaylistId::new();
             let item = PlaylistItemId::new();
             let other = PlaylistItemId::new();
-            let selection = Selection { path: "unavailable.mp4".into(), stream: 0, count: 20, target: 5.0 };
+            let selection = Selection {
+                path: "unavailable.mp4".into(),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 5.0,
+            };
             let mut pack = Pack::open(&root, playlist)?;
             pack.append(item, selection.clone(), 4.0, b"first jpeg")?;
             pack.append(other, selection.clone(), 6.0, b"other jpeg")?;

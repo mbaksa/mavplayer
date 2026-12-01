@@ -13,16 +13,7 @@ use gpui::{
 };
 
 pub(super) const MAIN: [V; 4] = [V::None, V::Filmstrip, V::Waveform, V::FilmstripWaveform];
-pub(super) const BARCODES: [V; 8] = [
-    V::BarcodeAverage,
-    V::BarcodeCompressed,
-    V::DominantColors,
-    V::Luma,
-    V::LumaRange,
-    V::Saturation,
-    V::VisualComplexity,
-    V::FrameDifference,
-];
+pub(super) const BARCODES: [V; 8] = crate::settings::BarcodeImportRules::MODES;
 
 fn label(mode: V) -> &'static str {
     match mode {
@@ -489,7 +480,7 @@ impl PlayerView {
                 audio,
                 "Rebuild the waveform for the selected audio stream.",
                 |this, _, _, cx| {
-                    this.thumbnails.waveform.regenerate(&this.player, &this.settings);
+                    this.regenerate_current_waveform(cx);
                     cx.notify();
                 },
                 cx,
@@ -502,7 +493,7 @@ impl PlayerView {
                 "Rebuild the filmstrip thumbnails and the audio waveform.",
                 |this, _, _, cx| {
                     this.regenerate_thumbnails(cx);
-                    this.thumbnails.waveform.regenerate(&this.player, &this.settings);
+                    this.regenerate_current_waveform(cx);
                     cx.notify();
                 },
                 cx,

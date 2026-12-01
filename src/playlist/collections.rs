@@ -8,9 +8,11 @@ pub(crate) mod maintenance_lock;
 pub(crate) mod replay;
 pub(crate) mod storage;
 // The background Collection panel will consume the summary API in 11A.8c.3b.3.
+pub(crate) mod import_rules;
 #[allow(dead_code)]
 pub(crate) mod summary;
 pub(crate) mod thumbnail_cache;
+pub(crate) mod thumbnail_quality;
 pub(crate) mod transaction_history;
 pub(crate) mod transfer;
 // Storage API is wired into deletion and restoration in the next subphase.
@@ -190,14 +192,23 @@ pub(crate) struct PlaylistManifest {
     pub version: u32,
     pub id: PlaylistId,
     pub name: String,
+    #[serde(default = "default_playlist_autosave")]
     pub autosave: bool,
     #[serde(default)]
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork: Option<artwork::PlaylistArtwork>,
+    #[serde(default, skip_serializing_if = "thumbnail_quality::ThumbnailOverrides::is_inherited")]
+    pub thumbnail_quality: thumbnail_quality::ThumbnailOverrides,
+    #[serde(default, skip_serializing_if = "import_rules::ImportOverrides::is_inherited")]
+    pub import_rules: import_rules::ImportOverrides,
     pub entries: Vec<PlaylistEntry>,
     pub current: Option<PlaylistItemId>,
     pub position: Option<f64>,
+}
+
+fn default_playlist_autosave() -> bool {
+    true
 }
 
 impl PlaylistManifest {
@@ -206,9 +217,11 @@ impl PlaylistManifest {
             version: FORMAT_VERSION,
             id: PlaylistId::new(),
             name,
-            autosave: false,
+            autosave: true,
             revision: 0,
             artwork: None,
+            thumbnail_quality: Default::default(),
+            import_rules: Default::default(),
             entries: Vec::new(),
             current: None,
             position: None,
@@ -282,6 +295,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playlist_autosave_default_preserves_explicit_false() {
+        let mut playlist = PlaylistManifest::new("Playlist".into());
+        assert!(playlist.autosave);
+        let mut legacy = serde_json::to_value(&playlist).unwrap();
+        legacy.as_object_mut().unwrap().remove("autosave");
+        assert!(serde_json::from_value::<PlaylistManifest>(legacy).unwrap().autosave);
+        playlist.autosave = false;
+        let restored: PlaylistManifest = serde_json::from_value(serde_json::to_value(playlist).unwrap()).unwrap();
+        assert!(!restored.autosave);
+    }
+
+    #[test]
     fn collection_and_playlist_manifests_roundtrip() {
         let mut collection = CollectionManifest::new("My videos".into());
         let mut playlist = PlaylistManifest::new("Film tests".into());
@@ -322,6 +347,19 @@ mod tests {
         let restored: PlaylistManifest = serde_json::from_value(json).unwrap();
         assert_eq!(restored.artwork, None);
         assert_eq!(restored.validate(), Ok(()));
+    }
+
+    #[test]
+    fn playlist_thumbnail_quality_manifest_roundtrip() {
+        use crate::engine::thumbnails::ThumbnailResolution;
+        let mut playlist = PlaylistManifest::new("Playlist".into());
+        let legacy = serde_json::to_value(&playlist).unwrap();
+        assert!(legacy.get("thumbnail_quality").is_none());
+        assert!(serde_json::from_value::<PlaylistManifest>(legacy).unwrap().thumbnail_quality.is_inherited());
+        playlist.thumbnail_quality.resolution = Some(ThumbnailResolution::Ultra);
+        let restored: PlaylistManifest = serde_json::from_str(&serde_json::to_string(&playlist).unwrap()).unwrap();
+        assert_eq!(restored, playlist);
+        assert!(restored.thumbnail_quality.frequency.is_none());
     }
 
     #[test]

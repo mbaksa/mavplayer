@@ -2,6 +2,10 @@
 //! Rendering lives in `render.rs`, dialogs in `dialogs.rs`, menus in `menus.rs`.
 
 use super::actions::*;
+use super::background_tasks::{
+    ControlStatus, GenerationCheckpoint, GenerationCheckpointOwner, GenerationQueue, PersistedGeneration, TaskControl,
+    TaskId, TaskInfo, TaskKind, TaskRegistry, TaskState,
+};
 use super::dialogs::Dialog;
 use super::menu::OpenMenu;
 use super::text_input::{InputEvent, TextInput};
@@ -30,6 +34,39 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Capture import eligibility by runtime row ID before asynchronous probing.
+/// Duplicate sources may share a probe but not import eligibility.
+fn take_playlist_probe_jobs(
+    playlist: &mut Playlist,
+    imported: std::ops::Range<usize>,
+) -> (Vec<(u64, MediaSource)>, std::collections::HashSet<u64>) {
+    let mut imported_ids = std::collections::HashSet::new();
+    let todo = playlist
+        .items
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, item)| !item.probed && matches!(item.source, MediaSource::File(_)))
+        .map(|(index, item)| {
+            item.probed = true;
+            if imported.contains(&index) {
+                imported_ids.insert(item.id);
+            }
+            (item.id, item.source.clone())
+        })
+        .collect();
+    (todo, imported_ids)
+}
+
+/// A reactivated playlist can assign new runtime IDs to the same durable rows.
+/// Never redirect a probe to a different occurrence of the same source.
+fn imported_runtime_id(
+    playlist: &Playlist,
+    persistent: playlist::collections::PlaylistItemId,
+    source: &MediaSource,
+) -> Option<u64> {
+    playlist.items.iter().find(|item| item.persistent_id == persistent && &item.source == source).map(|item| item.id)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryScope {
@@ -256,6 +293,17 @@ pub struct ModalDragOrigin {
 
 type ParkedPlaylistHistoryEntry =
     (playlist::collections::PlaylistId, String, PlaylistSnapshot, playlist::ParkedPlaylistHistory);
+struct ImportPackTarget {
+    collection: Option<playlist::collections::CollectionId>,
+    playlist: playlist::collections::PlaylistId,
+    item: playlist::collections::PlaylistItemId,
+    path: PathBuf,
+    stream: usize,
+    policy: engine::thumbnails::ThumbnailPolicy,
+    directory: PathBuf,
+    ready_duration: Option<f64>,
+}
+
 type ParkedPlaylistHistories = VecDeque<ParkedPlaylistHistoryEntry>;
 
 struct ClosedCollectionHistory {
@@ -286,6 +334,201 @@ impl ClosedCollectionHistory {
 
     fn is_empty(&self) -> bool {
         self.collection.is_empty() && self.playlists.is_empty()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SourceBarcodeImportJob {
+    path: PathBuf,
+    stream: usize,
+    directory: PathBuf,
+    rules: crate::settings::BarcodeImportRules,
+    profiles: crate::settings::SourceBarcodeProfiles,
+    force: bool,
+}
+
+#[derive(Default)]
+struct SourceBarcodeImportQueue {
+    pending: VecDeque<(TaskId, SourceBarcodeImportJob)>,
+    running: Option<(
+        TaskId,
+        SourceBarcodeImportJob,
+        Arc<AtomicBool>,
+        Arc<engine::thumbnails::GenerationProgress>,
+        Arc<TaskControl>,
+    )>,
+}
+
+/// Rehydrate source-level requests through the same enqueue paths as live work.
+/// No media probing, playlist activation or cache writes are performed here.
+fn restore_generation_jobs(
+    checkpoint: GenerationCheckpoint,
+    settings: &Settings,
+    previews: &mut super::playlist_thumbnails::PlaylistPreviews,
+    waveform: &mut super::waveform::Waveform,
+    barcodes: &mut SourceBarcodeImportQueue,
+    registry: &mut TaskRegistry,
+) -> std::io::Result<()> {
+    let directory = settings.thumbnail_cache_dir();
+    if checkpoint.cache_directory != directory {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Generation queue belongs to another cache directory",
+        ));
+    }
+    for job in checkpoint.jobs {
+        match job {
+            PersistedGeneration::Thumbnail { path, stream, single, missing_only, policy } => {
+                previews.restore_generation(path, stream, single, missing_only, policy);
+            }
+            PersistedGeneration::Waveform { path, stream, force } => {
+                waveform.protect_import_generation(&path);
+                waveform.enqueue(path, stream, settings, force);
+            }
+            PersistedGeneration::SourceBarcodes { path, stream, rules, profiles, force } => {
+                barcodes.enqueue(
+                    SourceBarcodeImportJob { path, stream, directory: directory.clone(), rules, profiles, force },
+                    registry,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SourceBarcodeImportQueue {
+    fn enqueue(&mut self, job: SourceBarcodeImportJob, registry: &mut TaskRegistry) {
+        if job.rules.enabled_modes().next().is_none()
+            || self.pending.iter().any(|(_, pending)| pending == &job)
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|(_, active, stop, _, _)| active == &job && !stop.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        let count = job.rules.enabled_modes().count();
+        let id = registry.insert(TaskInfo {
+            kind: TaskKind::SourceBarcodes,
+            path: job.path.clone(),
+            stream: Some(job.stream),
+            cache_directory: job.directory.clone(),
+            description: format!(
+                "{} {} barcode type(s)",
+                if job.force { "Regenerate" } else { "Generate missing" },
+                count
+            ),
+        });
+        self.pending.push_back((id, job));
+    }
+
+    fn generation_checkpoint_jobs(&self, directory: &Path) -> Vec<PersistedGeneration> {
+        let encode = |job: &SourceBarcodeImportJob| PersistedGeneration::SourceBarcodes {
+            path: job.path.clone(),
+            stream: job.stream,
+            rules: job.rules.clone(),
+            profiles: job.profiles.clone(),
+            force: job.force,
+        };
+        let mut jobs = Vec::new();
+        if let Some((_, job, stop, _, _)) = &self.running
+            && !stop.load(Ordering::Relaxed)
+            && job.directory == directory
+        {
+            jobs.push(encode(job));
+        }
+        jobs.extend(self.pending.iter().filter(|(_, job)| job.directory == directory).map(|(_, job)| encode(job)));
+        jobs
+    }
+
+    fn prioritize(&mut self, id: TaskId) -> bool {
+        let Some(index) = self.pending.iter().position(|(task, _)| *task == id) else {
+            return false;
+        };
+        if index != 0 {
+            let job = self.pending.remove(index).expect("located barcode job");
+            self.pending.push_front(job);
+        }
+        true
+    }
+
+    fn retain_directory(&mut self, directory: &Path, registry: &mut TaskRegistry) {
+        self.pending.retain(|(id, job)| {
+            if job.directory == directory {
+                return true;
+            }
+            registry.transition(*id, TaskState::Cancelled, None);
+            false
+        });
+        if let Some((id, job, stop, _, control)) = &self.running
+            && job.directory != directory
+        {
+            registry.transition(*id, TaskState::Cancelling, None);
+            stop.store(true, Ordering::Relaxed);
+            control.cancel();
+        }
+    }
+
+    fn cancel(&mut self, id: TaskId, registry: &mut TaskRegistry) -> bool {
+        if let Some(index) = self.pending.iter().position(|(queued, _)| *queued == id) {
+            if !registry.transition(id, TaskState::Cancelled, None) {
+                return false;
+            }
+            self.pending.remove(index);
+            return true;
+        }
+        if let Some((running, _, stop, _, control)) = &self.running
+            && *running == id
+            && registry.transition(id, TaskState::Cancelling, None)
+        {
+            stop.store(true, Ordering::Relaxed);
+            control.cancel();
+            return true;
+        }
+        false
+    }
+
+    fn cancel_all(&mut self, registry: &mut TaskRegistry) -> bool {
+        let mut changed = !self.pending.is_empty();
+        registry.cancel_queued_batch(self.pending.drain(..).map(|(id, _)| id));
+        if let Some(id) = self.running.as_ref().map(|(id, _, _, _, _)| *id) {
+            changed |= self.cancel(id, registry);
+        }
+        changed
+    }
+
+    fn pause(&self, id: TaskId, registry: &mut TaskRegistry) -> bool {
+        let Some((active, _, _, _, control)) = &self.running else { return false };
+        if *active != id || !registry.transition(id, TaskState::Pausing, None) {
+            return false;
+        }
+        control.pause()
+    }
+
+    fn resume(&self, id: TaskId, registry: &mut TaskRegistry) -> bool {
+        let Some((active, _, _, _, control)) = &self.running else { return false };
+        if *active != id || !registry.transition(id, TaskState::Running, None) {
+            return false;
+        }
+        control.resume()
+    }
+
+    fn poll_progress(&self, registry: &mut TaskRegistry) {
+        if let Some((id, _, _, progress, control)) = &self.running {
+            registry.progress(*id, progress.snapshot().1 as u8);
+            if control.status() == ControlStatus::Paused {
+                registry.transition(*id, TaskState::Paused, None);
+            }
+        }
+    }
+}
+
+impl Drop for SourceBarcodeImportQueue {
+    fn drop(&mut self) {
+        if let Some((_, _, stop, _, control)) = &self.running {
+            stop.store(true, Ordering::Relaxed);
+            control.cancel();
+        }
     }
 }
 
@@ -363,6 +606,11 @@ pub struct PlayerView {
     pub menu: Option<OpenMenu>,
     pub media_keys: Option<super::media_keys::MediaKeys>,
     pub dialog: Option<Dialog>,
+    pub(super) barcode_dialog_ids: Vec<u64>,
+    pub(super) barcode_dialog_inactive: bool,
+    pub(super) barcode_dialog_rules: crate::settings::BarcodeImportRules,
+    pub(super) barcode_dialog_owner: Option<playlist::collections::CollectionId>,
+    pub(super) barcode_dialog_playlist: Option<playlist::collections::PlaylistId>,
     pub(super) transaction_rows: Vec<super::menu::MenuItem>,
     pub(super) transaction_refresh_at: Instant,
     pub(super) trash_selection: HashMap<uuid::Uuid, TrashSelection>,
@@ -384,6 +632,15 @@ pub struct PlayerView {
     pub seek_hover: Option<f32>,
     pub(super) thumbnails: super::thumbnails::TimelineThumbnails,
     pub(super) playlist_previews: super::playlist_thumbnails::PlaylistPreviews,
+    import_pack_targets: Vec<ImportPackTarget>,
+    generation_request_epoch: u64,
+    source_barcode_import: SourceBarcodeImportQueue,
+    pub(super) background_tasks: TaskRegistry,
+    generation_checkpoint_owner: Option<GenerationCheckpointOwner>,
+    generation_checkpoint_at: Instant,
+    pub(super) background_cancel_confirmation: bool,
+    pub(super) background_kind_filter: Option<TaskKind>,
+    pub(super) background_state_filter: Option<TaskState>,
     pub(super) cache_badges: super::cache_badges::CacheBadges,
     pub scrub: Option<Scrub>,
     /// The playlist beside the video in a window (saved in settings).
@@ -628,6 +885,7 @@ impl PlayerView {
                             && (v.settings.playlist_thumbnails.inline()
                                 || v.menu.as_ref().is_some_and(|m| m.playlist_item.is_some()));
                         let mut changed = v.playlist_previews.update_inline(visible);
+                        v.flush_import_pack_targets();
                         changed |= v.cache_badges.update(
                             v.playlist_shown(),
                             v.playlist_library.active_playlist_id(),
@@ -690,6 +948,15 @@ impl PlayerView {
                 return;
             }
             let Some(me) = me.upgrade() else { return };
+            if me.read(cx).dialog == Some(Dialog::BackgroundTasks) && me.read(cx).background_cancel_confirmation {
+                // Keep shortcuts away from the underlying panel and playback.
+                // Escape and Enter both choose the safe default (Keep tasks).
+                cx.stop_propagation();
+                if matches!(ev.keystroke.key.as_str(), "escape" | "enter") {
+                    me.update(cx, |v, cx| v.close_dialog(window, cx));
+                }
+                return;
+            }
             if ev.keystroke.key == "a"
                 && ev.keystroke.modifiers.control
                 && !ev.keystroke.modifiers.alt
@@ -870,6 +1137,11 @@ impl PlayerView {
             menu: None,
             media_keys,
             dialog: None,
+            barcode_dialog_ids: Vec::new(),
+            barcode_dialog_inactive: false,
+            barcode_dialog_rules: Default::default(),
+            barcode_dialog_owner: None,
+            barcode_dialog_playlist: None,
             transaction_rows: Vec::new(),
             transaction_refresh_at: Instant::now(),
             trash_selection: HashMap::new(),
@@ -888,6 +1160,15 @@ impl PlayerView {
             seek_hover: None,
             thumbnails: Default::default(),
             playlist_previews: super::playlist_thumbnails::PlaylistPreviews::with_wake(preview_tx.clone()),
+            import_pack_targets: Vec::new(),
+            generation_request_epoch: 0,
+            source_barcode_import: SourceBarcodeImportQueue::default(),
+            background_tasks: TaskRegistry::default(),
+            generation_checkpoint_owner: None,
+            generation_checkpoint_at: Instant::now(),
+            background_cancel_confirmation: false,
+            background_kind_filter: None,
+            background_state_filter: None,
             cache_badges: super::cache_badges::CacheBadges::with_wake(preview_tx),
             playlist_artwork_preview: Default::default(),
             playlist_artwork_request: 0,
@@ -940,9 +1221,11 @@ impl PlayerView {
             settings,
             _subs: subs,
         };
+        v.refresh_collection_thumbnail_quality();
+        v.recover_generation_checkpoint_on_startup();
         window.set_window_title("MavPlayer");
         if !sources.is_empty() {
-            v.playlist.add(sources);
+            let range = v.playlist.add(sources);
             if restored_position.is_some() {
                 for (item, id) in v.playlist.items.iter_mut().zip(&v.playlist_library.snapshot().ids) {
                     item.persistent_id = *id;
@@ -956,7 +1239,11 @@ impl PlayerView {
                     }
                 }
             }
-            v.probe_playlist(cx);
+            if restored_position.is_some() {
+                v.probe_playlist(cx);
+            } else {
+                v.probe_playlist_import(range, cx);
+            }
             if let Some(index) = start_index.filter(|&i| i < v.playlist.items.len()) {
                 let paused = if restored_position.is_some() {
                     v.settings.startup_playlist_playback.paused()
@@ -1284,8 +1571,11 @@ impl PlayerView {
     }
 
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task_revision = self.background_tasks.revision();
+        let task_count = self.background_tasks.unfinished_count();
         self.update_playlist_autohide(window, cx);
         self.poll_generation_epoch(window, cx);
+        self.start_source_barcode_import(cx);
         self.update_trash_previews(window, cx);
         // Do not cancel a running extraction just because another window changed
         // the cache. Refresh the current timeline once its workers are idle.
@@ -1323,14 +1613,20 @@ impl PlayerView {
             let duration = item.duration.unwrap_or_default();
             let target = key.representative_time(&self.settings, duration, item.thumbnail_selection);
             let default = duration * crate::engine::thumbnails::representative_fraction(&key.path);
-            if self.thumbnails.for_playlist(&key.path, key.stream, key.count, target).is_none()
+            if self.thumbnails.for_playlist(&key.path, key.spec(), target).is_none()
                 && self.playlist_previews.cached_representative(&key, target, default).is_none()
             {
                 let _ = self.playlist_previews.inline_pair(&key, target, default);
             }
         }
-        let (playlist_changed, retired) =
-            self.playlist_previews.update(&self.settings, playlist_shown, panel_item, &self.thumbnails, &current);
+        let (playlist_changed, retired) = self.playlist_previews.update(
+            &self.settings,
+            playlist_shown,
+            panel_item,
+            &self.thumbnails,
+            &current,
+            &mut self.background_tasks,
+        );
         self.retired.extend(retired.into_iter().map(|id| (id, RETIRE_AFTER)));
         changed |= playlist_changed;
         if let Some(message) = self.playlist_previews.take_message() {
@@ -1378,12 +1674,17 @@ impl PlayerView {
                 })
                 .collect();
             self.playlist_previews.refresh_pack_rows(&key.path, rows, regenerated);
+            self.finish_import_pack_targets(&key, duration);
             if regenerated {
                 self.collection_panel.invalidate_media_previews();
                 self.cache_badges.invalidate_media(&key.path);
                 changed = true;
             }
         }
+        if !self.playlist_previews.has_generation() {
+            self.import_pack_targets.retain(|target| target.ready_duration.is_some());
+        }
+        self.flush_import_pack_targets();
         // A regeneration can finish while the pointer is stationary over a playlist.
         changed |= self.validate_collection_scrub(window, cx);
         self.request_collection_scrub(window, cx);
@@ -1404,6 +1705,10 @@ impl PlayerView {
             changed = true;
         }
         self.save_volume_soon();
+        if self.generation_checkpoint_at.elapsed() >= Duration::from_secs(2) {
+            self.generation_checkpoint_at = Instant::now();
+            self.save_generation_checkpoint();
+        }
         if self.playlist_save_at.elapsed() >= Duration::from_secs(1) {
             self.playlist_save_at = Instant::now();
             if self.playlist_library.autosave() || self.playlist_library.is_temporary() {
@@ -1828,12 +2133,16 @@ impl PlayerView {
             self.was_fullscreen = window.is_fullscreen();
             changed = true;
         }
-        if changed {
+        if changed
+            || task_count != self.background_tasks.unfinished_count()
+            || (matches!(self.dialog, Some(Dialog::BackgroundTasks))
+                && task_revision != self.background_tasks.revision())
+        {
             cx.notify();
         }
     }
 
-    fn update_thumbnails(&mut self, fullscreen: bool) -> bool {
+    pub(super) fn update_thumbnails(&mut self, fullscreen: bool) -> bool {
         let mut waveform_changed = false;
         if self.playlist_previews.has_generation() || self.thumbnails.waveform.has_generation() {
             let current = self.player.with_state(|st| match (&st.source, &st.status) {
@@ -1872,8 +2181,9 @@ impl PlayerView {
             waveform_changed =
                 self.playlist_previews.retain_generation(keep) | self.thumbnails.waveform.retain_generation(keep);
         }
-        waveform_changed |= self.thumbnails.waveform.update(&self.player, &self.settings, fullscreen);
-        if let Some(path) = self.thumbnails.waveform.take_generated_path() {
+        waveform_changed |=
+            self.thumbnails.waveform.update(&self.player, &self.settings, fullscreen, &mut self.background_tasks);
+        while let Some(path) = self.thumbnails.waveform.take_generated_path() {
             self.cache_badges.invalidate_media(&path);
             self.collection_panel.invalidate_media_previews();
             waveform_changed = true;
@@ -1893,7 +2203,8 @@ impl PlayerView {
                 };
                 self.playlist_previews.generating_for(path, stream)
             });
-        let (changed, retired) = self.thumbnails.update(&self.player, &self.settings, fullscreen, playlist_busy);
+        let (changed, retired) =
+            self.thumbnails.update(&self.player, &self.settings, fullscreen, playlist_busy, &mut self.background_tasks);
         self.retired.extend(retired.into_iter().map(|id| (id, RETIRE_AFTER)));
         if let Some((path, generated)) = self.thumbnails.take_completed_path() {
             if generated {
@@ -1930,7 +2241,8 @@ impl PlayerView {
             }
             None
         });
-        self.playlist_previews.regenerate(path, stream);
+        self.playlist_previews.regenerate(path, stream, self.settings.thumbnail_policy());
+        self.resume_generation_queue_for_manual_request(GenerationQueue::Thumbnails, cx);
         cx.notify();
     }
 
@@ -1950,9 +2262,6 @@ impl PlayerView {
         single: bool,
         cx: &mut Context<Self>,
     ) {
-        if !single && !self.settings.timeline_thumbnails {
-            return;
-        }
         let jobs: Vec<_> = self
             .playlist
             .items
@@ -1968,6 +2277,9 @@ impl PlayerView {
                 Some((path.clone(), it.video_stream))
             })
             .collect();
+        if jobs.is_empty() {
+            return;
+        }
         for (path, stream) in jobs {
             let selected_stream = self.player.with_state(|st| {
                 if matches!(&st.source, Some(MediaSource::File(p)) if p == &path)
@@ -1978,13 +2290,14 @@ impl PlayerView {
                 stream
             });
             if single {
-                self.playlist_previews.generate_representative(path, selected_stream);
+                self.playlist_previews.generate_representative(path, selected_stream, self.settings.thumbnail_policy());
             } else if missing_only {
-                self.playlist_previews.generate_missing(path, selected_stream);
+                self.playlist_previews.generate_missing(path, selected_stream, self.settings.thumbnail_policy());
             } else {
-                self.playlist_previews.regenerate(path, selected_stream);
+                self.playlist_previews.regenerate(path, selected_stream, self.settings.thumbnail_policy());
             }
         }
+        self.resume_generation_queue_for_manual_request(GenerationQueue::Thumbnails, cx);
         cx.notify();
     }
 
@@ -2011,14 +2324,10 @@ impl PlayerView {
             }
             return;
         }
-        if (waveform && !self.settings.timeline_waveform)
-            || (!waveform && !single && !self.settings.timeline_thumbnails)
-        {
-            return;
-        }
         let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(id) else {
             return;
         };
+        let policy = snapshot.thumbnail_quality.resolve(self.settings.collection_thumbnail_policy());
         let cfg = self.engine_config();
         let jobs: Vec<_> = snapshot
             .sources
@@ -2033,15 +2342,24 @@ impl PlayerView {
                 Some((path.clone(), stream))
             })
             .collect();
+        if jobs.is_empty() {
+            return;
+        }
         for (path, stream) in jobs {
             if waveform {
                 self.thumbnails.waveform.enqueue(path, stream, &self.settings, !missing_only);
             } else if single {
-                self.playlist_previews.generate_representative(path, stream);
+                self.playlist_previews.generate_representative(path, stream, policy);
+            } else if missing_only {
+                self.playlist_previews.generate_missing(path, stream, policy);
             } else {
-                self.playlist_previews.generate_missing(path, stream);
+                self.playlist_previews.regenerate(path, stream, policy);
             }
         }
+        self.resume_generation_queue_for_manual_request(
+            if waveform { GenerationQueue::Waveforms } else { GenerationQueue::Thumbnails },
+            cx,
+        );
         cx.notify();
     }
 
@@ -2052,9 +2370,6 @@ impl PlayerView {
         missing_only: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.timeline_waveform {
-            return;
-        }
         let jobs: Vec<_> = self
             .playlist
             .items
@@ -2070,6 +2385,9 @@ impl PlayerView {
                 Some((path.clone(), it.audio_stream))
             })
             .collect();
+        if jobs.is_empty() {
+            return;
+        }
         for (path, stream) in jobs {
             let stream = self.player.with_state(|st| {
                 if matches!(&st.source, Some(MediaSource::File(p)) if p == &path)
@@ -2081,6 +2399,7 @@ impl PlayerView {
             });
             self.thumbnails.waveform.enqueue(path, stream, &self.settings, !missing_only);
         }
+        self.resume_generation_queue_for_manual_request(GenerationQueue::Waveforms, cx);
         self.update_thumbnails(self.in_fullscreen);
         cx.notify();
     }
@@ -4203,6 +4522,8 @@ impl PlayerView {
             custom_titles,
             thumbnail_selections,
             artwork: previous.artwork.clone(),
+            thumbnail_quality: previous.thumbnail_quality,
+            import_rules: previous.import_rules,
             current,
             position,
         }
@@ -4417,6 +4738,20 @@ impl PlayerView {
         if self.playlist_library.collection_id() == Some(id) {
             return;
         }
+        // Capture the active draft before deciding whether confirmation is needed.
+        if self.playlist_library.writable
+            && !self.playlist_library.is_temporary()
+            && !self.playlist_library.has_deferred_restore_undo()
+            && !self.playlist_library.has_pending_remote_history()
+            && let Some(source) = self.playlist_library.collection_id()
+        {
+            let snapshot = self.playlist_snapshot();
+            self.playlist_library.capture(snapshot, true, false);
+            if !self.playlist_library.unsaved_playlist_ids().is_empty() {
+                self.show_dialog(Dialog::SwitchCollectionDrafts(source, id), window, cx);
+                return;
+            }
+        }
         let result = self.prepare_collection_switch().and_then(|()| PlaylistLibrary::open_for_switch(id));
         match result {
             Ok(next) => {
@@ -4433,6 +4768,88 @@ impl PlayerView {
                 log::warn!("Could not switch collection {id}: {err}");
                 self.osd(format!("Could not switch collection - {err}"), cx);
             }
+        }
+    }
+
+    pub(super) fn resolve_collection_switch_drafts(
+        &mut self,
+        source: playlist::collections::CollectionId,
+        destination: playlist::collections::CollectionId,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != Some(source) {
+            self.close_dialog(window, cx);
+            self.osd("The collection has changed. Choose the destination again.", cx);
+            return;
+        }
+        if self.playlist_library.has_deferred_restore_undo() || self.reject_pending_history_edit(cx) {
+            self.osd("Undo or Redo is waiting for confirmation from the other collection", cx);
+            return;
+        }
+        if !self.playlist_library.writable || self.playlist_library.is_temporary() {
+            self.osd("The current collection is not writable", cx);
+            return;
+        }
+        if !save {
+            self.close_dialog(window, cx);
+            self.discard_and_switch_collection_workspace(destination, window, cx);
+            return;
+        }
+        let snapshot = self.playlist_snapshot();
+        self.playlist_library.capture(snapshot, true, false);
+        for id in self.playlist_library.unsaved_playlist_ids() {
+            match self.playlist_library.save_switch_draft(id) {
+                Ok(record) => {
+                    if self.playlist_library.active_playlist_id() == Some(id) {
+                        self.reconcile_saved_draft_history(record.as_ref());
+                    } else {
+                        let mut boundary = playlist::HistoryBoundary::default();
+                        if let Some((_, _, _, history)) =
+                            self.parked_playlist_history.iter_mut().find(|(owner, ..)| *owner == id)
+                        {
+                            boundary = history.reconcile_saved_draft_deletion(record.as_ref());
+                        }
+                        self.apply_history_boundary(boundary);
+                    }
+                }
+                Err(err) => {
+                    self.osd(format!("Could not save all playlists - {err}"), cx);
+                    self.collection_panel.invalidate_media_previews();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.enforce_history_budget();
+        self.collection_panel.invalidate_media_previews();
+        self.close_dialog(window, cx);
+        self.switch_collection_workspace(destination, window, cx);
+    }
+
+    /// Explicit Discard and switch action. Do not park history from the
+    /// discarded workspace: it can contain commands referring to draft items.
+    pub(super) fn discard_and_switch_collection_workspace(
+        &mut self,
+        id: crate::playlist::collections::CollectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.playlist_snapshot();
+        self.playlist_library.capture(snapshot, true, false);
+        match self.playlist_library.prepare_discard_switch(id) {
+            Ok(next) => {
+                self.stop_after_playlist_save(window, cx);
+                if let Some(source) = self.playlist_library.collection_id() {
+                    self.closed_collection_history.retain(|(owner, _)| *owner != source);
+                }
+                self.parked_playlist_history.clear();
+                self.playlist.clear_reorder_history();
+                self.playlist_library = next;
+                self.restore_playlist_workspace(window, cx);
+            }
+            Err(err) => self.osd(format!("Could not switch collection - {err}"), cx),
         }
     }
 
@@ -4472,6 +4889,7 @@ impl PlayerView {
         self.playlist_library.capture(snapshot, true, true);
         match self.playlist_library.promote_session(&crate::settings::config_dir(), name) {
             Ok(()) => {
+                self.refresh_collection_thumbnail_quality();
                 // Promotion replaces the collection storage and its transaction domain.
                 self.parked_playlist_history.clear();
                 self.playlist.clear_reorder_history();
@@ -4563,10 +4981,19 @@ impl PlayerView {
                         path: path.clone(),
                         stream: key.stream,
                         count: key.count,
+                        width: key.spec().width,
+                        height: key.spec().height,
                         target: key.representative_time(&self.settings, item.duration?, item.thumbnail_selection),
                     }
                 } else if item.video_stream.is_none() {
-                    Selection { path: path.clone(), stream: item.audio_stream?, count: 0, target: 0.0 }
+                    Selection {
+                        path: path.clone(),
+                        stream: item.audio_stream?,
+                        count: 0,
+                        width: 240,
+                        height: 135,
+                        target: 0.0,
+                    }
                 } else {
                     return None;
                 };
@@ -4793,7 +5220,7 @@ impl PlayerView {
             &crate::settings::config_dir(),
             id,
             self.playlist_library.name(),
-            self.playlist_library.autosave(),
+            true,
             self.playlist_snapshot(),
         );
         match result {
@@ -4843,7 +5270,6 @@ impl PlayerView {
             return;
         };
         let name = self.playlist_library.slots[index].name.clone();
-        let autosave = self.playlist_library.slots[index].autosave;
         let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(source).cloned() else { return };
         if moving {
             match PlaylistLibrary::open_for_switch(destination) {
@@ -4875,7 +5301,7 @@ impl PlayerView {
                     &crate::settings::config_dir(),
                     destination,
                     &name,
-                    autosave,
+                    true,
                     snapshot.clone(),
                 )
                 .map(|result| (result, true))
@@ -4884,7 +5310,7 @@ impl PlayerView {
                     &crate::settings::config_dir(),
                     destination,
                     &name,
-                    autosave,
+                    true,
                     snapshot.clone(),
                 )
             };
@@ -4985,7 +5411,7 @@ impl PlayerView {
             &crate::settings::config_dir(),
             id,
             self.playlist_library.name(),
-            self.playlist_library.autosave(),
+            true,
             snapshot,
         );
         match result {
@@ -5604,6 +6030,20 @@ impl PlayerView {
         self.enforce_history_budget();
     }
 
+    pub(super) fn refresh_parked_playlist_quality(
+        &mut self,
+        id: playlist::collections::PlaylistId,
+        previous: Option<playlist::collections::thumbnail_quality::ThumbnailOverrides>,
+    ) {
+        let Some(current) = self.playlist_library.playlist_browse_snapshot(id) else { return };
+        if let Some((_, _, snapshot, _)) = self.parked_playlist_history.iter_mut().find(|(owner, ..)| *owner == id) {
+            if Some(snapshot.thumbnail_quality) == previous {
+                snapshot.thumbnail_quality = current.thumbnail_quality;
+            }
+        }
+        self.enforce_history_budget();
+    }
+
     fn resume_active_playlist_history(&mut self) {
         let Some(id) = self.playlist_library.active_playlist_id() else { return };
         let Some(index) = self.parked_playlist_history.iter().position(|(key, ..)| *key == id) else { return };
@@ -5646,6 +6086,7 @@ impl PlayerView {
     }
 
     fn restore_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_collection_thumbnail_quality();
         self.parked_playlist_history.clear();
         if let Some(id) = self.playlist_library.collection_id()
             && let Some(index) = self.closed_collection_history.iter().position(|(owner, _)| *owner == id)
@@ -5696,6 +6137,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_collection_thumbnail_quality();
         let snapshot = self.playlist_library.snapshot().clone();
         self.playlist.clear(); // Keep the monotonic item IDs used by asynchronous probes.
         self.playlist_selection.clear();
@@ -5737,6 +6179,7 @@ impl PlayerView {
     }
 
     pub fn close_state(&mut self) {
+        self.save_generation_checkpoint();
         self.save_state();
         if let Err(err) = self.playlist_library.finish_temporary() {
             eprintln!("Could not close temporary session: {err}");
@@ -5869,7 +6312,7 @@ impl PlayerView {
             self.playlist.add(sources)
         };
         self.enforce_history_budget();
-        self.probe_playlist(cx);
+        self.probe_playlist_import(range.clone(), cx);
         self.play_index(range.start, window, cx);
     }
 
@@ -5892,13 +6335,13 @@ impl PlayerView {
                 self.playlist_selection.clear();
                 self.playlist_hovered = None;
                 let range = self.playlist.add(req.sources);
-                self.probe_playlist(cx);
+                self.probe_playlist_import(range.clone(), cx);
                 self.play_index(range.start, window, cx);
             }
             RunningMode::PlayNow | RunningMode::NewWindow => {
                 let range = self.playlist.insert_recorded(self.playlist.items.len(), req.sources);
                 self.enforce_history_budget();
-                self.probe_playlist(cx);
+                self.probe_playlist_import(range.clone(), cx);
                 self.play_index(range.start, window, cx);
             }
         }
@@ -5922,7 +6365,7 @@ impl PlayerView {
         let n = sources.len();
         let range = self.playlist.insert_recorded(at, sources);
         self.enforce_history_budget();
-        self.probe_playlist(cx);
+        self.probe_playlist_import(range.clone(), cx);
         if was_empty || !self.player.is_active() {
             self.play_index(range.start, window, cx);
         } else {
@@ -5948,26 +6391,821 @@ impl PlayerView {
         self.open_sources(sources, window, cx);
     }
 
-    fn probe_playlist(&mut self, cx: &mut Context<Self>) {
-        let todo: Vec<(u64, MediaSource)> = self
+    /// Remember the destination separately from the source-level generation queue.
+    fn remember_import_pack_targets(
+        &mut self,
+        destination: playlist::collections::PlaylistId,
+        ids: &[playlist::collections::PlaylistItemId],
+        source: &MediaSource,
+        result: &engine::probe::ProbeResult,
+        rules: crate::settings::ImportRules,
+        policy: engine::thumbnails::ThumbnailPolicy,
+    ) {
+        let MediaSource::File(path) = source else { return };
+        let Some(stream) = result.video_stream else { return };
+        if !self.playlist_library.writable
+            || !rules.representative_thumbnail
+            || !result.source_validated
+            || !result.duration.is_finite()
+            || result.duration <= 0.0
+        {
+            return;
+        }
+        let collection = self.playlist_library.collection_id();
+        let directory = self.settings.thumbnail_cache_dir();
+        for &item in ids {
+            self.import_pack_targets
+                .retain(|old| old.collection != collection || old.playlist != destination || old.item != item);
+            self.import_pack_targets.push(ImportPackTarget {
+                collection,
+                playlist: destination,
+                item,
+                path: path.clone(),
+                stream,
+                policy,
+                directory: directory.clone(),
+                ready_duration: None,
+            });
+        }
+    }
+
+    fn finish_import_pack_targets(&mut self, key: &super::playlist_thumbnails::Key, duration: f64) {
+        for target in &mut self.import_pack_targets {
+            if target.path == key.path
+                && target.stream == key.stream
+                && target.policy.spec(target.stream, duration).ok() == Some(key.spec())
+                && target.directory == key.directory
+            {
+                target.ready_duration = Some(duration);
+            }
+        }
+    }
+
+    /// Keep completed requests for closed collections in memory. Validate the
+    /// destination again immediately before handing work to the pack writer.
+    fn flush_import_pack_targets(&mut self) {
+        let collection = self.playlist_library.collection_id();
+        let directory = self.settings.thumbnail_cache_dir();
+        let targets = std::mem::take(&mut self.import_pack_targets);
+        for target in targets {
+            if target.directory != directory {
+                continue;
+            }
+            let Some(duration) = target.ready_duration else {
+                self.import_pack_targets.push(target);
+                continue;
+            };
+            if !self.playlist_library.writable
+                || target.collection != collection
+                || !self.playlist_previews.import_pack_writer_idle()
+            {
+                self.import_pack_targets.push(target);
+                continue;
+            }
+            // Only persist rows which are still present in the saved playlist.
+            // Never reopen a closed collection or resurrect an unsaved/deleted row.
+            if !self
+                .playlist_library
+                .playlist_saved_order(target.playlist)
+                .is_some_and(|ids| ids.contains(&target.item))
+            {
+                continue;
+            }
+            let source = MediaSource::File(target.path.clone());
+            let present = if self.playlist_library.active_playlist_id() == Some(target.playlist) {
+                self.playlist.items.iter().any(|it| {
+                    it.persistent_id == target.item && it.source == source && it.thumbnail_selection.is_none()
+                })
+            } else {
+                self.playlist_library.playlist_browse_snapshot(target.playlist).is_some_and(|snapshot| {
+                    snapshot.ids.iter().zip(&snapshot.sources).enumerate().any(|(i, (id, item))| {
+                        *id == target.item && item == &source && !snapshot.thumbnail_selections.contains_key(&i)
+                    })
+                })
+            };
+            if !present {
+                continue;
+            }
+            let settings = self.settings.with_thumbnail_policy(target.policy);
+            if let Some(row) = super::playlist_thumbnails::RepresentativeRow::for_import(
+                target.item,
+                target.path.clone(),
+                target.stream,
+                duration,
+                &settings,
+            ) {
+                if !self.playlist_previews.start_import_pack_write(target.playlist, row) {
+                    self.import_pack_targets.push(target);
+                }
+            }
+        }
+    }
+
+    /// Manual source-cache generation is independent of import and display rules.
+    pub(super) fn generate_playlist_source_barcodes(
+        &mut self,
+        ids: Option<&[u64]>,
+        mode: Option<crate::settings::TimelineVisualization>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut rules = crate::settings::BarcodeImportRules::default();
+        for candidate in crate::settings::BarcodeImportRules::MODES {
+            rules.set_enabled(candidate, mode.is_none_or(|m| m == candidate));
+        }
+        self.generate_playlist_source_barcode_rules(ids, rules, force, cx);
+    }
+
+    pub(super) fn open_source_barcode_selection(
+        &mut self,
+        ids: Option<&[u64]>,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.barcode_dialog_inactive = false;
+        self.barcode_dialog_ids = self
             .playlist
             .items
-            .iter_mut()
-            .filter(|i| !i.probed && matches!(i.source, MediaSource::File(_)))
-            .map(|i| {
-                i.probed = true;
-                (i.id, i.source.clone())
-            })
+            .iter()
+            .filter(|item| ids.is_none_or(|ids| ids.contains(&item.id)))
+            .map(|item| item.id)
             .collect();
+        self.barcode_dialog_rules = Default::default();
+        self.barcode_dialog_owner = self.playlist_library.collection_id();
+        self.barcode_dialog_playlist = self.playlist_library.active_playlist_id();
+        self.show_dialog(Dialog::SelectSourceBarcodes(force), window, cx);
+    }
+
+    pub(super) fn open_inactive_source_barcode_selection(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection {
+            return;
+        }
+        if self.playlist_library.active_playlist_id() == Some(id) {
+            self.open_source_barcode_selection(None, force, window, cx);
+            return;
+        }
+        if self.playlist_library.playlist_browse_snapshot(id).is_none() {
+            return;
+        }
+        self.barcode_dialog_ids.clear();
+        self.barcode_dialog_inactive = true;
+        self.barcode_dialog_rules = Default::default();
+        self.barcode_dialog_owner = collection;
+        self.barcode_dialog_playlist = Some(id);
+        self.show_dialog(Dialog::SelectSourceBarcodes(force), window, cx);
+    }
+
+    pub(super) fn generate_inactive_source_barcodes(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        mode: Option<crate::settings::TimelineVisualization>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut rules = crate::settings::BarcodeImportRules::default();
+        for candidate in crate::settings::BarcodeImportRules::MODES {
+            rules.set_enabled(candidate, mode.is_none_or(|m| m == candidate));
+        }
+        self.generate_inactive_source_barcode_rules(collection, id, rules, force, cx);
+    }
+
+    pub(super) fn generate_inactive_source_barcode_rules(
+        &mut self,
+        collection: Option<playlist::collections::CollectionId>,
+        id: playlist::collections::PlaylistId,
+        rules: crate::settings::BarcodeImportRules,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_library.collection_id() != collection {
+            return;
+        }
+        if self.playlist_library.active_playlist_id() == Some(id) {
+            self.generate_playlist_source_barcode_rules(None, rules, force, cx);
+            return;
+        }
+        let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(id) else {
+            return;
+        };
+        let cfg = self.engine_config();
+        let mut jobs = Vec::new();
+        for source in &snapshot.sources {
+            let MediaSource::File(path) = source else { continue };
+            let cached = engine::probe::cached_playlist(source, &cfg);
+            let stream = cached.as_ref().and_then(|p| p.video_stream);
+            if cached.as_ref().is_some_and(|p| p.duration > 0.0) && stream.is_none() {
+                continue;
+            }
+            let job = (path.clone(), stream);
+            if !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        self.enqueue_manual_source_barcode_jobs(jobs, rules, force, cx);
+    }
+
+    pub(super) fn generate_playlist_source_barcode_rules(
+        &mut self,
+        ids: Option<&[u64]>,
+        rules: crate::settings::BarcodeImportRules,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if rules.enabled_modes().next().is_none() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        for item in &self.playlist.items {
+            if !ids.is_none_or(|ids| ids.contains(&item.id)) {
+                continue;
+            }
+            let MediaSource::File(path) = &item.source else { continue };
+            let stream = self.player.with_state(|st| {
+                if matches!(&st.source, Some(MediaSource::File(p)) if p == path)
+                    && let Some(TrackId::Stream(stream)) = st.selected.video
+                {
+                    return Some(stream);
+                }
+                item.video_stream
+            });
+            if stream.is_none() && item.probed && item.duration.is_some() {
+                continue;
+            }
+            let job = (path.clone(), stream);
+            if !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        self.enqueue_manual_source_barcode_jobs(jobs, rules, force, cx);
+    }
+
+    fn enqueue_manual_source_barcode_jobs(
+        &mut self,
+        jobs: Vec<(std::path::PathBuf, Option<usize>)>,
+        rules: crate::settings::BarcodeImportRules,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if jobs.is_empty() || rules.enabled_modes().next().is_none() {
+            return;
+        }
+        self.resume_generation_queue_for_manual_request(GenerationQueue::Barcodes, cx);
+        let profiles = self.settings.source_barcode_profiles;
+        let directory = self.settings.thumbnail_cache_dir();
+        let generation_epoch = self.generation_request_epoch;
+        let cfg = self.engine_config();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            for (path, stream) in jobs {
+                let stream = if let Some(stream) = stream {
+                    Some(stream)
+                } else {
+                    let source = MediaSource::File(path.clone());
+                    let cfg = cfg.clone();
+                    executor
+                        .spawn(async move {
+                            engine::probe::probe_playlist(&source, &cfg)
+                                .filter(|r| r.source_validated && r.duration.is_finite() && r.duration > 0.0)
+                                .and_then(|r| r.video_stream)
+                        })
+                        .await
+                };
+                let Some(stream) = stream else { continue };
+                if this
+                    .update(cx, |v, cx| {
+                        if v.settings.thumbnail_cache_dir() != directory
+                            || v.generation_request_epoch != generation_epoch
+                        {
+                            return;
+                        }
+                        v.source_barcode_import.enqueue(
+                            SourceBarcodeImportJob {
+                                path,
+                                stream,
+                                directory: directory.clone(),
+                                rules,
+                                profiles,
+                                force,
+                            },
+                            &mut v.background_tasks,
+                        );
+                        v.start_source_barcode_import(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Cancel a registered barcode job without releasing the running slot early.
+    #[allow(dead_code)] // Used by the Background Tasks controls in the next steps.
+    pub(super) fn cancel_source_barcode_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let changed = self.source_barcode_import.cancel(id, &mut self.background_tasks);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn cancel_all_source_barcode_tasks(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.source_barcode_import.cancel_all(&mut self.background_tasks);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    #[allow(dead_code)] // Wired into the common Background Tasks panel later.
+    pub(super) fn cancel_thumbnail_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let changed = self.playlist_previews.cancel_generation_task(id, &mut self.background_tasks)
+            || self.thumbnails.cancel_generation_task(id, &mut self.background_tasks);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    #[allow(dead_code)] // Wired into the common Background Tasks panel later.
+    pub(super) fn cancel_waveform_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let changed = self.thumbnails.waveform.cancel_generation_task(id, &mut self.background_tasks);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    #[allow(dead_code)] // Used by the Background Tasks panel.
+    pub(super) fn pause_background_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let changed = self.source_barcode_import.pause(id, &mut self.background_tasks)
+            || self.playlist_previews.pause_generation_task(id, &mut self.background_tasks)
+            || self.thumbnails.pause_generation_task(id, &mut self.background_tasks)
+            || self.thumbnails.waveform.pause_generation_task(id, &mut self.background_tasks);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    #[allow(dead_code)] // Used by the Background Tasks panel.
+    pub(super) fn resume_background_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        if self.background_tasks.snapshots().any(|task| {
+            task.id == id && self.background_tasks.generation_pauses().is_paused(task.info.kind.generation_queue())
+        }) {
+            return false;
+        }
+        let changed = self.source_barcode_import.resume(id, &mut self.background_tasks)
+            || self.playlist_previews.resume_generation_task(id, &mut self.background_tasks)
+            || self.thumbnails.resume_generation_task(id, &mut self.background_tasks)
+            || self.thumbnails.waveform.resume_generation_task(id, &mut self.background_tasks);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Freeze dispatch while continuing to accept new requests.
+    #[allow(dead_code)] // Used by the Background Tasks panel.
+    pub(super) fn pause_all_background_tasks(&mut self, cx: &mut Context<Self>) {
+        self.background_tasks.set_generation_paused(true);
+        self.playlist_previews.set_generation_paused(true, &mut self.background_tasks);
+        self.thumbnails.set_generation_paused(true, &mut self.background_tasks);
+        self.thumbnails.waveform.set_generation_paused(true, &mut self.background_tasks);
+        if let Some(id) = self.source_barcode_import.running.as_ref().map(|(id, _, _, _, _)| *id) {
+            self.source_barcode_import.pause(id, &mut self.background_tasks);
+        }
+        self.save_generation_checkpoint();
+        cx.notify();
+    }
+
+    /// Change one dispatcher without changing the pause state of other queues.
+    pub(super) fn set_generation_queue_paused(&mut self, queue: GenerationQueue, paused: bool, cx: &mut Context<Self>) {
+        let mut pauses = self.background_tasks.generation_pauses();
+        let changed = pauses.is_paused(queue) != paused;
+        pauses.set(queue, paused);
+        self.background_tasks.set_generation_pauses(pauses);
+        match queue {
+            GenerationQueue::Thumbnails => {
+                self.playlist_previews.set_generation_paused(paused, &mut self.background_tasks);
+                self.thumbnails.set_generation_paused(paused, &mut self.background_tasks);
+            }
+            GenerationQueue::Waveforms => {
+                self.thumbnails.waveform.set_generation_paused(paused, &mut self.background_tasks);
+            }
+            GenerationQueue::Barcodes => {
+                if let Some(id) = self.source_barcode_import.running.as_ref().map(|(id, _, _, _, _)| *id) {
+                    if paused {
+                        self.source_barcode_import.pause(id, &mut self.background_tasks);
+                    } else {
+                        self.source_barcode_import.resume(id, &mut self.background_tasks);
+                    }
+                }
+                if !paused {
+                    self.start_source_barcode_import(cx);
+                }
+            }
+        }
+        if changed {
+            self.save_generation_checkpoint();
+        }
+        cx.notify();
+    }
+
+    /// Explicit generation resumes its queue, including individually paused workers.
+    fn resume_generation_queue_for_manual_request(&mut self, queue: GenerationQueue, cx: &mut Context<Self>) {
+        self.set_generation_queue_paused(queue, false, cx);
+    }
+
+    pub(super) fn regenerate_current_waveform(&mut self, cx: &mut Context<Self>) {
+        if !self.player.with_state(|st| self.thumbnails.waveform.can_regenerate(st, &self.settings)) {
+            return;
+        }
+        self.thumbnails.waveform.regenerate(&self.player, &self.settings);
+        self.resume_generation_queue_for_manual_request(GenerationQueue::Waveforms, cx);
+    }
+
+    /// Resume every paused generator and allow queued requests to start again.
+    #[allow(dead_code)] // Used by the Background Tasks panel.
+    pub(super) fn resume_all_background_tasks(&mut self, cx: &mut Context<Self>) {
+        self.background_tasks.set_generation_paused(false);
+        self.playlist_previews.set_generation_paused(false, &mut self.background_tasks);
+        self.thumbnails.set_generation_paused(false, &mut self.background_tasks);
+        self.thumbnails.waveform.set_generation_paused(false, &mut self.background_tasks);
+        if let Some(id) = self.source_barcode_import.running.as_ref().map(|(id, _, _, _, _)| *id) {
+            self.source_barcode_import.resume(id, &mut self.background_tasks);
+        }
+        self.start_source_barcode_import(cx);
+        self.save_generation_checkpoint();
+        cx.notify();
+    }
+
+    /// Restore a claimed checkpoint into the real queues without starting workers.
+    /// The caller must retain the checkpoint owner and invoke this before dispatch.
+    pub(super) fn restore_generation_checkpoint(&mut self, checkpoint: GenerationCheckpoint) -> std::io::Result<()> {
+        let pauses = checkpoint.generation_pauses();
+        restore_generation_jobs(
+            checkpoint,
+            &self.settings,
+            &mut self.playlist_previews,
+            &mut self.thumbnails.waveform,
+            &mut self.source_barcode_import,
+            &mut self.background_tasks,
+        )?;
+        self.background_tasks.set_generation_pauses(pauses);
+        Ok(())
+    }
+
+    /// Claim compatible abandoned queues before startup import or playback can dispatch work.
+    fn recover_generation_checkpoint_on_startup(&mut self) {
+        if self.generation_checkpoint_owner.is_some() {
+            return;
+        }
+        let directory = self.settings.thumbnail_cache_dir();
+        match GenerationCheckpointOwner::recover_many(&crate::settings::config_dir(), &directory) {
+            Ok(Some((owner, checkpoint))) => {
+                // Keep the original file locked throughout restoration and subsequent saves.
+                match self.restore_generation_checkpoint(checkpoint) {
+                    Ok(()) => self.generation_checkpoint_owner = Some(owner),
+                    Err(err) => log::warn!("Could not restore background generation queue: {err}"),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("Could not claim background generation queue: {err}"),
+        }
+    }
+
+    fn save_generation_checkpoint(&mut self) {
+        let result = (|| -> std::io::Result<()> {
+            let checkpoint = self.generation_checkpoint()?;
+            if self.generation_checkpoint_owner.is_none() {
+                if checkpoint.jobs.is_empty() && !checkpoint.generation_pauses().any() {
+                    return Ok(());
+                }
+                self.generation_checkpoint_owner =
+                    Some(GenerationCheckpointOwner::create(&crate::settings::config_dir())?);
+            }
+            if let Some(owner) = self.generation_checkpoint_owner.as_mut() {
+                owner.save(checkpoint)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            log::warn!("Could not save background generation queue: {err}");
+        }
+    }
+
+    /// Snapshot real generation requests rather than registry presentation state.
+    pub(super) fn generation_checkpoint(&self) -> std::io::Result<GenerationCheckpoint> {
+        let directory = self.settings.thumbnail_cache_dir();
+        let mut jobs = self.playlist_previews.generation_checkpoint_jobs(&directory);
+        // The playback generator is independent; on restart it becomes a
+        // missing-only filmstrip request behind the previously active job.
+        if let Some(job) = self.thumbnails.generation_checkpoint_job(&directory)
+            && !jobs.contains(&job)
+        {
+            jobs.insert(0, job);
+        }
+        jobs.extend(self.thumbnails.waveform.generation_checkpoint_jobs(&directory));
+        jobs.extend(self.source_barcode_import.generation_checkpoint_jobs(&directory));
+        for job in &mut jobs {
+            let path = match job {
+                PersistedGeneration::Thumbnail { path, .. }
+                | PersistedGeneration::Waveform { path, .. }
+                | PersistedGeneration::SourceBarcodes { path, .. } => path,
+            };
+            if !path.is_absolute() {
+                *path = std::path::absolute(&*path)?;
+            }
+        }
+        let mut checkpoint = GenerationCheckpoint::new(directory, false, jobs);
+        checkpoint.set_generation_pauses(self.background_tasks.generation_pauses());
+        Ok(checkpoint)
+    }
+
+    /// Physical queue positions, grouped by independent generator.
+    pub(super) fn background_queue_positions(&self) -> HashMap<TaskId, (usize, usize)> {
+        self.playlist_previews
+            .generation_queue_ids()
+            .map(|(index, id)| (id, (0, index)))
+            .chain(self.thumbnails.waveform.generation_queue_ids().map(|(index, id)| (id, (1, index))))
+            .chain(self.source_barcode_import.pending.iter().enumerate().map(|(index, (id, _))| (*id, (2, index))))
+            .collect()
+    }
+
+    pub(super) fn prioritize_background_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let changed = self.source_barcode_import.prioritize(id)
+            || self.playlist_previews.prioritize_generation_task(id)
+            || self.thumbnails.waveform.prioritize_generation_task(id);
+        if changed {
+            self.save_generation_checkpoint();
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Route a registered request to its owning generator.
+    #[allow(dead_code)] // Used by the Background Tasks panel.
+    pub(super) fn cancel_background_task(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let changed = self.cancel_source_barcode_task(id, cx)
+            || self.cancel_thumbnail_task(id, cx)
+            || self.cancel_waveform_task(id, cx);
+        if changed {
+            self.save_generation_checkpoint();
+        }
+        changed
+    }
+
+    /// Invalidate outstanding generation requests before draining the queues.
+    /// Metadata probing itself remains useful and may finish normally.
+    #[allow(dead_code)] // Used by the Background Tasks panel.
+    pub(super) fn cancel_all_background_tasks(&mut self, cx: &mut Context<Self>) {
+        self.generation_request_epoch = self.generation_request_epoch.wrapping_add(1);
+        let directory = self.settings.thumbnail_cache_dir();
+        self.playlist_previews.cancel_all_generation_tasks(&directory, &mut self.background_tasks);
+        self.thumbnails.cancel_all_generation_tasks(&mut self.background_tasks);
+        self.thumbnails.waveform.cancel_all_generation_tasks(&mut self.background_tasks);
+        self.source_barcode_import.cancel_all(&mut self.background_tasks);
+        // Already produced cache files may still be packed; unfinished generation
+        // must not leave requests waiting for an unrelated future job.
+        self.import_pack_targets.retain(|target| target.ready_duration.is_some());
+        self.save_generation_checkpoint();
+        cx.notify();
+    }
+
+    fn start_source_barcode_import(&mut self, cx: &mut Context<Self>) {
+        let directory = self.settings.thumbnail_cache_dir();
+        self.source_barcode_import.retain_directory(&directory, &mut self.background_tasks);
+        self.source_barcode_import.poll_progress(&mut self.background_tasks);
+        if self.background_tasks.generation_pauses().is_paused(GenerationQueue::Barcodes)
+            || self.source_barcode_import.running.is_some()
+        {
+            return;
+        }
+        let Some((id, job)) = self.source_barcode_import.pending.pop_front() else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(engine::thumbnails::GenerationProgress::new(1));
+        let control = Arc::new(TaskControl::default());
+        self.background_tasks.transition(id, TaskState::Running, None);
+        self.source_barcode_import.running = Some((id, job.clone(), stop.clone(), progress.clone(), control.clone()));
+        let cfg = self.engine_config();
+        let completed_job = job.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = engine::thumbnails::source_barcode::generate_cached(
+                &job.path,
+                &job.directory,
+                &cfg,
+                job.stream,
+                job.rules,
+                job.profiles,
+                job.force,
+                &stop,
+                &progress,
+                || control.checkpoint(),
+            );
+            match result {
+                Ok(()) => (TaskState::Completed, None),
+                Err(_) if stop.load(Ordering::Relaxed) => (TaskState::Cancelled, None),
+                Err(err) => {
+                    log::warn!("Could not generate source barcodes for {}: {err:#}", job.path.display());
+                    (TaskState::Failed, Some(format!("{err:#}")))
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let (state, error) = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.source_barcode_import.running = None;
+                if state == TaskState::Completed {
+                    // A late pause request must not hide a successful commit.
+                    if v.background_tasks.snapshots().any(|t| t.id == id && t.state == TaskState::Paused) {
+                        v.background_tasks.transition(id, TaskState::Running, None);
+                    }
+                }
+                v.background_tasks.transition(id, state, error);
+                v.thumbnails.source_barcodes_completed(
+                    &completed_job.path,
+                    completed_job.stream,
+                    &completed_job.directory,
+                );
+                v.start_source_barcode_import(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Queue source-level cache work without changing the active playlist or playback.
+    fn enqueue_inactive_import_cache(
+        &mut self,
+        source: &MediaSource,
+        result: &engine::probe::ProbeResult,
+        rules: crate::settings::ImportRules,
+        policy: engine::thumbnails::ThumbnailPolicy,
+        profiles: crate::settings::SourceBarcodeProfiles,
+        cx: &mut Context<Self>,
+    ) {
+        let MediaSource::File(path) = source else { return };
+        if !result.source_validated || !result.duration.is_finite() || result.duration <= 0.0 {
+            return;
+        }
+        if let Some(stream) = result.audio_stream
+            && if result.video_stream.is_some() { rules.waveform_video } else { rules.waveform_audio }
+        {
+            self.thumbnails.waveform.enqueue(path.clone(), Some(stream), &self.settings, false);
+            self.thumbnails.waveform.protect_import_generation(path);
+        }
+        if let Some(stream) = result.video_stream {
+            self.source_barcode_import.enqueue(
+                SourceBarcodeImportJob {
+                    path: path.clone(),
+                    stream,
+                    directory: self.settings.thumbnail_cache_dir(),
+                    rules: rules.barcodes,
+                    profiles,
+                    force: false,
+                },
+                &mut self.background_tasks,
+            );
+            self.start_source_barcode_import(cx);
+            if rules.filmstrip || rules.representative_thumbnail {
+                self.playlist_previews.protect_import_generation(path);
+            }
+            if rules.filmstrip {
+                self.playlist_previews.generate_missing(path.clone(), Some(stream), policy);
+            } else if rules.representative_thumbnail {
+                self.playlist_previews.generate_representative(path.clone(), Some(stream), policy);
+            }
+        }
+    }
+
+    /// Import directly into a named inactive workspace. Resolve its policy before
+    /// probing and check persistent membership again before scheduling cache work.
+    fn probe_inactive_import(
+        &mut self,
+        destination: playlist::collections::PlaylistId,
+        first: usize,
+        snapshot: &PlaylistSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let collection = self.playlist_library.collection_id();
+        let Ok(overrides) = self.playlist_library.collection_import_overrides() else { return };
+        let rules = snapshot.import_rules.resolve(overrides.resolve(self.settings.import_rules()));
+        let profiles = self.settings.source_barcode_profiles;
+        let policy = snapshot.thumbnail_quality.resolve(self.settings.collection_thumbnail_policy());
+        let mut jobs: HashMap<MediaSource, Vec<playlist::collections::PlaylistItemId>> = HashMap::new();
+        for (source, id) in snapshot.sources.iter().zip(&snapshot.ids).skip(first) {
+            if matches!(source, MediaSource::File(_)) {
+                jobs.entry(source.clone()).or_default().push(*id);
+            }
+        }
+        let cfg = self.engine_config();
+        let directory = self.settings.thumbnail_cache_dir();
+        let generation_epoch = self.generation_request_epoch;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            for (source, ids) in jobs {
+                let probe_source = source.clone();
+                let cfg = cfg.clone();
+                let result = executor.spawn(async move { engine::probe::probe_playlist(&probe_source, &cfg) }).await;
+                let Some(result) = result else { continue };
+                if this
+                    .update(cx, |v, cx| {
+                        if v.settings.thumbnail_cache_dir() != directory
+                            || v.generation_request_epoch != generation_epoch
+                        {
+                            return;
+                        }
+                        if v.playlist_library.collection_id() != collection {
+                            // The original collection may now be open in another window.
+                            // Finish only source-level cache work; never write its playlist.
+                            v.enqueue_inactive_import_cache(&source, &result, rules, policy, profiles, cx);
+                            cx.notify();
+                            return;
+                        }
+                        let present = if v.playlist_library.active_playlist_id() == Some(destination) {
+                            v.playlist
+                                .items
+                                .iter()
+                                .any(|item| ids.contains(&item.persistent_id) && item.source == source)
+                        } else {
+                            v.playlist_library.playlist_browse_snapshot(destination).is_some_and(|s| {
+                                s.ids.iter().zip(&s.sources).any(|(id, item)| ids.contains(id) && item == &source)
+                            })
+                        };
+                        if present {
+                            v.remember_import_pack_targets(destination, &ids, &source, &result, rules, policy);
+                            v.enqueue_inactive_import_cache(&source, &result, rules, policy, profiles, cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn probe_playlist(&mut self, cx: &mut Context<Self>) {
+        self.probe_playlist_import(0..0, cx);
+    }
+
+    /// Only newly inserted rows are eligible for automatic import generation.
+    /// Metadata probing remains available for every unprobed file in the list.
+    fn probe_playlist_import(&mut self, imported: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let profiles = self.settings.source_barcode_profiles;
+        let (todo, imported_ids) = take_playlist_probe_jobs(&mut self.playlist, imported);
         if todo.is_empty() {
             return;
         }
+        // Resolve import preferences once for the destination of this probe batch.
+        // A later playlist switch or preference edit must not change its policy.
+        let destination = self.playlist_library.active_playlist_id();
+        let collection = self.playlist_library.collection_id();
+        let policy = self.settings.thumbnail_policy();
+        let directory = self.settings.thumbnail_cache_dir();
+        let generation_epoch = self.generation_request_epoch;
+        let rules = if imported_ids.is_empty() {
+            None
+        } else {
+            match self.playlist_library.collection_import_overrides() {
+                Ok(overrides) => {
+                    let parent = overrides.resolve(self.settings.import_rules());
+                    Some(
+                        destination
+                            .and_then(|id| self.playlist_library.playlist_browse_snapshot(id))
+                            .map_or(parent, |snapshot| snapshot.import_rules.resolve(parent)),
+                    )
+                }
+                Err(err) => {
+                    log::warn!("Could not read collection import rules: {err}");
+                    None
+                }
+            }
+        };
+        let identities: HashMap<_, _> = self.playlist.items.iter().map(|item| (item.id, item.persistent_id)).collect();
         // A few workers (probing is mostly waiting on the disk), with results
         // shown as they arrive rather than after the whole list.
         let cfg = self.engine_config();
         // One probe per source in this batch, even when it occurs multiple times.
         let mut jobs: Vec<(Vec<u64>, MediaSource)> = Vec::new();
         let mut indices = HashMap::new();
+        let imported_sources: HashMap<_, _> =
+            todo.iter().filter(|(id, _)| imported_ids.contains(id)).cloned().collect();
         for (id, source) in todo {
             let index = *indices.entry(source.clone()).or_insert_with(|| {
                 jobs.push((Vec::new(), source));
@@ -6020,6 +7258,48 @@ impl PlayerView {
                     batch.push(r);
                 }
                 let applied = this.update(cx, |v, cx| {
+                    // A cache-directory change invalidates pending generation, not metadata.
+                    let rules = rules.filter(|_| {
+                        v.settings.thumbnail_cache_dir() == directory && v.generation_request_epoch == generation_epoch
+                    });
+                    if v.playlist_library.collection_id() != collection {
+                        if let Some(rules) = rules {
+                            for (id, result) in batch {
+                                if let (Some(source), Some(result)) = (imported_sources.get(&id), result) {
+                                    v.enqueue_inactive_import_cache(source, &result, rules, policy, profiles, cx);
+                                }
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if v.playlist_library.active_playlist_id() != destination {
+                        if let (Some(destination), Some(rules)) = (destination, rules) {
+                            for (id, result) in batch {
+                                if let (Some(source), Some(persistent), Some(result)) =
+                                    (imported_sources.get(&id), identities.get(&id), result)
+                                    && v.playlist_library.playlist_browse_snapshot(destination).is_some_and(|s| {
+                                        s.ids
+                                            .iter()
+                                            .zip(&s.sources)
+                                            .any(|(id, item)| id == persistent && item == source)
+                                    })
+                                {
+                                    v.remember_import_pack_targets(
+                                        destination,
+                                        &[*persistent],
+                                        source,
+                                        &result,
+                                        rules,
+                                        policy,
+                                    );
+                                    v.enqueue_inactive_import_cache(source, &result, rules, policy, profiles, cx);
+                                }
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
                     let state = v.player.state();
                     let loaded_id = v
                         .playlist
@@ -6027,8 +7307,25 @@ impl PlayerView {
                         .and_then(|i| v.playlist.items.get(i))
                         .filter(|it| state.media.is_some() && state.source.as_ref() == Some(&it.source))
                         .map(|it| it.id);
-                    for (id, r) in batch {
-                        if let (Some(it), Some(r)) = (v.playlist.items.iter_mut().find(|i| i.id == id), r) {
+                    let mut pack_targets = Vec::new();
+                    let mut barcode_jobs = Vec::new();
+                    for (original_id, r) in batch {
+                        let Some(persistent) = identities.get(&original_id) else { continue };
+                        let id = if let Some(source) = imported_sources.get(&original_id) {
+                            // A named destination may have been reopened since this probe started.
+                            // For ephemeral workspaces retain the original runtime identity check.
+                            if destination.is_some() {
+                                let Some(id) = imported_runtime_id(&v.playlist, *persistent, source) else { continue };
+                                id
+                            } else {
+                                original_id
+                            }
+                        } else {
+                            original_id
+                        };
+                        if let (Some(it), Some(r)) =
+                            (v.playlist.items.iter_mut().find(|i| i.id == id && i.persistent_id == *persistent), r)
+                        {
                             let old_streams = (it.video_stream, it.audio_stream);
                             // The live engine is authoritative for the loaded item.
                             // Other items may replace provisional cached values.
@@ -6037,8 +7334,8 @@ impl PlayerView {
                                 it.video_stream = r.video_stream;
                                 it.audio_stream = r.audio_stream;
                                 it.has_subtitles = r.has_subtitles;
-                                it.title = r.title;
-                                it.artist = r.artist;
+                                it.title = r.title.clone();
+                                it.artist = r.artist.clone();
                             } else if r.source_validated {
                                 it.has_subtitles = r.has_subtitles
                                     || state.media.as_ref().is_some_and(|media| {
@@ -6053,40 +7350,62 @@ impl PlayerView {
                             {
                                 v.cache_badges.queue_background_entry(v.playlist_library.active_playlist_id(), entry);
                             }
-                            if r.source_validated
+                            if let Some(rules) = rules.filter(|_| imported_ids.contains(&original_id))
+                                && r.source_validated
                                 && let MediaSource::File(path) = &it.source
                                 && let Some(stream) = it.audio_stream
                                 && it.duration.is_some_and(|d| d.is_finite() && d > 0.0)
-                                && (if it.video_stream.is_some() {
-                                    v.settings.waveform_auto_video
-                                } else {
-                                    v.settings.waveform_auto_audio
-                                })
+                                && (if it.video_stream.is_some() { rules.waveform_video } else { rules.waveform_audio })
                             {
                                 v.thumbnails.waveform.enqueue(path.clone(), Some(stream), &v.settings, false);
+                                v.thumbnails.waveform.protect_import_generation(path);
                             }
-                            if r.source_validated
+                            if let Some(rules) = rules.filter(|_| imported_ids.contains(&original_id))
+                                && r.source_validated
                                 && let MediaSource::File(path) = &it.source
                                 && let Some(stream) = it.video_stream
                                 && it.duration.is_some_and(|d| d.is_finite() && d > 0.0)
                             {
-                                if v.settings.timeline_thumbnails && v.settings.filmstrip_auto_video {
-                                    v.playlist_previews.generate_missing(path.clone(), Some(stream));
-                                } else if v.settings.playlist_thumbnail_auto_video
-                                    && v.settings.playlist_thumbnails.inline()
+                                barcode_jobs.push(SourceBarcodeImportJob {
+                                    path: path.clone(),
+                                    stream,
+                                    directory: directory.clone(),
+                                    rules: rules.barcodes,
+                                    profiles,
+                                    force: false,
+                                });
+                                if rules.representative_thumbnail
+                                    && let Some(destination) = destination
                                 {
-                                    // Only the inline playlist modes show this picture.
+                                    pack_targets.push((destination, *persistent, it.source.clone(), r.clone(), rules));
+                                }
+                                if rules.filmstrip || rules.representative_thumbnail {
+                                    v.playlist_previews.protect_import_generation(path);
+                                }
+                                if rules.filmstrip {
+                                    v.playlist_previews.generate_missing(path.clone(), Some(stream), policy);
+                                } else if rules.representative_thumbnail {
                                     if let (Some(playlist), Some(row)) = (
                                         v.playlist_library.active_playlist_id(),
-                                        super::playlist_thumbnails::RepresentativeRow::new(it, &v.settings),
+                                        super::playlist_thumbnails::RepresentativeRow::new(
+                                            it,
+                                            &v.settings.with_thumbnail_policy(policy),
+                                        ),
                                     ) {
-                                        v.playlist_previews.generate_auto_representative(playlist, row);
+                                        v.playlist_previews.generate_auto_representative(playlist, row, policy);
                                     } else {
-                                        v.playlist_previews.generate_representative(path.clone(), Some(stream));
+                                        v.playlist_previews.generate_representative(path.clone(), Some(stream), policy);
                                     }
                                 }
                             }
                         }
+                    }
+                    for job in barcode_jobs {
+                        v.source_barcode_import.enqueue(job, &mut v.background_tasks);
+                    }
+                    v.start_source_barcode_import(cx);
+                    for (destination, item, source, result, rules) in pack_targets {
+                        v.remember_import_pack_targets(destination, &[item], &source, &result, rules, policy);
                     }
                     cx.notify();
                 });
@@ -6231,6 +7550,7 @@ impl PlayerView {
                         .map(|(_, name, snapshot, history)| (name.as_str(), snapshot, history));
                     match v.playlist_library.add_inactive_recorded(id, sources, parked) {
                         Ok(Some((name, snapshot, history))) => {
+                            v.probe_inactive_import(id, snapshot.sources.len().saturating_sub(count), &snapshot, cx);
                             v.parked_playlist_history.retain(|(owner, ..)| *owner != id);
                             v.parked_playlist_history.push_back((id, name.clone(), snapshot, history));
                             v.enforce_history_budget();
@@ -6808,10 +8128,20 @@ impl PlayerView {
     }
 
     pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog == Some(Dialog::BackgroundTasks) && self.background_cancel_confirmation {
+            self.background_cancel_confirmation = false;
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        self.background_cancel_confirmation = false;
         if self.drag.is_some() {
             self.end_drag(window, cx);
         }
         self.modal_drag_origin = None;
+        self.barcode_dialog_ids.clear();
+        self.barcode_dialog_inactive = false;
+        self.barcode_dialog_rules = Default::default();
         if !(matches!(self.dialog, Some(Dialog::NamePlaylist(true) | Dialog::RenameInactivePlaylist(_)))
             && self.menu.as_ref().is_some_and(|menu| menu.playlist_management.is_some()))
         {
@@ -6846,6 +8176,21 @@ impl PlayerView {
 
     pub fn engine_config(&self) -> crate::engine::EngineConfig {
         self.settings.engine_config()
+    }
+
+    /// Cancel old-directory requests before changing the setting. Otherwise a
+    /// checkpoint can resurrect work that the cache switch implicitly cancelled.
+    pub(super) fn set_generation_cache_directory(&mut self, directory: Option<PathBuf>, cx: &mut Context<Self>) {
+        let old_directory = self.settings.thumbnail_cache_dir();
+        let mut next = self.settings.clone();
+        next.thumbnail_cache_dir = directory.clone();
+        if old_directory != next.thumbnail_cache_dir() {
+            self.cancel_all_background_tasks(cx);
+            self.import_pack_targets.clear();
+        }
+        self.settings.thumbnail_cache_dir = directory;
+        self.apply_settings(cx);
+        self.save_generation_checkpoint();
     }
 
     pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -7690,6 +9035,317 @@ pub fn parse_volume(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::{history_confirmation, history_waiting_notice, parse_volume, percentage_jump};
+
+    #[test]
+    fn import_rules_source_barcode_queue_deduplicates_and_cancels_old_directory() {
+        use super::{Arc, AtomicBool, Ordering, Path, PathBuf, SourceBarcodeImportJob, SourceBarcodeImportQueue};
+        let mut queue = SourceBarcodeImportQueue::default();
+        let mut registry = super::TaskRegistry::default();
+        let mut job = SourceBarcodeImportJob {
+            path: PathBuf::from("video.mp4"),
+            stream: 0,
+            directory: PathBuf::from("cache-a"),
+            rules: crate::settings::BarcodeImportRules::default(),
+            profiles: crate::settings::SourceBarcodeProfiles::default(),
+            force: false,
+        };
+        queue.enqueue(job.clone(), &mut registry);
+        assert!(queue.pending.is_empty());
+        job.rules.average_color = true;
+        queue.enqueue(job.clone(), &mut registry);
+        queue.enqueue(job.clone(), &mut registry);
+        assert_eq!(queue.pending.len(), 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (id, running) = queue.pending.pop_front().unwrap();
+        registry.transition(id, super::TaskState::Running, None);
+        queue.running = Some((
+            id,
+            running,
+            stop.clone(),
+            Arc::new(super::engine::thumbnails::GenerationProgress::new(1)),
+            Arc::new(super::TaskControl::default()),
+        ));
+        queue.enqueue(job.clone(), &mut registry);
+        assert!(queue.pending.is_empty());
+        // An explicit regeneration must not be swallowed by an ordinary job.
+        job.force = true;
+        queue.enqueue(job.clone(), &mut registry);
+        queue.enqueue(job.clone(), &mut registry);
+        assert_eq!(queue.pending.len(), 1);
+        job.directory = PathBuf::from("cache-b");
+        queue.enqueue(job, &mut registry);
+        queue.retain_directory(Path::new("cache-b"), &mut registry);
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(queue.pending.len(), 1);
+        let states: Vec<_> = registry.snapshots().map(|task| task.state).collect();
+        assert_eq!(states, vec![super::TaskState::Cancelling, super::TaskState::Cancelled, super::TaskState::Queued]);
+    }
+
+    #[test]
+    fn background_tasks_checkpoint_restore_real_queues() {
+        use super::{
+            GenerationCheckpoint, PersistedGeneration, Settings, SourceBarcodeImportQueue, TaskRegistry,
+            restore_generation_jobs,
+        };
+        let root = std::env::temp_dir();
+        let mut settings = Settings::default();
+        let directory = root.join("mavplayer-recovery-test-cache");
+        settings.thumbnail_cache_dir = Some(directory.clone());
+        let policy = crate::engine::thumbnails::ThumbnailPolicy::default();
+        let mut rules = crate::settings::BarcodeImportRules::default();
+        rules.average_color = true;
+        let jobs = vec![
+            PersistedGeneration::Thumbnail {
+                path: root.join("a.mp4"),
+                stream: Some(0),
+                single: false,
+                missing_only: false,
+                policy,
+            },
+            PersistedGeneration::Thumbnail {
+                path: root.join("b.mp4"),
+                stream: Some(1),
+                single: true,
+                missing_only: true,
+                policy,
+            },
+            PersistedGeneration::Waveform { path: root.join("c.flac"), stream: Some(2), force: true },
+            PersistedGeneration::SourceBarcodes {
+                path: root.join("d.mp4"),
+                stream: 3,
+                rules,
+                profiles: crate::settings::SourceBarcodeProfiles::default(),
+                force: true,
+            },
+        ];
+        let mut previews = super::super::playlist_thumbnails::PlaylistPreviews::default();
+        let mut waveform = super::super::waveform::Waveform::default();
+        let mut barcodes = SourceBarcodeImportQueue::default();
+        let mut registry = TaskRegistry::default();
+        let wrong = GenerationCheckpoint::new(root.join("other-cache"), false, jobs.clone());
+        assert!(
+            restore_generation_jobs(wrong, &settings, &mut previews, &mut waveform, &mut barcodes, &mut registry)
+                .is_err()
+        );
+        assert!(!previews.has_generation() && !waveform.has_generation() && barcodes.pending.is_empty());
+        restore_generation_jobs(
+            GenerationCheckpoint::new(directory.clone(), true, jobs.clone()),
+            &settings,
+            &mut previews,
+            &mut waveform,
+            &mut barcodes,
+            &mut registry,
+        )
+        .unwrap();
+        // Recovered work may refer to a playlist outside the current collection.
+        previews.retain_generation(|_| false);
+        waveform.retain_generation(|_| false);
+        let mut exported = previews.generation_checkpoint_jobs(&directory);
+        exported.extend(waveform.generation_checkpoint_jobs(&directory));
+        exported.extend(barcodes.generation_checkpoint_jobs(&directory));
+        assert_eq!(exported, jobs);
+    }
+
+    #[test]
+    fn background_tasks_checkpoint_cancel_restored_mixed_queues() {
+        use super::{
+            GenerationCheckpoint, GenerationCheckpointOwner, PersistedGeneration, Settings, SourceBarcodeImportQueue,
+            TaskRegistry,
+        };
+        let root = std::env::temp_dir().join(format!("mav-generation-mixed-{}", uuid::Uuid::new_v4()));
+        let directory = root.join("cache");
+        let mut settings = Settings::default();
+        settings.thumbnail_cache_dir = Some(directory.clone());
+        let policy = crate::engine::thumbnails::ThumbnailPolicy::default();
+        let rules = crate::settings::BarcodeImportRules { average_color: true, ..Default::default() };
+        let jobs = vec![
+            PersistedGeneration::Thumbnail {
+                path: root.join("a.mp4"),
+                stream: Some(0),
+                single: false,
+                missing_only: true,
+                policy,
+            },
+            PersistedGeneration::Waveform { path: root.join("b.flac"), stream: Some(1), force: true },
+            PersistedGeneration::SourceBarcodes {
+                path: root.join("c.mp4"),
+                stream: 2,
+                rules,
+                profiles: crate::settings::SourceBarcodeProfiles::default(),
+                force: false,
+            },
+        ];
+        let mut owner = GenerationCheckpointOwner::create(&root).unwrap();
+        owner.save(GenerationCheckpoint::new(directory.clone(), true, jobs.clone())).unwrap();
+        drop(owner);
+        let (mut owner, checkpoint) = GenerationCheckpointOwner::recover_many(&root, &directory).unwrap().unwrap();
+        assert!(checkpoint.paused);
+        let mut previews = super::super::playlist_thumbnails::PlaylistPreviews::default();
+        let mut waveform = super::super::waveform::Waveform::default();
+        let mut barcodes = SourceBarcodeImportQueue::default();
+        let mut registry = TaskRegistry::default();
+        registry.set_generation_pauses(checkpoint.generation_pauses());
+        super::restore_generation_jobs(
+            checkpoint,
+            &settings,
+            &mut previews,
+            &mut waveform,
+            &mut barcodes,
+            &mut registry,
+        )
+        .unwrap();
+        previews.retain_generation(|_| false);
+        waveform.retain_generation(|_| false);
+        let mut exported = previews.generation_checkpoint_jobs(&directory);
+        exported.extend(waveform.generation_checkpoint_jobs(&directory));
+        exported.extend(barcodes.generation_checkpoint_jobs(&directory));
+        assert_eq!(exported, jobs);
+
+        // Cancel before the queued thumbnail/waveform requests have received IDs.
+        previews.cancel_all_generation_tasks(&directory, &mut registry);
+        waveform.cancel_all_generation_tasks(&mut registry);
+        assert!(barcodes.cancel_all(&mut registry));
+        assert_eq!(registry.unfinished_count(), 0);
+        assert!(registry.generation_paused());
+        let mut remaining = previews.generation_checkpoint_jobs(&directory);
+        remaining.extend(waveform.generation_checkpoint_jobs(&directory));
+        remaining.extend(barcodes.generation_checkpoint_jobs(&directory));
+        assert!(remaining.is_empty());
+        owner.save(GenerationCheckpoint::new(directory.clone(), registry.generation_paused(), remaining)).unwrap();
+        drop(owner);
+
+        let (mut owner, checkpoint) = GenerationCheckpointOwner::recover_many(&root, &directory).unwrap().unwrap();
+        assert!(checkpoint.paused);
+        assert!(checkpoint.jobs.is_empty());
+        owner.save(GenerationCheckpoint::new(directory.clone(), false, vec![])).unwrap();
+        drop(owner);
+        assert!(GenerationCheckpointOwner::recover_many(&root, &directory).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn background_tasks_barcode_priority_keeps_other_jobs_in_order() {
+        use super::{SourceBarcodeImportJob, SourceBarcodeImportQueue, TaskRegistry};
+        let mut queue = SourceBarcodeImportQueue::default();
+        let mut registry = TaskRegistry::default();
+        let mut job = SourceBarcodeImportJob {
+            path: "a.mp4".into(),
+            stream: 0,
+            directory: "cache".into(),
+            rules: crate::settings::BarcodeImportRules::default(),
+            profiles: crate::settings::SourceBarcodeProfiles::default(),
+            force: false,
+        };
+        job.rules.average_color = true;
+        for path in ["a.mp4", "b.mp4", "c.mp4"] {
+            job.path = path.into();
+            queue.enqueue(job.clone(), &mut registry);
+        }
+        let ids: Vec<_> = queue.pending.iter().map(|(id, _)| *id).collect();
+        assert!(queue.prioritize(ids[2]));
+        assert_eq!(queue.pending.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![ids[2], ids[0], ids[1]]);
+        assert_eq!(registry.unfinished_count(), 3);
+        queue.pending.pop_front();
+        assert!(!queue.prioritize(ids[2]));
+    }
+
+    #[test]
+    fn background_tasks_barcode_cancel_one_and_all() {
+        use super::{
+            Arc, AtomicBool, Ordering, SourceBarcodeImportJob, SourceBarcodeImportQueue, TaskRegistry, TaskState,
+        };
+        let mut queue = SourceBarcodeImportQueue::default();
+        let mut registry = TaskRegistry::default();
+        let mut job = SourceBarcodeImportJob {
+            path: "video.mp4".into(),
+            stream: 0,
+            directory: "cache".into(),
+            rules: crate::settings::BarcodeImportRules::default(),
+            profiles: crate::settings::SourceBarcodeProfiles::default(),
+            force: false,
+        };
+        job.rules.average_color = true;
+        queue.enqueue(job.clone(), &mut registry);
+        let (active, running) = queue.pending.pop_front().unwrap();
+        assert!(registry.transition(active, TaskState::Running, None));
+        let stop = Arc::new(AtomicBool::new(false));
+        queue.running = Some((
+            active,
+            running,
+            stop.clone(),
+            Arc::new(super::engine::thumbnails::GenerationProgress::new(1)),
+            Arc::new(super::TaskControl::default()),
+        ));
+        job.path = "other.mp4".into();
+        queue.enqueue(job.clone(), &mut registry);
+        let queued = queue.pending.front().unwrap().0;
+        assert!(queue.cancel(queued, &mut registry));
+        assert!(queue.pending.is_empty());
+        assert!(!stop.load(Ordering::Relaxed));
+        assert!(!queue.cancel(queued, &mut registry));
+        // A running task can be paused and resumed, then cancelled while paused.
+        assert!(queue.pause(active, &mut registry));
+        assert_eq!(registry.snapshots().find(|t| t.id == active).unwrap().state, TaskState::Pausing);
+        assert!(queue.resume(active, &mut registry));
+        assert!(queue.pause(active, &mut registry));
+        let control = queue.running.as_ref().unwrap().4.clone();
+        // A subsequent explicit request may be queued again.
+        queue.enqueue(job, &mut registry);
+        assert!(queue.cancel_all(&mut registry));
+        assert!(queue.pending.is_empty());
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(queue.running.is_some());
+        assert!(!control.checkpoint());
+        assert!(!queue.cancel_all(&mut registry));
+        assert_eq!(registry.snapshots().find(|t| t.id == active).unwrap().state, TaskState::Cancelling);
+        // Only the worker completion handler releases the running slot.
+        queue.running = None;
+        assert!(registry.transition(active, TaskState::Cancelled, None));
+        assert!(registry.snapshots().all(|t| t.state == TaskState::Cancelled));
+    }
+
+    #[test]
+    fn import_rules_probe_only_new_rows_even_for_duplicate_sources() {
+        use super::{MediaSource, Playlist, RepeatMode, take_playlist_probe_jobs};
+        let mut playlist = Playlist::new(RepeatMode::Off, false);
+        let source = MediaSource::File("same.mp4".into());
+        playlist.add(vec![source.clone()]);
+        let existing = playlist.items[0].id;
+        let range = playlist.insert_recorded(0, vec![source]);
+        let added = playlist.items[range.start].id;
+        let (jobs, imported) = take_playlist_probe_jobs(&mut playlist, range);
+        assert_eq!(jobs.len(), 2);
+        assert!(imported.contains(&added));
+        assert!(!imported.contains(&existing));
+        assert!(take_playlist_probe_jobs(&mut playlist, 0..0).0.is_empty());
+    }
+
+    #[test]
+    fn import_rules_reactivated_row_resolves_durable_identity() {
+        use super::{MediaSource, Playlist, RepeatMode, imported_runtime_id};
+        let mut playlist = Playlist::new(RepeatMode::Off, false);
+        let source = MediaSource::File("same.mp4".into());
+        playlist.add(vec![source.clone(), source.clone()]);
+        let persistent = playlist.items[0].persistent_id;
+        let original = playlist.items[0].id;
+        let changed = playlist.items.iter().map(|item| item.id).max().unwrap() + 1;
+        playlist.items[0].id = changed;
+        assert_ne!(original, changed);
+        assert_eq!(imported_runtime_id(&playlist, persistent, &source), Some(changed));
+        assert_eq!(imported_runtime_id(&playlist, persistent, &MediaSource::File("other.mp4".into())), None);
+        playlist.items.remove(0);
+        assert_eq!(imported_runtime_id(&playlist, persistent, &source), None);
+    }
+
+    #[test]
+    fn import_rules_probe_existing_playlist_is_metadata_only() {
+        use super::{MediaSource, Playlist, RepeatMode, take_playlist_probe_jobs};
+        let mut playlist = Playlist::new(RepeatMode::Off, false);
+        playlist.add(vec![MediaSource::File("existing.mp4".into())]);
+        let (jobs, imported) = take_playlist_probe_jobs(&mut playlist, 0..0);
+        assert_eq!(jobs.len(), 1);
+        assert!(imported.is_empty());
+    }
 
     #[test]
     fn global_history_lost_owner_keeps_reachable_commands() {

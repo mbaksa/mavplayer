@@ -41,6 +41,27 @@ fn append_menu_section(items: &mut Vec<M>, title: &str, entries: Vec<M>, compact
     }
 }
 
+// A single request for all modes shares the source decoder.
+fn source_barcode_menu(ids: Option<Vec<u64>>, force: bool, enabled: bool) -> M {
+    let mut entries = Vec::new();
+    let all_ids = ids.clone();
+    entries.push(M::action("All barcode types", move |this, _, cx| {
+        this.generate_playlist_source_barcodes(all_ids.as_deref(), None, force, cx);
+    }));
+    let custom_ids = ids.clone();
+    entries.push(M::action("Selected barcode types…", move |this, w, cx| {
+        this.open_source_barcode_selection(custom_ids.as_deref(), force, w, cx);
+    }));
+    for mode in crate::settings::BarcodeImportRules::MODES {
+        let ids = ids.clone();
+        entries.push(M::action(mode.label(), move |this, _, cx| {
+            this.generate_playlist_source_barcodes(ids.as_deref(), Some(mode), force, cx);
+        }));
+    }
+    M::submenu(if force { "Regenerate source barcodes" } else { "Generate missing source barcodes" }, entries)
+        .enabled(enabled)
+}
+
 // Resolve relative paths lexically, without touching media files (including offline media).
 fn clipboard_media_path(source: &MediaSource) -> String {
     match source {
@@ -1398,15 +1419,15 @@ impl PlayerView {
         let filmstrip = seekable && mode != TimelineVisualization::None;
         let preview_fraction =
             self.seek_hover.filter(|_| filmstrip && self.settings.timeline_hover_playhead && dur > 0.0).and_then(|f| {
-                if let Some((_, preview)) = hover_preview {
+                if let Some((_, preview)) = hover_preview.as_ref() {
                     return Some((preview.time / dur).clamp(0.0, 1.0) as f32);
                 }
                 if !mode.uses_video() {
                     return Some(f);
                 }
                 self.thumbnails
-                    .nearest_sample(&st, &self.settings, f64::from(f) * dur)
-                    .map(|p| (p.time / dur).clamp(0.0, 1.0) as f32)
+                    .nearest_sample_time(&st, &self.settings, f64::from(f) * dur)
+                    .map(|time| (time / dur).clamp(0.0, 1.0) as f32)
             });
         let height = super::thumbnails::filmstrip_height(&self.settings, window, cx);
         let extra = if filmstrip { height + 2.0 } else { 0.0 };
@@ -1461,9 +1482,9 @@ impl PlayerView {
                         .group_hover("seek", |s| s.opacity(1.0)),
                 ),
             )
-            .when_some(hover_preview, |d, (f, preview)| {
+            .when_some(hover_preview.as_ref(), |d, (f, preview)| {
                 d.child(super::thumbnails::hover_preview(
-                    f,
+                    *f,
                     preview,
                     Hsla { a: 1.0, ..t.osd_bg },
                     extra,
@@ -1691,6 +1712,37 @@ impl PlayerView {
 
         let mut left = div().flex().items_center().gap_1().child(play);
         let mut right = div().flex().items_center().gap_1();
+        let task_count = self.background_tasks.unfinished_count();
+        let pauses = self.background_tasks.generation_pauses();
+        let all_paused = pauses == super::background_tasks::GenerationPauses::all(true);
+        if task_count > 0 || pauses.any() {
+            let label = if all_paused {
+                format!("Tasks: {task_count} (all queues paused)")
+            } else if pauses.any() {
+                format!("Tasks: {task_count} (some queues paused)")
+            } else {
+                format!("Tasks: {task_count}")
+            };
+            right = right.child(
+                div()
+                    .id("background-tasks-indicator")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .h(px(30.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover))
+                    .child(icon(if all_paused { Icon::Pause } else { Icon::Recent }, px(14.), t.text))
+                    .child(div().text_size(px(12.)).child(task_count.to_string()))
+                    .tooltip(tooltip(format!("{label} - Open Background Tasks"), t))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.show_dialog(super::dialogs::Dialog::BackgroundTasks, w, cx);
+                    })),
+            );
+        }
         if self.thumbnails.generating() {
             right = right.child(self.background_activity(t));
         }
@@ -2335,8 +2387,8 @@ impl PlayerView {
                         let can_scrub = audio_entry.is_some()
                             || (mode.scrubbing() || panel_item == Some(item_id))
                                 && key.as_ref().is_some_and(|key| {
-                                    cached.video
-                                        || this.thumbnails.for_playlist(&key.path, key.stream, key.count, 0.0).is_some()
+                                    cached.video.is_some()
+                                        || this.thumbnails.has_playlist_samples(&key.path, key.spec())
                                         || this.playlist_previews.scrub(key, 0.0).is_some()
                                 });
                         let bounds = Rc::new(Cell::new(Bounds::default()));
@@ -2357,19 +2409,19 @@ impl PlayerView {
                                 } else {
                                     representative
                                 };
-                                this.thumbnails
-                                    .for_playlist(&key.path, key.stream, key.count, time)
-                                    .cloned()
-                                    .or_else(|| {
-                                        if scrub { this.playlist_previews.scrub(key, time).cloned() } else { None }
-                                    })
-                                    .or_else(|| {
-                                        this.playlist_previews.inline_pair(
-                                            key,
-                                            representative,
-                                            duration * crate::engine::thumbnails::representative_fraction(&key.path),
-                                        )
-                                    })
+                                (if scrub {
+                                    this.thumbnails.scrub_playlist(&key.path, key.spec(), time)
+                                } else {
+                                    this.thumbnails.for_playlist(&key.path, key.spec(), time).cloned()
+                                })
+                                .or_else(|| if scrub { this.playlist_previews.scrub(key, time).cloned() } else { None })
+                                .or_else(|| {
+                                    this.playlist_previews.inline_pair(
+                                        key,
+                                        representative,
+                                        duration * crate::engine::thumbnails::representative_fraction(&key.path),
+                                    )
+                                })
                             })
                         } else {
                             None
@@ -2431,8 +2483,8 @@ impl PlayerView {
                                     let time = h.duration * f64::from(h.fraction);
                                     let preview = this
                                         .thumbnails
-                                        .for_playlist(&h.key.path, h.key.stream, h.key.count, time)
-                                        .or_else(|| this.playlist_previews.scrub(&h.key, time));
+                                        .scrub_playlist(&h.key.path, h.key.spec(), time)
+                                        .or_else(|| this.playlist_previews.scrub(&h.key, time).cloned());
                                     preview.map(|p| (p.time / h.duration).clamp(0.0, 1.0) as f32)
                                 })
                         });
@@ -2657,9 +2709,11 @@ impl PlayerView {
                                                 })
                                                 .when_some(image, |d, p| d.child(p.element(72., 44.)))
                                                 .when_some(audio_preview, |d, preview| d.child(preview))
-                                                .when(cached.video, |d| {
+                                                .when_some(cached.video, |d, spec| {
                                                     d.child(
                                                         div()
+                                                            .id(("pl-video-cache-inline", item_id))
+                                                            .tooltip(tooltip(video_cache_label(spec), t))
                                                             .absolute()
                                                             .bottom_0()
                                                             .left_0()
@@ -2714,7 +2768,7 @@ impl PlayerView {
                                             }),
                                     )
                                     .when(
-                                        (!mode.inline() && (cached.video || cached.audio))
+                                        (!mode.inline() && (cached.video.is_some() || cached.audio))
                                             || (it.video_stream.is_some() && it.has_subtitles),
                                         |d| {
                                             d.child(
@@ -2723,8 +2777,13 @@ impl PlayerView {
                                                     .items_center()
                                                     .gap(px(2.))
                                                     .flex_none()
-                                                    .when(!mode.inline() && cached.video, |d| {
-                                                        d.child(icon(Icon::Video, px(12.), t.text_dim))
+                                                    .when_some(cached.video.filter(|_| !mode.inline()), |d, spec| {
+                                                        d.child(
+                                                            div()
+                                                                .id(("pl-video-cache", item_id))
+                                                                .tooltip(tooltip(video_cache_label(spec), t))
+                                                                .child(icon(Icon::Video, px(12.), t.text_dim)),
+                                                        )
                                                     })
                                                     .when(!mode.inline() && cached.audio, |d| {
                                                         d.child(waveform_badge(t.text_dim))
@@ -3111,6 +3170,15 @@ impl PlayerView {
         };
         let mut items = vec![
             M::Header(self.playlist_library.collection_label().to_owned().into()),
+            M::action("Collection thumbnail quality…", |this, w, cx| {
+                this.show_dialog(super::dialogs::Dialog::CollectionThumbnailQuality, w, cx)
+            })
+            .enabled(writable && !self.playlist_library.is_temporary()),
+            M::action("Collection import rules…", |this, w, cx| {
+                let owner = this.playlist_library.collection_id();
+                this.show_dialog(super::dialogs::Dialog::CollectionImportRules(owner), w, cx)
+            })
+            .enabled(writable && !self.playlist_library.is_temporary()),
             M::action("Rename collection…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::RenameCollection, w, cx)
             })
@@ -3655,6 +3723,13 @@ impl PlayerView {
             M::action("Regenerate audio waveforms", |this, _, cx| this.generate_playlist_waveforms(None, false, cx))
                 .enabled(can_waveform),
         ];
+        let mut generate = generate;
+        let can_barcode = self.playlist.items.iter().any(|it| {
+            matches!(it.source, MediaSource::File(_))
+                && (it.video_stream.is_some() || !it.probed || it.duration.is_none())
+        });
+        generate.push(source_barcode_menu(None, false, can_barcode));
+        generate.push(source_barcode_menu(None, true, can_barcode));
         append_menu_section(&mut items, "Generate", generate, compact);
         if !compact {
             items.splice(
@@ -3789,9 +3864,9 @@ impl PlayerView {
         let time = h.duration * f64::from(h.fraction);
         let preview = self
             .thumbnails
-            .for_playlist(&h.key.path, h.key.stream, h.key.count, time)
-            .or_else(|| self.playlist_previews.scrub(&h.key, time))?;
-        Some((h.key.clone(), preview.clone()))
+            .scrub_playlist(&h.key.path, h.key.spec(), time)
+            .or_else(|| self.playlist_previews.scrub(&h.key, time).cloned())?;
+        Some((h.key.clone(), preview))
     }
 
     pub(super) fn save_playlist_panel_thumbnail(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -3854,9 +3929,9 @@ impl PlayerView {
         let item = self.playlist.items.iter().find(|it| it.id == id)?;
         let key = super::playlist_thumbnails::Key::new(item, &self.settings)?;
         let cached = super::cache_badges::Entry::new(item, &self.settings)
-            .is_some_and(|entry| self.cache_badges.get(&entry).video);
+            .is_some_and(|entry| self.cache_badges.get(&entry).video.is_some());
         if !cached
-            && self.thumbnails.for_playlist(&key.path, key.stream, key.count, 0.0).is_none()
+            && !self.thumbnails.has_playlist_samples(&key.path, key.spec())
             && self.playlist_previews.scrub(&key, 0.0).is_none()
         {
             return None;
@@ -3993,6 +4068,8 @@ impl PlayerView {
         if count > 1 {
             let missing = ids.clone();
             v.push(M::Header("GENERATE".into()));
+            v.push(source_barcode_menu(Some(ids.clone()), false, can_representative));
+            v.push(source_barcode_menu(Some(ids.clone()), true, can_representative));
             let representatives = ids.clone();
             v.push(
                 M::action("Generate missing playlist thumbnails for selected items", move |this, _, cx| {
@@ -4017,6 +4094,8 @@ impl PlayerView {
         }
         if matches!(&item.source, MediaSource::File(_)) {
             v.push(M::Header("GENERATE".into()));
+            v.push(source_barcode_menu(Some(ids.clone()), false, can_representative));
+            v.push(source_barcode_menu(Some(ids.clone()), true, can_representative));
             let missing = ids.clone();
             let representatives = ids.clone();
             v.push(
@@ -4091,6 +4170,9 @@ impl PlayerView {
     /// Everything in the window but the picture (see [`Chrome`]).
     pub fn render_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.age_sub_images();
+        // GPUI can reuse the cached chrome during picture-only renders.
+        // Age barcode textures only when the chrome itself is rebuilt.
+        self.thumbnails.age_barcode_display();
         let replace_media = self.settings.collection_panel_replace || f32::from(window.viewport_size().width) < 400.;
         if self.collection_panel.open && replace_media && !self.collection_panel.replace_media {
             self.stop_playlist_pan();
@@ -4442,8 +4524,8 @@ impl PlayerView {
                 let time = h.duration * f64::from(h.fraction);
                 let preview = self
                     .thumbnails
-                    .for_playlist(&h.key.path, h.key.stream, h.key.count, time)
-                    .or_else(|| self.playlist_previews.scrub(&h.key, time))?;
+                    .scrub_playlist(&h.key.path, h.key.spec(), time)
+                    .or_else(|| self.playlist_previews.scrub(&h.key, time).cloned())?;
                 Some((Some(preview.clone()), None, format_time(preview.time), h.bounds.top()))
             });
             if let Some((preview, audio, label, row_top)) = side {
@@ -4563,3 +4645,7 @@ impl PlayerView {
 
 #[allow(dead_code)]
 fn _assert_types(_: Hsla) {}
+
+fn video_cache_label(spec: crate::engine::thumbnails::ThumbnailSpec) -> String {
+    format!("Cached filmstrip: {} x {} px, {} requested samples", spec.width, spec.height, spec.count)
+}

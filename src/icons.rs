@@ -75,6 +75,9 @@ pub enum Icon {
     Unlock,
     Undo,
     Redo,
+    Waveform,
+    Filmstrip,
+    Barcode,
 }
 
 impl Icon {
@@ -141,6 +144,9 @@ impl Icon {
             Unlock => "object-unlocked",
             Undo => "edit-undo",
             Redo => "edit-redo",
+            Waveform => "mavplayer-waveform",
+            Filmstrip => "mavplayer-filmstrip",
+            Barcode => "mavplayer-barcode",
         }
     }
 
@@ -265,6 +271,9 @@ const ALL: &[Icon] = &[
     Icon::Unlock,
     Icon::Undo,
     Icon::Redo,
+    Icon::Waveform,
+    Icon::Filmstrip,
+    Icon::Barcode,
 ];
 
 #[cfg(target_os = "linux")]
@@ -454,6 +463,16 @@ impl AssetSource for Assets {
             if name == "edit-redo" {
                 return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l6 6-6 6m6-6H10a6 6 0 0 0-6 6v2"/></svg>"#)));
             }
+            // App-specific task icons do not require additional Papirus assets.
+            if name == "mavplayer-waveform" {
+                return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 10v4M7 6v12M12 3v18M17 7v10M21 10v4"/></svg>"#)));
+            }
+            if name == "mavplayer-filmstrip" {
+                return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="1"/><path d="M7 3v18M17 3v18M3 8h4m-4 8h4m10-8h4m-4 8h4M7 12h10"/></svg>"#)));
+            }
+            if name == "mavplayer-barcode" {
+                return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-width="2" d="M3 5v14M9 5v14M15 5v14M21 5v14"/><path d="M6 5v14M12 5v14M18 5v14"/></svg>"#)));
+            }
             // Older bundled icon sets do not necessarily include document-export.
             if name == "document-export" {
                 return Ok(Some(Cow::Borrowed(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3H5v18h14v-7M13 3v6h6M13 3l6 6M11 13h11m-4-4 4 4-4 4"/></svg>"#)));
@@ -472,7 +491,16 @@ impl AssetSource for Assets {
             .map(|(n, _)| SharedString::from(format!("icons/{n}.svg")))
             .filter(|p| p.starts_with(path))
             .collect();
-        for name in ["document-export", "object-locked", "object-unlocked", "edit-undo", "edit-redo"] {
+        for name in [
+            "document-export",
+            "object-locked",
+            "object-unlocked",
+            "edit-undo",
+            "edit-redo",
+            "mavplayer-waveform",
+            "mavplayer-filmstrip",
+            "mavplayer-barcode",
+        ] {
             let asset = format!("icons/{name}.svg");
             if asset.starts_with(path) && !BUNDLED_ICONS.iter().any(|(n, _)| *n == name) {
                 paths.push(asset.into());

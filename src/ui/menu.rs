@@ -24,7 +24,7 @@ pub enum MenuItem {
         enabled: bool,
         icon: Option<Icon>,
         run: MenuFn,
-        thumbnail: Option<(std::sync::Arc<gpui::RenderImage>, u32, u32)>,
+        chapter_thumbnail: Option<(crate::engine::MediaSource, crate::engine::TrackId, f64, f64)>,
     },
     Submenu {
         label: SharedString,
@@ -49,12 +49,14 @@ impl MenuItem {
             enabled: true,
             icon: None,
             run: Rc::new(run),
-            thumbnail: None,
+            chapter_thumbnail: None,
         }
     }
-    pub(super) fn thumbnail(mut self, preview: &super::thumbnails::Preview) -> Self {
-        if let MenuItem::Action { thumbnail, .. } = &mut self {
-            *thumbnail = Some((preview.image.clone(), preview.width, preview.height));
+    pub(super) fn chapter_thumbnail(mut self, st: &crate::engine::PlaybackState, start: f64, end: f64) -> Self {
+        if let MenuItem::Action { chapter_thumbnail, .. } = &mut self
+            && let (Some(source @ crate::engine::MediaSource::File(_)), Some(stream)) = (&st.source, st.selected.video)
+        {
+            *chapter_thumbnail = Some((source.clone(), stream, start, end));
         }
         self
     }
@@ -1197,6 +1199,13 @@ impl PlayerView {
             .overflow_y_scroll()
             .track_scroll(&scroll)
             .py_1();
+        let chapter_state = items
+            .iter()
+            .any(|item| matches!(item, MenuItem::Action { chapter_thumbnail: Some(_), .. }))
+            .then(|| self.player.state());
+        if let Some(st) = &chapter_state {
+            self.thumbnails.prepare_chapters(st, &self.settings);
+        }
         for (i, item) in items.iter().enumerate() {
             let open_here = open_path.get(level) == Some(&i);
             let path_prefix: Vec<usize> = open_path.iter().take(level).copied().collect();
@@ -1211,7 +1220,17 @@ impl PlayerView {
                     .text_color(theme.text_dim)
                     .child(t.clone())
                     .into_any_element(),
-                MenuItem::Action { label, shortcut, checked, radio, enabled, icon: ic, run, thumbnail } => {
+                MenuItem::Action { label, shortcut, checked, radio, enabled, icon: ic, run, chapter_thumbnail } => {
+                    let chapter = chapter_thumbnail.as_ref().and_then(|(source, stream, start, end)| {
+                        let st = chapter_state.as_ref()?;
+                        (st.source.as_ref() == Some(source) && st.selected.video == Some(*stream))
+                            .then_some((st, *start, *end))
+                    });
+                    let has_thumbnail = chapter.is_some_and(|(st, start, end)| {
+                        self.thumbnails.chapter_has_sample(st, &self.settings, start, end)
+                    });
+                    let thumbnail = chapter
+                        .and_then(|(st, start, end)| self.thumbnails.chapter_preview(st, &self.settings, start, end));
                     let run = run.clone();
                     let enabled = *enabled;
                     let color = if enabled { theme.text } else { theme.text_disabled };
@@ -1230,7 +1249,7 @@ impl PlayerView {
                     let pp = path_prefix.clone();
                     div()
                         .id(SharedString::from(format!("mi-{level}-{i}")))
-                        .h(px(if thumbnail.is_some() { 56.0 } else { row_height }))
+                        .h(px(if has_thumbnail { 56.0 } else { row_height }))
                         .flex_none()
                         .mx_1()
                         .px_2()
@@ -1245,8 +1264,11 @@ impl PlayerView {
                         .when(has_checks, |d| {
                             d.child(div().size(px(14.)).flex_none().flex().items_center().justify_center().child(lead))
                         })
-                        .when_some(thumbnail.clone(), |d, (image, width, height)| {
-                            d.child(super::thumbnails::Preview { time: 0.0, image, width, height }.element(88., 50.))
+                        .when(has_thumbnail, |d| {
+                            d.child(thumbnail.map_or_else(
+                                || div().w(px(88.)).h(px(50.)).flex_none().into_any_element(),
+                                |preview| preview.element(88., 50.),
+                            ))
                         })
                         .child(div().flex_1().truncate().child(label.clone()))
                         .when_some(shortcut.clone(), |d, sc| d.child(div().text_size(px(11.)).opacity(0.65).child(sc)))

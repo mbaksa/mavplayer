@@ -912,6 +912,17 @@ impl PlayerView {
         if management_valid {
             if let Some(id) = management_target {
                 body = body.child(self.playlist_artwork_panel(id, cx));
+                let owner = self.playlist_library.collection_id();
+                let quality = MenuItem::action("Thumbnail generation quality…", move |this, w, cx| {
+                    this.show_dialog(super::dialogs::Dialog::PlaylistThumbnailQuality(owner, id), w, cx);
+                })
+                .enabled(self.playlist_library.writable);
+                body = body.child(self.playlist_action_button(10003, &quality, cx));
+                let rules = MenuItem::action("Playlist import rules…", move |this, w, cx| {
+                    this.show_dialog(super::dialogs::Dialog::PlaylistImportRules(owner, id), w, cx);
+                })
+                .enabled(self.playlist_library.writable);
+                body = body.child(self.playlist_action_button(10004, &rules, cx));
             }
         }
         if menu.collection_settings {
@@ -964,7 +975,7 @@ impl PlayerView {
             let preview = super::playlist_thumbnails::Key::new(item, &self.settings).and_then(|key| {
                 let duration = item.duration.unwrap_or_default();
                 let target = key.representative_time(&self.settings, duration, item.thumbnail_selection);
-                self.thumbnails.for_playlist(&key.path, key.stream, key.count, target).or_else(|| {
+                self.thumbnails.for_playlist(&key.path, key.spec(), target).or_else(|| {
                     self.playlist_previews.cached_representative(
                         &key,
                         target,

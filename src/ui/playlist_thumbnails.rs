@@ -1,11 +1,16 @@
 //! Bounded, cache-only playlist previews. Explicit regeneration uses a separate worker.
+use super::background_tasks::{
+    ControlStatus, GenerationQueue, PersistedGeneration, TaskControl, TaskId, TaskInfo, TaskKind, TaskRegistry,
+    TaskState,
+};
 use super::thumbnails::{Preview, TimelineThumbnails};
 use crate::engine::{
     MediaSource, PlaybackState, Status, TrackId,
     thumbnails::{
-        GenerationProgress, Thumbnail, ThumbnailSpec,
+        GenerationProgress, Thumbnail, ThumbnailPolicy, ThumbnailSpec,
         cache::{
-            GenerationControl, decode_representative, load_cached, load_or_generate, representative_jpeg, stream_cached,
+            GenerationControl, HoverCache, HoverWindow, compatible_representative_jpeg, decode_representative,
+            generate_for_playlist, load_cached_cancellable, load_compatible_representative, load_or_generate,
         },
     },
 };
@@ -20,7 +25,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, TryRecvError},
     },
 };
@@ -35,6 +40,22 @@ pub(super) struct RepresentativeRow {
     item: PlaylistItemId,
 }
 impl RepresentativeRow {
+    pub(super) fn for_import(
+        item: PlaylistItemId,
+        path: PathBuf,
+        stream: usize,
+        duration: f64,
+        settings: &Settings,
+    ) -> Option<Self> {
+        let key =
+            Key::from_policy(path, stream, duration, settings.thumbnail_cache_dir(), settings.thumbnail_policy())?;
+        // Never replace a legacy explicitly selected representative frame either.
+        if key.has_selection(settings, duration, None) {
+            return None;
+        }
+        let target = key.representative_time(settings, duration, None);
+        Some(Self { key, target, item })
+    }
     pub fn new(item: &PlaylistItem, settings: &Settings) -> Option<Self> {
         let key = Key::new(item, settings)?;
         let target = key.representative_time(settings, item.duration?, item.thumbnail_selection);
@@ -47,18 +68,32 @@ pub(super) struct Key {
     pub path: PathBuf,
     pub stream: usize,
     pub count: u32,
-    directory: PathBuf,
+    width: u32,
+    height: u32,
+    pub(super) directory: PathBuf,
 }
 impl Key {
     pub(super) fn new(item: &PlaylistItem, settings: &Settings) -> Option<Self> {
         let MediaSource::File(path) = &item.source else { return None };
         let duration = item.duration.filter(|d| d.is_finite() && *d > 0.0)?;
-        Some(Self {
-            path: path.clone(),
-            stream: item.video_stream?,
-            count: crate::engine::thumbnails::sample_count(duration),
-            directory: settings.thumbnail_cache_dir(),
-        })
+        Self::from_policy(
+            path.clone(),
+            item.video_stream?,
+            duration,
+            settings.thumbnail_cache_dir(),
+            settings.thumbnail_policy(),
+        )
+    }
+
+    fn from_policy(
+        path: PathBuf,
+        stream: usize,
+        duration: f64,
+        directory: PathBuf,
+        policy: ThumbnailPolicy,
+    ) -> Option<Self> {
+        let spec = policy.spec(stream, duration).ok()?;
+        Some(Self { path, stream: spec.stream, count: spec.count, width: spec.width, height: spec.height, directory })
     }
     pub fn selection_key(&self) -> String {
         format!("{}:{}", self.stream, self.path.to_string_lossy())
@@ -82,8 +117,8 @@ impl Key {
         self.selected_time(settings, duration, selection)
             .unwrap_or(duration * crate::engine::thumbnails::representative_fraction(&self.path))
     }
-    fn spec(&self) -> ThumbnailSpec {
-        ThumbnailSpec { stream: self.stream, count: self.count, width: 240, height: 135 }
+    pub(super) fn spec(&self) -> ThumbnailSpec {
+        ThumbnailSpec { stream: self.stream, count: self.count, width: self.width, height: self.height }
     }
 }
 
@@ -95,7 +130,7 @@ pub(super) struct Hover {
     pub bounds: Bounds<Pixels>,
 }
 enum JobOutput {
-    Media(Key, Vec<Thumbnail>, Option<f64>),
+    Media(Key, Vec<Thumbnail>, f64, bool, f64),
     Existing(Key, f64, Thumbnail, f64),
     Representative(Key, f64, Thumbnail, f64),
     Skipped,
@@ -103,6 +138,8 @@ enum JobOutput {
 type JobResult = anyhow::Result<JobOutput>;
 
 struct Job {
+    missing_only: bool,
+    control: Arc<TaskControl>,
     kind: JobKind,
     cancel: Arc<AtomicBool>,
     progress: Option<Arc<GenerationProgress>>,
@@ -111,18 +148,18 @@ struct Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.control.cancel();
     }
 }
 #[derive(Clone)]
 enum JobKind {
-    Generate(PathBuf, Option<usize>, bool),
+    Generate(PathBuf, Option<usize>, bool, ThumbnailPolicy),
 }
 
 struct HoverJob {
     key: Key,
     cancel: Arc<AtomicBool>,
-    desired: Arc<AtomicU64>,
-    result: Receiver<anyhow::Result<Option<Thumbnail>>>,
+    result: Receiver<anyhow::Result<HoverWindow>>,
 }
 impl Drop for HoverJob {
     fn drop(&mut self) {
@@ -186,19 +223,28 @@ fn packed_representative(
     target: f64,
     rows: &[&RepresentativeRow],
     display: bool,
+    stop: &AtomicBool,
 ) -> Option<Thumbnail> {
-    let selection = thumbnail_cache::Selection { path: key.path.clone(), stream: key.stream, count: key.count, target };
+    let selection = thumbnail_cache::Selection {
+        path: key.path.clone(),
+        stream: key.stream,
+        count: key.count,
+        width: key.spec().width,
+        height: key.spec().height,
+        target,
+    };
     let started = std::time::Instant::now();
     if let Some(p) = pack.as_deref_mut() {
         for row in rows {
-            if !display && p.contains(row.item, &selection) {
+            let Some(stored) = p.compatible_selection(row.item, &selection) else { continue };
+            if !display {
                 return None;
             }
-            if let Ok(Some((time, jpeg))) = p.read(row.item, &selection) {
+            if let Ok(Some((time, jpeg))) = p.read(row.item, &stored) {
                 if !display {
                     return None;
                 }
-                if let Ok(image) = decode_representative(jpeg, key.spec(), time) {
+                if let Ok(image) = decode_representative(jpeg, stored.spec(), time) {
                     log::trace!("playlist JPEG hit: {:?}, {:?}", key.path, started.elapsed());
                     return Some(to_bgra(image));
                 }
@@ -207,10 +253,12 @@ fn packed_representative(
     }
     log::trace!("playlist JPEG miss: {:?}", key.path);
     let version = pack.as_ref().and_then(|_| thumbnail_cache::SourceVersion::read(&key.directory, &selection).ok());
-    let (time, jpeg) = representative_jpeg(&key.path, key.spec(), &key.directory, target)
-        .or_else(|_| representative_jpeg(&key.path, ThumbnailSpec { count: 1, ..key.spec() }, &key.directory, target))
-        .ok()?;
-    let image = if display { Some(to_bgra(decode_representative(jpeg.clone(), key.spec(), time).ok()?)) } else { None };
+    let (actual, jpeg, thumbnail) =
+        compatible_representative_jpeg(&key.path, key.spec(), &key.directory, target, stop).ok()?;
+    let selection =
+        thumbnail_cache::Selection { count: actual.count, width: actual.width, height: actual.height, ..selection };
+    let time = thumbnail.time;
+    let image = display.then(|| to_bgra(thumbnail));
     if let (Some(p), Some(version)) = (pack, version) {
         for row in rows {
             if let Err(err) = p.append_versioned(row.item, selection.clone(), time, &jpeg, &version) {
@@ -229,21 +277,28 @@ fn persist_selection(
     sample: Option<&Thumbnail>,
 ) -> anyhow::Result<()> {
     let key = &row.key;
-    let selection =
-        thumbnail_cache::Selection { path: key.path.clone(), stream: key.stream, count: key.count, target: row.target };
+    let selection = thumbnail_cache::Selection {
+        path: key.path.clone(),
+        stream: key.stream,
+        count: key.count,
+        width: key.spec().width,
+        height: key.spec().height,
+        target: row.target,
+    };
     let matches_time = |time: f64| (time - row.target).abs() <= 0.000001;
-    if let Ok(Some((time, _))) = pack.read(row.item, &selection) {
-        if sample.is_none() || matches_time(time) {
-            return Ok(());
+    if let Some(stored) = pack.compatible_selection(row.item, &selection) {
+        if let Ok(Some((time, _))) = pack.read(row.item, &stored) {
+            if sample.is_none() || matches_time(time) {
+                return Ok(());
+            }
         }
     }
     let version = thumbnail_cache::SourceVersion::read(&key.directory, &selection)?;
-    let cached = representative_jpeg(&key.path, key.spec(), &key.directory, row.target).or_else(|_| {
-        representative_jpeg(&key.path, ThumbnailSpec { count: 1, ..key.spec() }, &key.directory, row.target)
-    });
-    let (time, jpeg) = match (cached, sample) {
-        (Ok(frame), None) => frame,
-        (Ok(frame), Some(_)) if matches_time(frame.0) => frame,
+    let cached =
+        compatible_representative_jpeg(&key.path, key.spec(), &key.directory, row.target, &AtomicBool::new(false));
+    let (actual, time, jpeg) = match (cached, sample) {
+        (Ok((spec, jpeg, frame)), None) => (spec, frame.time, jpeg),
+        (Ok((spec, jpeg, frame)), Some(_)) if matches_time(frame.time) => (spec, frame.time, jpeg),
         (_, Some(sample)) if matches_time(sample.time) => {
             // Preview pixels are BGRA; JPEG expects RGB. Only re-encode when
             // the exact selected compressed frame is not available on disk.
@@ -258,11 +313,13 @@ fn persist_selection(
             }
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&image.into_rgb8())?;
-            (sample.time, jpeg)
+            (key.spec(), sample.time, jpeg)
         }
         (Err(err), None) => return Err(err),
         _ => anyhow::bail!("selected thumbnail time changed"),
     };
+    let selection =
+        thumbnail_cache::Selection { count: actual.count, width: actual.width, height: actual.height, ..selection };
     pack.append_versioned(row.item, selection, time, &jpeg, &version)?;
     Ok(())
 }
@@ -298,7 +355,10 @@ pub(super) struct PlaylistPreviews {
     entries: VecDeque<(Key, f64, Option<Preview>)>,
     full: Option<(Key, Vec<Preview>)>,
     recent: VecDeque<(Key, Vec<Preview>)>,
-    partial: Vec<Preview>,
+    hover_window: Option<(Key, f64, f64, Vec<Preview>)>,
+    hover_cache: Option<Arc<HoverCache>>,
+    hover_decoded_budget: u64,
+    retained_budget: Option<u64>,
     hover_worker: Option<HoverJob>,
     hover_wake: Option<futures::channel::mpsc::UnboundedSender<()>>,
     pending: VecDeque<(Key, f64)>,
@@ -309,10 +369,16 @@ pub(super) struct PlaylistPreviews {
     invalidated_pack_paths: Vec<PathBuf>,
     visible_rows: Vec<RepresentativeRow>,
     prefetch_rows: Vec<RepresentativeRow>,
-    manual: VecDeque<(PathBuf, Option<usize>, bool)>,
-    auto_rows: std::collections::HashMap<(PathBuf, usize), (PlaylistId, RepresentativeRow)>,
+    manual: VecDeque<(PathBuf, Option<usize>, bool, ThumbnailPolicy)>,
+    queued_task_ids: std::collections::HashMap<(PathBuf, Option<usize>, bool, ThumbnailPolicy), TaskId>,
+    active_task_id: Option<TaskId>,
+    retired_task_ids: Vec<TaskId>,
+    retiring_workers: Vec<(TaskId, Job)>,
+    queue_registry_dirty: bool,
+    auto_rows: std::collections::HashMap<(PathBuf, usize, ThumbnailPolicy), (PlaylistId, RepresentativeRow)>,
+    import_paths: std::collections::HashSet<PathBuf>,
     batch_total: usize,
-    missing_only: Vec<(PathBuf, Option<usize>, bool)>,
+    missing_only: Vec<(PathBuf, Option<usize>, bool, ThumbnailPolicy)>,
     activity: Arc<QueueActivity>,
     worker: Option<Job>,
     inline_worker: Option<InlineJob>,
@@ -395,6 +461,36 @@ impl PlaylistPreviews {
         if let Some(wake) = &self.hover_wake {
             let _ = wake.unbounded_send(());
         }
+    }
+
+    /// Automatic imports must not supersede pending explicit selection writes.
+    pub(super) fn queue_import_pack_write(&mut self, playlist: PlaylistId, row: RepresentativeRow) {
+        if self.selection_writes.iter().any(|(id, old, _)| *id == playlist && old.item == row.item) {
+            return;
+        }
+        self.selection_writes.push_back((playlist, row, None));
+        if let Some(wake) = &self.hover_wake {
+            let _ = wake.unbounded_send(());
+        }
+    }
+
+    pub(super) fn import_pack_writer_idle(&self) -> bool {
+        self.inline_worker.is_none() && self.selection_writes.is_empty()
+    }
+
+    /// Called only after the owner has revalidated the saved destination.
+    /// A failed spawn must not leave an automatic row queued without validation.
+    pub(super) fn start_import_pack_write(&mut self, playlist: PlaylistId, row: RepresentativeRow) -> bool {
+        if !self.import_pack_writer_idle() {
+            return false;
+        }
+        self.queue_import_pack_write(playlist, row);
+        self.start_selection_write();
+        if self.inline_worker.is_none() {
+            self.selection_writes.clear();
+            return false;
+        }
+        true
     }
 
     fn start_selection_write(&mut self) {
@@ -546,7 +642,7 @@ impl PlaylistPreviews {
         if !self.entries.iter().any(|(_, _, p)| p.as_ref().is_some_and(|p| p.image.id == id))
             && !self.full.as_ref().is_some_and(|(_, images)| images.iter().any(|p| p.image.id == id))
             && !self.recent.iter().any(|(_, images)| images.iter().any(|p| p.image.id == id))
-            && !self.partial.iter().any(|p| p.image.id == id)
+            && !self.hover_window.as_ref().is_some_and(|(_, _, _, images)| images.iter().any(|p| p.image.id == id))
             && !self.retired.contains(&id)
         {
             self.retired.push(id);
@@ -561,52 +657,79 @@ impl PlaylistPreviews {
     }
     pub fn scrub(&self, key: &Key, time: f64) -> Option<&Preview> {
         self.full_scrub(key, time).or_else(|| {
-            if self.hover_worker.as_ref().is_some_and(|job| &job.key == key) {
-                self.partial.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
-            } else {
-                None
+            let (k, lower, upper, images) = self.hover_window.as_ref()?;
+            if k != key || time <= *lower || time > *upper {
+                return None;
             }
+            images.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
         })
     }
     fn full_scrub(&self, key: &Key, time: f64) -> Option<&Preview> {
         let (_, images) = self.full.iter().chain(self.recent.iter()).find(|(k, _)| k == key)?;
         images.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
     }
-    pub fn regenerate(&mut self, path: PathBuf, stream: Option<usize>) {
-        self.enqueue(path, stream, false, false);
+    pub fn regenerate(&mut self, path: PathBuf, stream: Option<usize>, policy: ThumbnailPolicy) {
+        self.enqueue(path, stream, false, false, policy);
     }
-    pub fn generate_missing(&mut self, path: PathBuf, stream: Option<usize>) {
-        self.enqueue(path, stream, false, true);
+    pub fn generate_missing(&mut self, path: PathBuf, stream: Option<usize>, policy: ThumbnailPolicy) {
+        self.enqueue(path, stream, false, true, policy);
     }
-    pub fn generate_representative(&mut self, path: PathBuf, stream: Option<usize>) {
-        self.enqueue(path, stream, true, true);
+    pub fn generate_representative(&mut self, path: PathBuf, stream: Option<usize>, policy: ThumbnailPolicy) {
+        self.enqueue(path, stream, true, true, policy);
     }
-    pub fn generate_auto_representative(&mut self, playlist: PlaylistId, row: RepresentativeRow) {
-        let key = (row.key.path.clone(), row.key.stream);
+    pub fn generate_auto_representative(
+        &mut self,
+        playlist: PlaylistId,
+        row: RepresentativeRow,
+        policy: ThumbnailPolicy,
+    ) {
+        let key = (row.key.path.clone(), row.key.stream, policy);
         self.auto_rows.insert(key.clone(), (playlist, row));
-        self.generate_representative(key.0, Some(key.1));
+        self.generate_representative(key.0, Some(key.1), policy);
     }
-    fn enqueue(&mut self, path: PathBuf, stream: Option<usize>, single: bool, missing: bool) {
-        let request = (path, stream, single);
-        let same = |p: &PathBuf, s: Option<usize>, one: bool| {
-            p == &request.0 && (s.is_none() || stream.is_none() || s == stream) && (one == single || single)
+    /// Recovered source-level work must survive collection navigation.
+    pub(super) fn restore_generation(
+        &mut self,
+        path: PathBuf,
+        stream: Option<usize>,
+        single: bool,
+        missing_only: bool,
+        policy: ThumbnailPolicy,
+    ) {
+        self.protect_import_generation(&path);
+        self.enqueue(path, stream, single, missing_only, policy);
+    }
+
+    fn enqueue(&mut self, path: PathBuf, stream: Option<usize>, single: bool, missing: bool, policy: ThumbnailPolicy) {
+        let request = (path, stream, single, policy);
+        let same = |p: &PathBuf, s: Option<usize>, one: bool, queued_policy: ThumbnailPolicy| {
+            queued_policy == policy
+                && p == &request.0
+                && (s.is_none() || stream.is_none() || s == stream)
+                && (one == single || single)
         };
         if !missing {
             self.missing_only.retain(|r| r != &request);
         }
         if self.worker.as_ref().is_some_and(|w| {
-            !w.cancel.load(Ordering::Relaxed) && matches!(&w.kind, JobKind::Generate(p, s, one) if same(p, *s, *one))
-        }) || self.manual.iter().any(|(p, s, one)| same(p, *s, *one))
+            !w.cancel.load(Ordering::Relaxed)
+                && matches!(&w.kind, JobKind::Generate(p, s, one, q) if same(p, *s, *one, *q))
+        }) || self.manual.iter().any(|(p, s, one, q)| same(p, *s, *one, *q))
         {
             return;
         }
         if !single {
             let before = self.manual.len();
-            self.manual
-                .retain(|(p, s, one)| !(*one && p == &request.0 && (s.is_none() || stream.is_none() || *s == stream)));
-            self.missing_only
-                .retain(|(p, s, one)| !(*one && p == &request.0 && (s.is_none() || stream.is_none() || *s == stream)));
+            self.manual.retain(|(p, s, one, q)| {
+                !(*q == policy && *one && p == &request.0 && (s.is_none() || stream.is_none() || *s == stream))
+            });
+            self.missing_only.retain(|(p, s, one, q)| {
+                !(*q == policy && *one && p == &request.0 && (s.is_none() || stream.is_none() || *s == stream))
+            });
             self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
+            if before != self.manual.len() {
+                self.retire_removed_task_ids();
+            }
         }
         if self.manual.is_empty() && !self.worker.as_ref().is_some_and(|w| w.progress.is_some()) {
             self.batch_total = 0;
@@ -615,21 +738,84 @@ impl PlaylistPreviews {
             self.missing_only.push(request.clone());
         }
         self.manual.push_back(request);
+        self.queue_registry_dirty = true;
         self.batch_total += 1;
         self.refresh_activity();
+    }
+    /// Prefer a richer pending filmstrip request before a weaker missing-only
+    /// request for the same explicit stream. Keep both logical requests so each
+    /// still publishes its own result, and a failed richer job cannot lose work.
+    fn compatible_generation_index(&self, index: usize) -> usize {
+        let Some(request @ (path, Some(stream), false, policy)) = self.manual.get(index) else {
+            return index;
+        };
+        if !self.missing_only.contains(request) {
+            return index;
+        }
+        // All frequency presets have the same ordering for every duration
+        // bucket. Use a valid representative duration for recipe comparison.
+        let Ok(mut best_spec) = policy.spec(*stream, 3601.0) else {
+            return index;
+        };
+        let mut best = index;
+        for (i, candidate @ (other_path, other_stream, single, other_policy)) in
+            self.manual.iter().enumerate().skip(index + 1)
+        {
+            if other_path != path {
+                continue;
+            }
+            // Do not reorder across an explicit regeneration, representative
+            // request or unresolved stream selection for this media.
+            if *single || other_stream.is_none() || !self.missing_only.contains(candidate) {
+                break;
+            }
+            if *other_stream != Some(*stream) {
+                continue;
+            }
+            if let Ok(spec) = other_policy.spec(*stream, 3601.0)
+                && spec != best_spec
+                && spec.satisfies(best_spec)
+            {
+                best = i;
+                best_spec = spec;
+            }
+        }
+        best
+    }
+
+    /// Import cache work is source-level and must survive collection navigation.
+    pub fn protect_import_generation(&mut self, path: &std::path::Path) {
+        self.import_paths.insert(path.to_path_buf());
     }
     pub fn has_generation(&self) -> bool {
         self.worker.is_some() || !self.manual.is_empty()
     }
     pub fn retain_generation(&mut self, keep: impl Fn(&std::path::Path) -> bool) -> bool {
+        self.import_paths.retain(|path| {
+            self.manual.iter().any(|(p, _, _, _)| p == path)
+                || self.worker.as_ref().is_some_and(|w| {
+                    let JobKind::Generate(p, _, _, _) = &w.kind;
+                    p == path && !w.cancel.load(Ordering::Relaxed)
+                })
+        });
+        let imports = &self.import_paths;
+        let keep = |path: &std::path::Path| imports.contains(path) || keep(path);
         let before = self.manual.len();
-        self.manual.retain(|(path, _, _)| keep(path));
-        self.missing_only.retain(|(path, _, _)| keep(path));
+        self.manual.retain(|(path, _, _, _)| keep(path));
+        self.missing_only.retain(|(path, _, _, _)| keep(path));
         self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
         let cancelled = self.worker.as_ref().is_some_and(|w| {
-            let JobKind::Generate(path, _, _) = &w.kind;
-            !keep(path) && !w.cancel.swap(true, Ordering::Relaxed)
+            let JobKind::Generate(path, _, _, _) = &w.kind;
+            if !keep(path) && !w.cancel.swap(true, Ordering::Relaxed) {
+                w.control.cancel();
+                true
+            } else {
+                false
+            }
         });
+        if before != self.manual.len() {
+            self.retire_removed_task_ids();
+        }
         if cancelled || before != self.manual.len() {
             self.refresh_activity();
         }
@@ -658,13 +844,26 @@ impl PlaylistPreviews {
         }
     }
 
+    /// Rebuild read requests for the new quality without losing queued jobs or selections.
+    pub(super) fn profile_changed(&mut self) {
+        self.invalidate_read_cache();
+        self.hover = None;
+        self.visible_rows.clear();
+        self.background_rows.clear();
+        self.playlist = None;
+        // Queued generation retains its requested policy. Discard old pack shortcuts.
+        self.auto_rows.clear();
+    }
+
     pub fn invalidate(&mut self, path: &std::path::Path) {
         self.pending.retain(|(k, _)| k.path.as_path() != path);
         self.prefetch_rows.retain(|row| row.key.path.as_path() != path);
         if self.inline_worker.as_ref().is_some_and(|w| w.requests.iter().any(|(k, _)| k.path.as_path() == path)) {
             self.inline_worker = None;
         }
-        if self.hover_worker.as_ref().is_some_and(|w| w.key.path.as_path() == path) {
+        if self.hover_worker.as_ref().is_some_and(|w| w.key.path.as_path() == path)
+            || self.hover_window.as_ref().is_some_and(|(k, _, _, _)| k.path.as_path() == path)
+        {
             self.cancel_hover();
         }
         let mut kept = VecDeque::new();
@@ -701,32 +900,56 @@ impl PlaylistPreviews {
             }
         }
     }
+    fn decoded_bytes(images: &[Preview]) -> u64 {
+        images.iter().map(|p| u64::from(p.width) * u64::from(p.height) * 4).sum()
+    }
+
+    fn trim_full_sets(&mut self) {
+        let budget = self.retained_budget.unwrap_or(256 * 1024 * 1024);
+        let mut bytes = self.full.as_ref().map_or(0, |(_, images)| Self::decoded_bytes(images));
+        bytes += self.recent.iter().map(|(_, images)| Self::decoded_bytes(images)).sum::<u64>();
+        while bytes > budget || self.recent.len() > 1024 {
+            let Some((_, images)) = self.recent.pop_front() else { break };
+            bytes = bytes.saturating_sub(Self::decoded_bytes(&images));
+            for p in images {
+                self.retire_if_unused(p.image.id);
+            }
+        }
+        if bytes > budget {
+            self.drop_full();
+        }
+    }
+
     fn replace_full(&mut self, key: Key, images: Vec<Preview>) {
-        if let Some((old_key, old_images)) = self.full.take() {
+        // Publish the replacement before retiring shared atlas identities.
+        let old = self.full.replace((key.clone(), images));
+        let mut removed = Vec::new();
+        self.recent.retain(|(k, images)| {
+            if k == &key {
+                removed.extend(images.iter().map(|p| p.image.id));
+                false
+            } else {
+                true
+            }
+        });
+        if let Some((old_key, old_images)) = old {
             if old_key != key && !old_images.is_empty() {
                 self.recent.push_back((old_key, old_images));
             } else {
-                for p in old_images {
-                    self.retire_if_unused(p.image.id);
-                }
+                removed.extend(old_images.iter().map(|p| p.image.id));
             }
         }
-        self.full = Some((key, images));
-        // Keep at most two older sets and at most 32 MiB of additional pixels.
-        while self.recent.len() > 2
-            || self
-                .recent
-                .iter()
-                .flat_map(|(_, images)| images)
-                .map(|p| u64::from(p.width) * u64::from(p.height) * 4)
-                .sum::<u64>()
-                > 32 * 1024 * 1024
+        for id in removed {
+            self.retire_if_unused(id);
+        }
+        self.trim_full_sets();
+    }
+
+    fn promote_recent(&mut self, key: &Key) {
+        if let Some(index) = self.recent.iter().position(|(k, _)| k == key)
+            && let Some((key, images)) = self.recent.remove(index)
         {
-            if let Some((_, images)) = self.recent.pop_front() {
-                for p in images {
-                    self.retire_if_unused(p.image.id);
-                }
-            }
+            self.replace_full(key, images);
         }
     }
     pub fn resume_hover(&mut self) {
@@ -743,7 +966,7 @@ impl PlaylistPreviews {
     }
     fn refresh_activity(&self) {
         let active = self.worker.as_ref().filter(|w| !w.cancel.load(Ordering::Relaxed)).and_then(|worker| {
-            let JobKind::Generate(path, _, _) = &worker.kind;
+            let JobKind::Generate(path, _, _, _) = &worker.kind;
             Some(ActiveGeneration {
                 progress: worker.progress.clone()?,
                 filename: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -757,7 +980,7 @@ impl PlaylistPreviews {
         self.activity.0.lock().is_some().then(|| self.activity.clone())
     }
     pub fn generating_for(&self, path: &std::path::Path, stream: Option<usize>) -> bool {
-        self.worker.as_ref().is_some_and(|w| matches!(&w.kind, JobKind::Generate(p, s, _) if p.as_path() == path && (s.is_none() || stream.is_none() || *s == stream)))
+        self.worker.as_ref().is_some_and(|w| matches!(&w.kind, JobKind::Generate(p, s, _, _) if p.as_path() == path && (s.is_none() || stream.is_none() || *s == stream)))
     }
     /// Read the visible representatives as a batch, separately from the
     /// potentially slow FFmpeg generation and full scrub-preview jobs.
@@ -862,7 +1085,7 @@ impl PlaylistPreviews {
                         break;
                     }
                     let matching: Vec<_> = rows.iter().filter(|row| row.key == key && row.target == target).collect();
-                    let image = packed_representative(pack.as_deref_mut(), &key, target, &matching, true);
+                    let image = packed_representative(pack.as_deref_mut(), &key, target, &matching, true, &stop);
                     if tx.send((key, target, image)).is_err() {
                         break;
                     }
@@ -874,7 +1097,7 @@ impl PlaylistPreviews {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ = packed_representative(pack.as_deref_mut(), &row.key, row.target, &[&row], false);
+                    let _ = packed_representative(pack.as_deref_mut(), &row.key, row.target, &[&row], false, &stop);
                 }
                 drop(slot);
                 drop(tx);
@@ -893,9 +1116,41 @@ impl PlaylistPreviews {
 
     fn cancel_hover(&mut self) {
         self.hover_worker = None;
-        let images = std::mem::take(&mut self.partial);
-        for p in images {
-            self.retire_if_unused(p.image.id);
+        self.hover_cache = None;
+        self.drop_hover_window();
+    }
+
+    fn drop_hover_window(&mut self) {
+        if let Some((_, _, _, images)) = self.hover_window.take() {
+            for p in images {
+                self.retire_if_unused(p.image.id);
+            }
+        }
+    }
+
+    // Preserve the RenderImage (and its atlas identity) for overlapping samples
+    // from the same immutable compressed cache. Publish before retiring old IDs.
+    fn replace_hover_images(&mut self, key: Key, lower: f64, upper: f64, images: Vec<Thumbnail>, reuse: bool) {
+        let old = self.hover_window.take();
+        let previous = old.as_ref().filter(|(k, _, _, _)| reuse && k == &key);
+        let images = images
+            .into_iter()
+            .map(|sample| {
+                previous
+                    .and_then(|(_, _, _, images)| {
+                        images
+                            .iter()
+                            .find(|p| p.time == sample.time && (p.width, p.height) == sample.image.dimensions())
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| Preview::from_bgra(sample))
+            })
+            .collect();
+        self.hover_window = Some((key, lower, upper, images));
+        if let Some((_, _, _, images)) = old {
+            for p in images {
+                self.retire_if_unused(p.image.id);
+            }
         }
     }
 
@@ -907,6 +1162,13 @@ impl PlaylistPreviews {
         panel_item: Option<u64>,
         timeline: &TimelineThumbnails,
     ) -> bool {
+        let budget = settings.thumbnail_decoded_ram_bytes().saturating_sub(timeline.decoded_preview_bytes());
+        self.retained_budget = Some(budget);
+        if self.hover_decoded_budget != budget {
+            self.cancel_hover();
+            self.hover_decoded_budget = budget;
+        }
+        self.trim_full_sets();
         let wanted = self
             .hover
             .as_ref()
@@ -914,7 +1176,7 @@ impl PlaylistPreviews {
                 visible
                     && (Self::mode(settings).scrubbing() || panel_item == Some(h.id))
                     && h.key.directory == settings.thumbnail_cache_dir()
-                    && timeline.for_playlist(&h.key.path, h.key.stream, h.key.count, 0.0).is_none()
+                    && !timeline.has_playlist_samples(&h.key.path, h.key.spec())
                     && !timeline.busy_for(&h.key.path, Some(h.key.stream))
             })
             .map(|h| (h.key.clone(), h.duration * f64::from(h.fraction)));
@@ -922,88 +1184,285 @@ impl PlaylistPreviews {
             self.cancel_hover();
             return false;
         };
-        if self.hover_worker.as_ref().is_some_and(|job| job.key != key) {
+        if self.hover_worker.as_ref().is_some_and(|job| job.key != key)
+            || self.hover_window.as_ref().is_some_and(|(k, _, _, _)| k != &key)
+        {
             self.cancel_hover();
         }
+        self.promote_recent(&key);
         let mut changed = false;
         if let Some(job) = self.hover_worker.take() {
-            job.desired.store(time.to_bits(), Ordering::Relaxed);
-            let mut finished = None;
-            loop {
-                match job.result.try_recv() {
-                    Ok(Ok(Some(thumb))) => {
-                        self.partial.push(Preview::from_bgra(thumb));
-                        changed = true;
+            match job.result.try_recv() {
+                Ok(Ok(window)) => {
+                    let reuse = self.hover_cache.as_ref().is_some_and(|cache| Arc::ptr_eq(cache, &window.cache));
+                    self.hover_cache = Some(window.cache);
+                    self.replace_hover_images(key.clone(), window.lower, window.upper, window.images, reuse);
+                    if window.lower == f64::NEG_INFINITY
+                        && window.upper == f64::INFINITY
+                        && let Some((_, _, _, images)) = self.hover_window.as_ref()
+                        && Self::decoded_bytes(images) <= budget
+                    {
+                        let (_, _, _, images) = self.hover_window.take().unwrap();
+                        self.replace_full(key.clone(), images);
+                        self.hover_cache = None;
                     }
-                    Ok(Ok(None)) => {
-                        finished = Some(true);
-                        break;
-                    }
-                    Ok(Err(err)) => {
-                        log::debug!("playlist hover cache: {err}");
-                        finished = Some(false);
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        finished = Some(false);
-                        break;
-                    }
+                    changed = true;
                 }
-            }
-            if let Some(success) = finished {
-                if success {
-                    let images = std::mem::take(&mut self.partial);
-                    self.replace_full(key.clone(), images);
-                } else {
-                    self.cancel_hover();
+                Ok(Err(err)) => {
+                    log::debug!("playlist hover cache: {err}");
+                    self.drop_hover_window();
+                    self.hover_cache = None;
                     self.replace_full(key.clone(), Vec::new());
+                    changed = true;
                 }
-                changed = true;
-            } else {
-                self.hover_worker = Some(job);
+                Err(TryRecvError::Disconnected) => {
+                    self.drop_hover_window();
+                    self.hover_cache = None;
+                    self.replace_full(key.clone(), Vec::new());
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => self.hover_worker = Some(job),
             }
         }
-        if self.hover_worker.is_none()
-            && self.full.as_ref().is_none_or(|(k, _)| k != &key)
-            && let Some(index) = self.recent.iter().position(|(k, _)| k == &key)
-            && let Some((key, images)) = self.recent.remove(index)
-        {
-            self.replace_full(key, images);
-            changed = true;
-        }
-        if self.hover_worker.is_none() && self.full.as_ref().is_none_or(|(k, _)| k != &key) {
+        // Complete hover sets and unpublished-cache fallbacks share the retained cache.
+        let has_full = self.full.iter().chain(self.recent.iter()).any(|(k, _)| k == &key);
+        let covered =
+            self.hover_window.as_ref().is_some_and(|(k, lower, upper, _)| k == &key && time > *lower && time <= *upper);
+        let prefetch_full = self.hover_cache.as_ref().is_some_and(|cache| cache.fits_decoded_budget(budget))
+            && self
+                .hover_window
+                .as_ref()
+                .is_some_and(|(_, lower, upper, _)| *lower != f64::NEG_INFINITY || *upper != f64::INFINITY);
+        if self.hover_worker.is_none() && !has_full && (!covered || prefetch_full) {
             let cancel = Arc::new(AtomicBool::new(false));
-            let desired = Arc::new(AtomicU64::new(time.to_bits()));
-            let (stop, target, work, wake) = (cancel.clone(), desired.clone(), key.clone(), self.hover_wake.clone());
+            let (stop, work, wake) = (cancel.clone(), key.clone(), self.hover_wake.clone());
+            let cached = self.hover_cache.clone();
             let (tx, result) = std::sync::mpsc::channel();
             if std::thread::Builder::new()
                 .name("playlist-hover".into())
                 .spawn(move || {
-                    let mut count = 0;
-                    let outcome = stream_cached(&work.path, work.spec(), &work.directory, &target, &stop, |thumb| {
-                        if stop.load(Ordering::Relaxed) || tx.send(Ok(Some(to_bgra(thumb)))).is_err() {
-                            return false;
-                        }
-                        count += 1;
-                        if (count == 1 || count % 8 == 0)
-                            && let Some(wake) = &wake
-                        {
-                            let _ = wake.unbounded_send(());
-                        }
-                        true
-                    });
-                    let _ = tx.send(outcome.map(|_| None));
+                    let outcome = (|| {
+                        let mut window = match cached {
+                            Some(cache) => cache.window(time, &stop, false, budget)?,
+                            None => HoverCache::compatible_window(
+                                &work.path,
+                                work.spec(),
+                                &work.directory,
+                                time,
+                                &stop,
+                                budget,
+                            )?,
+                        };
+                        window.images = window.images.into_iter().map(to_bgra).collect();
+                        Ok(window)
+                    })();
+                    let _ = tx.send(outcome);
                     if let Some(wake) = &wake {
                         let _ = wake.unbounded_send(());
                     }
                 })
                 .is_ok()
             {
-                self.hover_worker = Some(HoverJob { key, cancel, desired, result });
+                self.hover_worker = Some(HoverJob { key, cancel, result });
             }
         }
         changed
+    }
+
+    /// Also cover workers that have not yet registered their generation phase.
+    pub(super) fn set_generation_paused(&mut self, paused: bool, registry: &mut TaskRegistry) {
+        let Some(worker) = &self.worker else { return };
+        if worker.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let changed = if paused { worker.control.pause() } else { worker.control.resume() };
+        if changed && let Some(id) = self.active_task_id {
+            registry.transition(id, if paused { TaskState::Pausing } else { TaskState::Running }, None);
+        }
+    }
+
+    pub(super) fn pause_generation_task(&self, id: TaskId, registry: &mut TaskRegistry) -> bool {
+        let Some(worker) = &self.worker else { return false };
+        if self.active_task_id != Some(id) || worker.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !registry.transition(id, TaskState::Pausing, None) {
+            return false;
+        }
+        worker.control.pause()
+    }
+
+    pub(super) fn resume_generation_task(&self, id: TaskId, registry: &mut TaskRegistry) -> bool {
+        let Some(worker) = &self.worker else { return false };
+        if self.active_task_id != Some(id) || worker.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !matches!(worker.control.status(), ControlStatus::Pausing | ControlStatus::Paused) {
+            return false;
+        }
+        if !registry.transition(id, TaskState::Running, None) {
+            return false;
+        }
+        worker.control.resume()
+    }
+
+    /// Cancel only the selected logical request. Keep the active worker slot
+    /// reserved until its receiver acknowledges termination.
+    /// Export the active logical request first, followed by physical queue order.
+    pub(super) fn generation_checkpoint_jobs(&self, directory: &std::path::Path) -> Vec<PersistedGeneration> {
+        if self.directory.as_deref().is_some_and(|d| d != directory) {
+            return Vec::new();
+        }
+        let encode = |path: &PathBuf, stream, single, policy, missing_only| PersistedGeneration::Thumbnail {
+            path: path.clone(),
+            stream,
+            single,
+            missing_only,
+            policy,
+        };
+        let mut jobs = Vec::new();
+        if let Some(worker) = &self.worker
+            && !worker.cancel.load(Ordering::Relaxed)
+        {
+            let JobKind::Generate(path, stream, single, policy) = &worker.kind;
+            jobs.push(encode(path, *stream, *single, *policy, worker.missing_only));
+        }
+        jobs.extend(self.manual.iter().map(|request @ (path, stream, single, policy)| {
+            encode(path, *stream, *single, *policy, self.missing_only.contains(request))
+        }));
+        jobs
+    }
+
+    pub(super) fn generation_queue_ids(&self) -> impl Iterator<Item = (usize, TaskId)> + '_ {
+        self.manual
+            .iter()
+            .enumerate()
+            .filter_map(|(index, request)| self.queued_task_ids.get(request).copied().map(|id| (index, id)))
+    }
+
+    pub(super) fn prioritize_generation_task(&mut self, id: TaskId) -> bool {
+        let Some(index) = self.manual.iter().position(|request| self.queued_task_ids.get(request) == Some(&id)) else {
+            return false;
+        };
+        if index != 0 {
+            let request = self.manual.remove(index).expect("located thumbnail job");
+            self.manual.push_front(request);
+        }
+        true
+    }
+
+    pub(super) fn cancel_generation_task(&mut self, id: TaskId, registry: &mut TaskRegistry) -> bool {
+        if self.active_task_id == Some(id) {
+            if let Some(worker) = &self.worker {
+                if !worker.cancel.swap(true, Ordering::Relaxed) {
+                    worker.control.cancel();
+                    registry.transition(id, TaskState::Cancelling, None);
+                    self.refresh_activity();
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Some(request) =
+            self.queued_task_ids.iter().find_map(|(request, task)| (*task == id).then(|| request.clone()))
+        else {
+            return false;
+        };
+        let before = self.manual.len();
+        self.manual.retain(|r| r != &request);
+        if before == self.manual.len() {
+            return false;
+        }
+        self.queued_task_ids.remove(&request);
+        self.missing_only.retain(|r| r != &request);
+        if request.2
+            && let Some(stream) = request.1
+        {
+            self.auto_rows.remove(&(request.0.clone(), stream, request.3));
+        }
+        self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
+        registry.transition(id, TaskState::Cancelled, None);
+        self.refresh_activity();
+        true
+    }
+
+    pub(super) fn cancel_all_generation_tasks(&mut self, directory: &std::path::Path, registry: &mut TaskRegistry) {
+        // Register requests added since the last UI tick, then drain in bulk.
+        self.sync_generation_tasks(directory, registry);
+        registry.cancel_queued_batch(self.queued_task_ids.drain().map(|(_, id)| id));
+        self.batch_total = self.batch_total.saturating_sub(self.manual.len());
+        self.manual.clear();
+        self.missing_only.clear();
+        self.auto_rows.clear();
+        self.queue_registry_dirty = false;
+        if let Some(id) = self.active_task_id {
+            self.cancel_generation_task(id, registry);
+        }
+        self.import_paths.clear();
+        self.refresh_activity();
+    }
+
+    fn retire_removed_task_ids(&mut self) {
+        let pending = &self.manual;
+        let retired = &mut self.retired_task_ids;
+        self.queued_task_ids.retain(|request, id| {
+            if pending.contains(request) {
+                return true;
+            }
+            retired.push(*id);
+            false
+        });
+    }
+
+    fn sync_generation_tasks(&mut self, directory: &std::path::Path, registry: &mut TaskRegistry) {
+        for id in self.retired_task_ids.drain(..) {
+            registry.transition(id, TaskState::Cancelled, None);
+        }
+        // Clear/cache-directory changes discard old UI results, but keep the
+        // worker receiver until it acknowledges termination.
+        self.retiring_workers.retain(|(id, worker)| {
+            registry.transition(*id, TaskState::Cancelling, None);
+            if matches!(worker.result.try_recv(), Err(TryRecvError::Empty)) {
+                true
+            } else {
+                registry.transition(*id, TaskState::Cancelled, None);
+                false
+            }
+        });
+        // Avoid walking the full queue on every playback update.
+        if std::mem::take(&mut self.queue_registry_dirty) {
+            for request @ (path, stream, single, policy) in &self.manual {
+                if self.queued_task_ids.contains_key(request) {
+                    continue;
+                }
+                let (width, height) = policy.resolution.dimensions();
+                let id = registry.insert(TaskInfo {
+                    kind: if *single { TaskKind::PlaylistThumbnail } else { TaskKind::Filmstrip },
+                    path: path.clone(),
+                    stream: *stream,
+                    cache_directory: directory.to_path_buf(),
+                    // A missing-only job may be upgraded to forced generation
+                    // while queued. Keep its description independent of that flag.
+                    description: if *single {
+                        format!("{width} x {height} px")
+                    } else {
+                        format!("{:?} frequency, {width} x {height} px", policy.frequency)
+                    },
+                });
+                self.queued_task_ids.insert(request.clone(), id);
+            }
+        }
+        if let (Some(id), Some(worker)) = (self.active_task_id, &self.worker) {
+            if worker.cancel.load(Ordering::Relaxed) {
+                registry.transition(id, TaskState::Cancelling, None);
+            }
+            if let Some(progress) = &worker.progress {
+                registry.progress(id, progress.snapshot().1 as u8);
+            }
+            if !worker.cancel.load(Ordering::Relaxed) && worker.control.status() == ControlStatus::Paused {
+                registry.transition(id, TaskState::Paused, None);
+            }
+        }
     }
 
     pub fn update(
@@ -1013,6 +1472,7 @@ impl PlaylistPreviews {
         panel_item: Option<u64>,
         timeline: &TimelineThumbnails,
         current: &PlaybackState,
+        registry: &mut TaskRegistry,
     ) -> (bool, Vec<ImageId>) {
         let mode = Self::mode(settings);
         let directory = settings.thumbnail_cache_dir();
@@ -1030,26 +1490,14 @@ impl PlaylistPreviews {
             }
             changed = true;
         }
+        self.sync_generation_tasks(&directory, registry);
         if !visible {
             self.hover = None;
             self.pending.clear();
             self.cancel_hover();
         }
-        if !settings.timeline_thumbnails {
-            let before = self.manual.len();
-            self.manual.retain(|(_, _, single)| *single);
-            self.missing_only.retain(|(_, _, single)| *single);
-            self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
-            if let Some(worker) = &self.worker
-                && matches!(&worker.kind, JobKind::Generate(_, _, false))
-            {
-                worker.cancel.store(true, Ordering::Relaxed);
-            }
-            if before != self.manual.len() {
-                self.refresh_activity();
-                changed = true;
-            }
-        }
+        // The generation queue is independent of timeline visibility.
+        // Display modes only control read-side previews.
         if !mode.inline() && self.playlist.is_some() {
             self.visible_rows.clear();
             self.prefetch_rows.clear();
@@ -1069,6 +1517,17 @@ impl PlaylistPreviews {
             let kind = worker.kind.clone();
             let cancelled = worker.cancel.load(Ordering::Relaxed);
             self.worker = None;
+            if let Some(id) = self.active_task_id.take() {
+                let (state, error) = if cancelled {
+                    (TaskState::Cancelled, None)
+                } else {
+                    match &result {
+                        Ok(_) => (TaskState::Completed, None),
+                        Err(err) => (TaskState::Failed, Some(format!("{err:#}"))),
+                    }
+                };
+                registry.transition(id, state, error);
+            }
             if cancelled {
                 self.maintenance_pending = true;
                 self.batch_total = self.batch_total.saturating_sub(1);
@@ -1076,13 +1535,19 @@ impl PlaylistPreviews {
                 return (true, std::mem::take(&mut self.retired));
             }
             match kind {
-                JobKind::Generate(path, _, _) => {
+                JobKind::Generate(path, _, _, _) => {
                     match result {
-                        Ok(JobOutput::Media(key, images, Some(duration))) => {
+                        Ok(JobOutput::Media(key, images, duration, representative_only, target)) => {
                             self.invalidate(&path);
                             self.completed = Some((key.clone(), duration));
                             self.pack_refresh = Some((key.clone(), duration, true));
-                            if mode != PlaylistThumbnails::None && self.hover.as_ref().is_none_or(|h| h.key == key) {
+                            if representative_only {
+                                if let Some(image) = images.into_iter().next() {
+                                    self.remember(key, target, Some(Preview::from_bgra(image)));
+                                }
+                            } else if mode != PlaylistThumbnails::None
+                                && self.hover.as_ref().is_none_or(|h| h.key == key)
+                            {
                                 self.replace_full(key, images.into_iter().map(Preview::from_bgra).collect());
                             }
                         }
@@ -1113,7 +1578,7 @@ impl PlaylistPreviews {
             changed = true;
         }
         // Let playback finish opening the file before starting more I/O.
-        if current.status == Status::Loading {
+        if current.status == Status::Loading || registry.generation_pauses().is_paused(GenerationQueue::Thumbnails) {
             self.refresh_activity();
             return (changed, std::mem::take(&mut self.retired));
         }
@@ -1123,44 +1588,51 @@ impl PlaylistPreviews {
         {
             self.manual
                 .iter()
-                .position(|(p, s, _)| p == path && *s == Some(stream))
-                .or_else(|| self.manual.iter().position(|(p, s, _)| p == path && s.is_none()))
+                .position(|(p, s, _, _)| p == path && *s == Some(stream))
+                .or_else(|| self.manual.iter().position(|(p, s, _, _)| p == path && s.is_none()))
         } else {
             None
         };
         let index = preferred.unwrap_or(0);
-        let kind = if let Some((path, stream, _)) = self.manual.get(index) {
+        let kind = if let Some((path, stream, _, _)) = self.manual.get(index) {
             // The timeline worker may already be preparing this media. Other
             // queued jobs can proceed while that independent worker finishes.
             let index = if timeline.busy_for(path, *stream) {
-                self.manual.iter().position(|(p, s, _)| !timeline.busy_for(p, *s))
+                self.manual.iter().position(|(p, s, _, _)| !timeline.busy_for(p, *s))
             } else {
                 Some(index)
             };
             index
+                .map(|i| self.compatible_generation_index(i))
                 .and_then(|i| self.manual.remove(i))
-                .map(|(path, stream, single)| JobKind::Generate(path, stream, single))
+                .map(|(path, stream, single, policy)| JobKind::Generate(path, stream, single, policy))
         } else {
             None
         };
         if let Some(kind) = kind {
             let work = kind.clone();
-            let JobKind::Generate(path, stream, single) = &kind;
+            let JobKind::Generate(path, stream, single, policy) = &kind;
+            let task_id = self.queued_task_ids.remove(&(path.clone(), *stream, *single, *policy));
             let missing_only = self
                 .missing_only
                 .iter()
-                .position(|(p, st, one)| p == path && st == stream && one == single)
+                .position(|(p, st, one, q)| p == path && st == stream && one == single && q == policy)
                 .map(|i| self.missing_only.remove(i))
                 .is_some();
             let auto = if *single && missing_only {
-                stream.and_then(|stream| self.auto_rows.remove(&(path.clone(), stream)))
+                stream.and_then(|stream| self.auto_rows.remove(&(path.clone(), stream, *policy)))
             } else {
                 None
             };
             let pack_slot = self.pack.clone();
             let cfg = settings.engine_config();
+            let policy = *policy;
+            let decoded_budget =
+                settings.thumbnail_decoded_ram_bytes().saturating_sub(timeline.decoded_preview_bytes());
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = cancel.clone();
+            let task_control = Arc::new(TaskControl::default());
+            let worker_control = task_control.clone();
             let progress = Some(Arc::new(GenerationProgress::new(1)));
             let report = progress.clone();
             let (tx, result) = std::sync::mpsc::channel();
@@ -1169,21 +1641,25 @@ impl PlaylistPreviews {
                 let result = (|| -> JobResult {
                     anyhow::ensure!(!stop.load(Ordering::Relaxed), "thumbnail generation cancelled");
                     match work {
-                        JobKind::Generate(path, selected_stream, single) => {
+                        JobKind::Generate(path, selected_stream, single, _) => {
                             if let Some((id, row)) = auto {
                                 let selection = thumbnail_cache::Selection {
                                     path: row.key.path.clone(),
                                     stream: row.key.stream,
                                     count: row.key.count,
+                                    width: row.key.spec().width,
+                                    height: row.key.spec().height,
                                     target: row.target,
                                 };
                                 let slot = pack_slot.lock();
                                 if slot.as_ref().is_some_and(|(dir, old, _)| dir == &row.key.directory && *old == id) {
-                                    if slot.as_ref().is_some_and(|(_, _, pack)| pack.contains(row.item, &selection)) {
+                                    if slot.as_ref().is_some_and(|(_, _, pack)| {
+                                        pack.compatible_selection(row.item, &selection).is_some()
+                                    }) {
                                         return Ok(JobOutput::Skipped);
                                     }
                                 } else if let Ok(pack) = thumbnail_cache::Pack::open(&row.key.directory, id) {
-                                    if pack.contains(row.item, &selection) {
+                                    if pack.compatible_selection(row.item, &selection).is_some() {
                                         return Ok(JobOutput::Skipped);
                                     }
                                 }
@@ -1196,24 +1672,23 @@ impl PlaylistPreviews {
                                 }
                                 return Err(anyhow::anyhow!("no video stream"));
                             };
-                            let key = Key {
-                                path,
-                                stream,
-                                count: crate::engine::thumbnails::sample_count(probe.duration),
-                                directory,
-                            };
+                            let key = Key::from_policy(path, stream, probe.duration, directory, policy)
+                                .ok_or_else(|| anyhow::anyhow!("invalid thumbnail specification"))?;
                             let target = probe.duration * crate::engine::thumbnails::representative_fraction(&key.path);
                             if missing_only
-                                && let Ok(mut images) = load_cached(&key.path, key.spec(), &key.directory, Some(target))
-                                && let Some(image) = images.pop()
+                                && let Ok(image) =
+                                    load_compatible_representative(&key.path, key.spec(), &key.directory, target, &stop)
                             {
+                                // The UI key identifies the request, not the disk recipe.
                                 return Ok(JobOutput::Existing(key, target, to_bgra(image), probe.duration));
                             }
+                            anyhow::ensure!(!stop.load(Ordering::Relaxed), "thumbnail generation cancelled");
                             let progress = report.as_ref().expect("manual generation progress");
                             if single {
                                 let spec = ThumbnailSpec { count: 1, ..key.spec() };
                                 if missing_only
-                                    && let Ok(mut images) = load_cached(&key.path, spec, &key.directory, Some(target))
+                                    && let Ok(mut images) =
+                                        load_cached_cancellable(&key.path, spec, &key.directory, Some(target), &stop)
                                     && let Some(image) = images.pop()
                                 {
                                     return Ok(JobOutput::Existing(key, target, to_bgra(image), probe.duration));
@@ -1224,22 +1699,39 @@ impl PlaylistPreviews {
                                     spec,
                                     &key.directory,
                                     !missing_only,
-                                    GenerationControl { stop: &stop, generating: &AtomicBool::new(false), progress },
+                                    GenerationControl {
+                                        stop: &stop,
+                                        generating: &AtomicBool::new(false),
+                                        progress,
+                                        checkpoint: &|| worker_control.checkpoint(),
+                                    },
                                 )?;
                                 let image =
                                     images.pop().ok_or_else(|| anyhow::anyhow!("no representative thumbnail"))?;
                                 return Ok(JobOutput::Representative(key, target, to_bgra(image), probe.duration));
                             }
                             progress.set_total(key.count);
-                            let images = load_or_generate(
+                            let (images, representative_only) = generate_for_playlist(
                                 &key.path,
                                 &cfg,
                                 key.spec(),
                                 &key.directory,
-                                true,
-                                GenerationControl { stop: &stop, generating: &AtomicBool::new(false), progress },
+                                GenerationControl {
+                                    stop: &stop,
+                                    generating: &AtomicBool::new(false),
+                                    progress,
+                                    checkpoint: &|| worker_control.checkpoint(),
+                                },
+                                target,
+                                decoded_budget,
                             )?;
-                            Ok(JobOutput::Media(key, images.into_iter().map(to_bgra).collect(), Some(probe.duration)))
+                            Ok(JobOutput::Media(
+                                key,
+                                images.into_iter().map(to_bgra).collect(),
+                                probe.duration,
+                                representative_only,
+                                target,
+                            ))
                         }
                     }
                 })();
@@ -1247,10 +1739,17 @@ impl PlaylistPreviews {
             });
             match spawned {
                 Ok(_) => {
-                    self.worker = Some(Job { kind, cancel, progress, result });
+                    if let Some(id) = task_id {
+                        registry.transition(id, TaskState::Running, None);
+                    }
+                    self.active_task_id = task_id;
+                    self.worker = Some(Job { missing_only, control: task_control, kind, cancel, progress, result });
                     changed = true;
                 }
                 Err(err) => {
+                    if let Some(id) = task_id {
+                        registry.transition(id, TaskState::Failed, Some(err.to_string()));
+                    }
                     self.message = Some(format!("Could not start thumbnail generation: {err}"));
                     changed = true;
                 }
@@ -1270,10 +1769,17 @@ impl PlaylistPreviews {
     }
     pub fn clear(&mut self) {
         self.pack_refresh = None;
-        self.worker = None;
+        if let (Some(id), Some(worker)) = (self.active_task_id.take(), self.worker.take()) {
+            worker.cancel.store(true, Ordering::Relaxed);
+            worker.control.cancel();
+            self.retiring_workers.push((id, worker));
+        }
         self.cancel_hover();
         self.inline_worker = None;
         self.manual.clear();
+        self.retire_removed_task_ids();
+        self.queue_registry_dirty = false;
+        self.import_paths.clear();
         self.auto_rows.clear();
         self.missing_only.clear();
         self.batch_total = 0;
@@ -1308,6 +1814,10 @@ impl PlaylistPreviews {
 mod tests {
     use super::*;
 
+    fn test_key(path: PathBuf, directory: PathBuf) -> Key {
+        Key::from_policy(path, 0, 60.0, directory, ThumbnailPolicy::default()).unwrap()
+    }
+
     #[test]
     fn concurrent_thumbnail_write_retries_busy_pack() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("mav-selection-retry-{}", uuid::Uuid::new_v4()));
@@ -1331,15 +1841,21 @@ mod tests {
             release.join().expect("release cache writer");
             let mut pack = opened?;
             let row = RepresentativeRow {
-                key: Key { path: root.join("offline.mp4"), stream: 0, count: 20, directory: root.clone() },
+                key: test_key(root.join("offline.mp4"), root.clone()),
                 target: 35.,
                 item: PlaylistItemId::new(),
             };
             let sample =
                 Thumbnail { time: 35., image: image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255])) };
             persist_selection(&mut pack, &row, Some(&sample))?;
-            let selection =
-                thumbnail_cache::Selection { path: row.key.path.clone(), stream: 0, count: 20, target: 35. };
+            let selection = thumbnail_cache::Selection {
+                path: row.key.path.clone(),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 35.,
+            };
             assert!(pack.read(row.item, &selection)?.is_some());
             pack.invalidate_path(&row.key.path)?;
             assert!(pack.read(row.item, &selection)?.is_none());
@@ -1355,7 +1871,7 @@ mod tests {
         let result = (|| -> anyhow::Result<()> {
             let playlist = PlaylistId::new();
             let row = RepresentativeRow {
-                key: Key { path: root.join("offline.mp4"), stream: 0, count: 20, directory: root.clone() },
+                key: test_key(root.join("offline.mp4"), root.clone()),
                 target: 35.,
                 item: PlaylistItemId::new(),
             };
@@ -1365,8 +1881,14 @@ mod tests {
             persist_selection(&mut pack, &row, Some(&sample))?;
             drop(pack);
             let mut pack = thumbnail_cache::Pack::open(&root, playlist)?;
-            let selection =
-                thumbnail_cache::Selection { path: row.key.path.clone(), stream: 0, count: 20, target: 35. };
+            let selection = thumbnail_cache::Selection {
+                path: row.key.path.clone(),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                target: 35.,
+            };
             let (time, jpeg) = pack.read(row.item, &selection)?.expect("selected frame");
             assert_eq!(time, 35.);
             let decoded = decode_representative(jpeg, row.key.spec(), time)?;
@@ -1383,7 +1905,7 @@ mod tests {
         let mut previews = PlaylistPreviews::default();
         let playlist = PlaylistId::new();
         let mut row = RepresentativeRow {
-            key: Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: "cache".into() },
+            key: test_key("movie.mp4".into(), "cache".into()),
             target: 5.,
             item: PlaylistItemId::new(),
         };
@@ -1401,11 +1923,35 @@ mod tests {
     }
 
     #[test]
+    fn import_pack_write_preserves_explicit_selection() {
+        let mut previews = PlaylistPreviews::default();
+        let playlist = PlaylistId::new();
+        let mut row = RepresentativeRow {
+            key: test_key("movie.mp4".into(), "cache".into()),
+            target: 5.,
+            item: PlaylistItemId::new(),
+        };
+        assert!(previews.import_pack_writer_idle());
+        previews.queue_import_pack_write(playlist, row.clone());
+        assert!(!previews.import_pack_writer_idle());
+        row.target = 35.;
+        previews.queue_selection_write(playlist, vec![row.clone()], None);
+        row.target = 5.;
+        previews.queue_import_pack_write(playlist, row);
+        assert_eq!(previews.selection_writes.len(), 1);
+        assert_eq!(previews.selection_writes[0].1.target, 35.);
+        let pending = previews.selection_writes[0].1.clone();
+        assert!(!previews.start_import_pack_write(playlist, pending));
+        assert_eq!(previews.selection_writes.len(), 1);
+        assert_eq!(previews.selection_writes[0].1.target, 35.);
+    }
+
+    #[test]
     fn viewport_change_prunes_old_requests_and_switch_cancels_worker() {
         let mut previews = PlaylistPreviews::default();
         let playlist = PlaylistId::new();
         let row = |path: &str| RepresentativeRow {
-            key: Key { path: path.into(), stream: 0, count: 20, directory: "cache".into() },
+            key: test_key(path.into(), "cache".into()),
             target: 5.,
             item: PlaylistItemId::new(),
         };
@@ -1428,9 +1974,43 @@ mod tests {
     }
 
     #[test]
+    fn playlist_profile_identity_distinguishes_resolution_and_frequency() {
+        use crate::engine::thumbnails::{ThumbnailFrequency, ThumbnailResolution};
+        let key = test_key("movie.mp4".into(), "cache".into());
+        let frequencies = [
+            ThumbnailFrequency::Low,
+            ThumbnailFrequency::Standard,
+            ThumbnailFrequency::High,
+            ThumbnailFrequency::VeryHigh,
+            ThumbnailFrequency::Ultra,
+        ];
+        let resolutions = [
+            ThumbnailResolution::Low,
+            ThumbnailResolution::Standard,
+            ThumbnailResolution::High,
+            ThumbnailResolution::VeryHigh,
+            ThumbnailResolution::Ultra,
+        ];
+        let mut keys = Vec::new();
+        for frequency in frequencies {
+            for resolution in resolutions {
+                let policy = ThumbnailPolicy { frequency, resolution };
+                let other = Key::from_policy(key.path.clone(), 0, 60.0, key.directory.clone(), policy).unwrap();
+                assert_eq!(other.spec(), policy.spec(0, 60.0).unwrap());
+                assert_eq!(other == key, policy == ThumbnailPolicy::default());
+                assert_eq!(other.selection_key(), key.selection_key());
+                assert!(!keys.contains(&other));
+                keys.push(other);
+            }
+        }
+        assert_eq!(keys.len(), 25);
+        assert!(Key::from_policy(key.path, 0, f64::NAN, key.directory, ThumbnailPolicy::default()).is_none());
+    }
+
+    #[test]
     fn thumbnail_selection_is_independent_per_occurrence() {
         let mut settings = Settings::default();
-        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: settings.thumbnail_cache_dir() };
+        let key = test_key("movie.mp4".into(), settings.thumbnail_cache_dir());
         settings.playlist_thumbnail_times.insert(key.selection_key(), 12.0);
         let first = ThumbnailSelection::frame(0, 35.0);
         let second = ThumbnailSelection::frame(0, 55.0);
@@ -1462,7 +2042,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.playlist_thumbnails = PlaylistThumbnails::Inline;
         settings.timeline_thumbnails = true;
-        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: settings.thumbnail_cache_dir() };
+        let key = test_key("movie.mp4".into(), settings.thumbnail_cache_dir());
         let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
         let default = make(5.0);
         let chosen = make(35.0);
@@ -1475,8 +2055,14 @@ mod tests {
         assert!(Arc::ptr_eq(&previews.inline_pair(&key, 35., 5.).unwrap().image, &chosen.image));
         previews.drop_full();
         settings.playlist_thumbnails = PlaylistThumbnails::InlineSide;
-        let (_, retired) =
-            previews.update(&settings, true, None, &TimelineThumbnails::default(), &PlaybackState::default());
+        let (_, retired) = previews.update(
+            &settings,
+            true,
+            None,
+            &TimelineThumbnails::default(),
+            &PlaybackState::default(),
+            &mut TaskRegistry::default(),
+        );
         assert!(retired.is_empty());
         assert!(Arc::ptr_eq(&previews.inline_pair(&key, 5., 5.).unwrap().image, &default.image));
         assert!(Arc::ptr_eq(&previews.inline_pair(&key, 35., 5.).unwrap().image, &chosen.image));
@@ -1486,7 +2072,7 @@ mod tests {
     #[test]
     fn panel_representative_lookup_prefers_selected_and_falls_back_to_default() {
         let mut previews = PlaylistPreviews::default();
-        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: "cache".into() };
+        let key = test_key("movie.mp4".into(), "cache".into());
         let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
         assert!(previews.cached_representative(&key, 35., 5.).is_none());
         previews.remember_selection(key.clone(), 5., make(5.));
@@ -1497,9 +2083,52 @@ mod tests {
     }
 
     #[test]
+    fn hover_expansion_preserves_overlapping_texture_ids() {
+        let mut previews = PlaylistPreviews::default();
+        let key = test_key("movie.mp4".into(), "cache".into());
+        let make = |time| Thumbnail { time, image: image::RgbaImage::new(2, 2) };
+        previews.replace_hover_images(key.clone(), 0., 10., vec![make(2.), make(5.)], false);
+        let first = previews.scrub(&key, 2.).unwrap().image.id;
+        let shared = previews.scrub(&key, 5.).unwrap().image.clone();
+        previews.replace_hover_images(key.clone(), 3., 15., vec![make(5.), make(12.)], true);
+        assert!(Arc::ptr_eq(&previews.scrub(&key, 5.).unwrap().image, &shared));
+        assert_eq!(previews.retired, vec![first]);
+        previews.replace_hover_images(key.clone(), 3., 15., vec![make(5.), make(12.)], false);
+        assert!(!Arc::ptr_eq(&previews.scrub(&key, 5.).unwrap().image, &shared));
+        assert!(previews.retired.contains(&shared.id));
+    }
+
+    #[test]
+    fn retained_scrub_sets_follow_byte_budget_and_recency() {
+        let mut previews = PlaylistPreviews::default();
+        previews.retained_budget = Some(48);
+        let make_key = |path: &str| test_key(path.into(), "cache".into());
+        let make = || Preview::from_bgra(Thumbnail { time: 5.0, image: image::RgbaImage::new(2, 2) });
+        let a = make_key("a.mp4");
+        let b = make_key("b.mp4");
+        let c = make_key("c.mp4");
+        let d = make_key("d.mp4");
+        let original = make();
+        previews.replace_full(a.clone(), vec![original.clone()]);
+        previews.replace_full(b.clone(), vec![make()]);
+        previews.replace_full(c.clone(), vec![make()]);
+        previews.promote_recent(&a);
+        previews.replace_full(d.clone(), vec![make()]);
+        assert!(previews.scrub(&b, 5.0).is_none());
+        assert!(Arc::ptr_eq(&previews.scrub(&a, 5.0).unwrap().image, &original.image));
+        previews.retained_budget = Some(16);
+        previews.trim_full_sets();
+        assert!(previews.recent.is_empty());
+        assert!(previews.scrub(&d, 5.0).is_some());
+        previews.retained_budget = Some(0);
+        previews.trim_full_sets();
+        assert!(previews.full.is_none());
+    }
+
+    #[test]
     fn recent_scrub_sets_are_reused_and_invalidated() {
         let mut previews = PlaylistPreviews::default();
-        let make_key = |path: &str| Key { path: path.into(), stream: 0, count: 20, directory: "cache".into() };
+        let make_key = |path: &str| test_key(path.into(), "cache".into());
         let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
         let a = make_key("a.mp4");
         let b = make_key("b.mp4");
@@ -1514,11 +2143,11 @@ mod tests {
     #[test]
     fn external_read_cache_refresh_preserves_generation_queue() {
         let mut previews = PlaylistPreviews::default();
-        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: "cache".into() };
+        let key = test_key("movie.mp4".into(), "cache".into());
         let image = Preview::from_bgra(Thumbnail { time: 5.0, image: image::RgbaImage::new(2, 2) });
         previews.remember_selection(key.clone(), 5.0, image.clone());
         previews.replace_full(key.clone(), vec![image]);
-        previews.regenerate(key.path.clone(), Some(key.stream));
+        previews.regenerate(key.path.clone(), Some(key.stream), ThumbnailPolicy::default());
         let queued = previews.manual.clone();
         previews.invalidate_read_cache();
         assert_eq!(previews.manual, queued);
@@ -1527,29 +2156,263 @@ mod tests {
     }
 
     #[test]
+    fn profile_changed_preserves_generation_queue_and_restarts_pack_reads() {
+        let mut previews = PlaylistPreviews::default();
+        let playlist = PlaylistId::new();
+        previews.playlist = Some(playlist);
+        let key = test_key("movie.mp4".into(), "cache".into());
+        previews.generate_missing(key.path.clone(), Some(key.stream), ThumbnailPolicy::default());
+        let queued = previews.manual.clone();
+        let missing = previews.missing_only.clone();
+        previews.profile_changed();
+        assert_eq!(previews.manual, queued);
+        assert_eq!(previews.missing_only, missing);
+        assert!(previews.needs_pack_rows(Some(playlist)));
+    }
+
+    #[test]
     fn missing_thumbnail_requests_preserve_forced_regeneration() {
         let mut previews = PlaylistPreviews::default();
         let path = PathBuf::from("movie.mp4");
-        let request = (path.clone(), Some(0), false);
-        previews.generate_missing(path.clone(), Some(0));
-        previews.generate_missing(path.clone(), Some(0));
+        let request = (path.clone(), Some(0), false, ThumbnailPolicy::default());
+        previews.generate_missing(path.clone(), Some(0), ThumbnailPolicy::default());
+        previews.generate_missing(path.clone(), Some(0), ThumbnailPolicy::default());
         assert_eq!(previews.manual.len(), 1);
         assert_eq!(previews.missing_only, vec![request.clone()]);
-        previews.regenerate(path.clone(), Some(0));
-        previews.generate_missing(path, Some(0));
+        previews.regenerate(path.clone(), Some(0), ThumbnailPolicy::default());
+        previews.generate_missing(path, Some(0), ThumbnailPolicy::default());
         assert_eq!(previews.manual.len(), 1);
         assert!(previews.missing_only.is_empty());
         assert_eq!(previews.manual.pop_front(), Some(request));
     }
 
     #[test]
+    fn compatible_generation_prioritizes_richer_pending_filmstrip() {
+        use crate::engine::thumbnails::{ThumbnailFrequency, ThumbnailResolution};
+        let mut previews = PlaylistPreviews::default();
+        let path = PathBuf::from("movie.mp4");
+        let standard = ThumbnailPolicy::default();
+        let ultra = ThumbnailPolicy { frequency: ThumbnailFrequency::Ultra, resolution: ThumbnailResolution::Ultra };
+        previews.generate_missing(path.clone(), Some(0), standard);
+        previews.generate_missing(path.clone(), Some(0), ultra);
+        assert_eq!(previews.compatible_generation_index(0), 1);
+        assert_eq!(previews.manual.len(), 2);
+        assert_eq!(previews.missing_only.len(), 2);
+        previews.regenerate(path.clone(), Some(0), ultra);
+        assert_eq!(previews.compatible_generation_index(0), 0);
+
+        let mut previews = PlaylistPreviews::default();
+        previews.generate_missing(path.clone(), Some(0), standard);
+        previews.generate_missing(path.clone(), Some(1), ultra);
+        assert_eq!(previews.compatible_generation_index(0), 0);
+        previews.generate_missing(
+            path.clone(),
+            Some(0),
+            ThumbnailPolicy { frequency: ThumbnailFrequency::Ultra, resolution: ThumbnailResolution::Low },
+        );
+        assert_eq!(previews.compatible_generation_index(0), 0);
+        previews.generate_missing(path, Some(0), ultra);
+        assert_eq!(previews.compatible_generation_index(0), 3);
+    }
+
+    #[test]
+    fn queued_generation_preserves_distinct_playlist_policies() {
+        use crate::engine::thumbnails::ThumbnailResolution;
+        let mut previews = PlaylistPreviews::default();
+        let path = PathBuf::from("movie.mp4");
+        let standard = ThumbnailPolicy::default();
+        let ultra = ThumbnailPolicy { resolution: ThumbnailResolution::Ultra, ..standard };
+        previews.generate_representative(path.clone(), Some(0), standard);
+        previews.generate_missing(path.clone(), Some(0), ultra);
+        previews.generate_missing(path.clone(), Some(0), ultra);
+        previews.profile_changed();
+        assert_eq!(
+            previews.manual,
+            VecDeque::from([(path.clone(), Some(0), true, standard), (path.clone(), Some(0), false, ultra),])
+        );
+        previews.regenerate(path.clone(), Some(0), ultra);
+        assert_eq!(previews.missing_only, vec![(path, Some(0), true, standard)]);
+    }
+
+    #[test]
     fn filmstrip_request_supersedes_pending_single_thumbnail() {
         let mut previews = PlaylistPreviews::default();
         let path = PathBuf::from("movie.mp4");
-        previews.generate_representative(path.clone(), Some(0));
-        previews.generate_missing(path.clone(), Some(0));
-        previews.generate_representative(path.clone(), Some(0));
-        assert_eq!(previews.manual, VecDeque::from([(path, Some(0), false)]));
+        previews.generate_representative(path.clone(), Some(0), ThumbnailPolicy::default());
+        previews.generate_missing(path.clone(), Some(0), ThumbnailPolicy::default());
+        previews.generate_representative(path.clone(), Some(0), ThumbnailPolicy::default());
+        assert_eq!(previews.manual, VecDeque::from([(path, Some(0), false, ThumbnailPolicy::default())]));
+    }
+
+    #[test]
+    fn background_tasks_thumbnail_queue_tracks_supersession_and_removal() {
+        let mut previews = PlaylistPreviews::default();
+        let mut registry = TaskRegistry::default();
+        let path = PathBuf::from("video.mp4");
+        let directory = PathBuf::from("cache");
+        let policy = ThumbnailPolicy::default();
+        previews.generate_representative(path.clone(), Some(0), policy);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        previews.generate_missing(path.clone(), Some(0), policy);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        let states: Vec<_> = registry.snapshots().map(|t| (t.info.kind, t.state)).collect();
+        assert_eq!(
+            states,
+            vec![(TaskKind::PlaylistThumbnail, TaskState::Cancelled), (TaskKind::Filmstrip, TaskState::Queued)]
+        );
+        previews.retain_generation(|_| false);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        assert!(registry.snapshots().all(|t| t.state == TaskState::Cancelled));
+    }
+
+    #[test]
+    fn background_tasks_checkpoint_thumbnail_queue() {
+        let mut previews = PlaylistPreviews::default();
+        let directory = PathBuf::from("cache");
+        let policy = ThumbnailPolicy::default();
+        previews.generate_missing("a.mp4".into(), Some(0), policy);
+        previews.regenerate("b.mp4".into(), Some(1), policy);
+        previews.generate_representative("c.mp4".into(), Some(2), policy);
+        let (path, stream, single, policy) = previews.manual.pop_front().unwrap();
+        let (_tx, result) = std::sync::mpsc::channel();
+        previews.worker = Some(Job {
+            missing_only: true,
+            control: Arc::new(TaskControl::default()),
+            kind: JobKind::Generate(path, stream, single, policy),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: None,
+            result,
+        });
+        let jobs = previews.generation_checkpoint_jobs(&directory);
+        assert_eq!(
+            jobs,
+            vec![
+                PersistedGeneration::Thumbnail {
+                    path: "a.mp4".into(),
+                    stream: Some(0),
+                    single: false,
+                    missing_only: true,
+                    policy
+                },
+                PersistedGeneration::Thumbnail {
+                    path: "b.mp4".into(),
+                    stream: Some(1),
+                    single: false,
+                    missing_only: false,
+                    policy
+                },
+                PersistedGeneration::Thumbnail {
+                    path: "c.mp4".into(),
+                    stream: Some(2),
+                    single: true,
+                    missing_only: true,
+                    policy
+                },
+            ]
+        );
+        previews.worker.as_ref().unwrap().cancel.store(true, Ordering::Relaxed);
+        assert_eq!(previews.generation_checkpoint_jobs(&directory), jobs[1..]);
+        previews.directory = Some("old-cache".into());
+        assert!(previews.generation_checkpoint_jobs(&directory).is_empty());
+    }
+
+    #[test]
+    fn background_tasks_thumbnail_cancel_selected() {
+        let mut previews = PlaylistPreviews::default();
+        let mut registry = TaskRegistry::default();
+        let directory = PathBuf::from("cache");
+        let policy = ThumbnailPolicy::default();
+        previews.generate_missing("a.mp4".into(), Some(0), policy);
+        previews.generate_missing("b.mp4".into(), Some(0), policy);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        let id = registry.snapshots().next().unwrap().id;
+        assert!(previews.cancel_generation_task(id, &mut registry));
+        assert!(!previews.cancel_generation_task(id, &mut registry));
+        assert_eq!(previews.manual.len(), 1);
+        assert_eq!(previews.manual[0].0, PathBuf::from("b.mp4"));
+        assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Cancelled);
+        previews.generate_missing("a.mp4".into(), Some(0), policy);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        assert_eq!(registry.snapshots().count(), 3);
+    }
+
+    #[test]
+    fn background_tasks_thumbnail_clear_waits_for_worker_acknowledgement() {
+        let mut previews = PlaylistPreviews::default();
+        let mut registry = TaskRegistry::default();
+        let path = PathBuf::from("video.mp4");
+        let directory = PathBuf::from("cache");
+        let policy = ThumbnailPolicy::default();
+        previews.generate_missing(path.clone(), Some(0), policy);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        let request = previews.manual.pop_front().unwrap();
+        let id = previews.queued_task_ids.remove(&request).unwrap();
+        registry.transition(id, TaskState::Running, None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, result) = std::sync::mpsc::channel();
+        previews.active_task_id = Some(id);
+        previews.worker = Some(Job {
+            missing_only: true,
+            control: Arc::new(TaskControl::default()),
+            kind: JobKind::Generate(path, Some(0), false, policy),
+            cancel: cancel.clone(),
+            progress: None,
+            result,
+        });
+        assert!(previews.pause_generation_task(id, &mut registry));
+        assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Pausing);
+        assert!(previews.resume_generation_task(id, &mut registry));
+        assert!(previews.pause_generation_task(id, &mut registry));
+        previews.clear();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(previews.retiring_workers[0].1.control.status(), ControlStatus::Cancelled);
+        previews.sync_generation_tasks(&directory, &mut registry);
+        assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Cancelling);
+        assert!(tx.send(Ok(JobOutput::Skipped)).is_ok());
+        previews.sync_generation_tasks(&directory, &mut registry);
+        assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Cancelled);
+        assert!(previews.retiring_workers.is_empty());
+    }
+
+    #[test]
+    fn import_filmstrip_queue_is_independent_of_display() {
+        let mut previews = PlaylistPreviews::default();
+        let mut settings = Settings::default();
+        settings.timeline_thumbnails = false;
+        let path = PathBuf::from("import.mp4");
+        previews.generate_missing(path.clone(), Some(0), ThumbnailPolicy::default());
+        previews.protect_import_generation(&path);
+        let current = PlaybackState { status: Status::Loading, ..Default::default() };
+        previews.update(&settings, false, None, &TimelineThumbnails::default(), &current, &mut TaskRegistry::default());
+        assert_eq!(previews.manual.len(), 1);
+        assert_eq!(previews.missing_only.len(), 1);
+        assert_eq!(previews.manual[0].0, path);
+    }
+
+    #[test]
+    fn import_generation_survives_collection_filter() {
+        let mut previews = PlaylistPreviews::default();
+        let import = PathBuf::from("import.mp4");
+        previews.generate_missing(import.clone(), Some(0), ThumbnailPolicy::default());
+        previews.protect_import_generation(&import);
+        previews.generate_missing(PathBuf::from("manual.mp4"), Some(0), ThumbnailPolicy::default());
+        assert!(previews.retain_generation(|_| false));
+        assert_eq!(previews.manual.len(), 1);
+        let (path, stream, single, policy) = previews.manual.pop_front().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, result) = std::sync::mpsc::channel();
+        previews.worker = Some(Job {
+            missing_only: true,
+            control: Arc::new(TaskControl::default()),
+            kind: JobKind::Generate(path, stream, single, policy),
+            cancel: cancel.clone(),
+            progress: None,
+            result,
+        });
+        assert!(!previews.retain_generation(|_| false));
+        assert!(!cancel.load(Ordering::Relaxed));
+        previews.clear();
+        assert!(previews.import_paths.is_empty());
     }
 
     #[test]
@@ -1558,26 +2421,28 @@ mod tests {
         let a = PathBuf::from("a.mp4");
         let b = PathBuf::from("b.mp4");
         let c = PathBuf::from("c.mp4");
-        previews.generate_missing(a.clone(), Some(0));
-        let (path, stream, single) = previews.manual.pop_front().unwrap();
+        previews.generate_missing(a.clone(), Some(0), ThumbnailPolicy::default());
+        let (path, stream, single, policy) = previews.manual.pop_front().unwrap();
         previews.missing_only.clear();
         let cancel = Arc::new(AtomicBool::new(false));
         let (_tx, result) = std::sync::mpsc::channel();
         previews.worker = Some(Job {
-            kind: JobKind::Generate(path, stream, single),
+            missing_only: true,
+            control: Arc::new(TaskControl::default()),
+            kind: JobKind::Generate(path, stream, single, policy),
             cancel: cancel.clone(),
             progress: Some(Arc::new(GenerationProgress::new(20))),
             result,
         });
-        previews.generate_missing(b.clone(), Some(0));
-        previews.generate_missing(c.clone(), Some(0));
+        previews.generate_missing(b.clone(), Some(0), ThumbnailPolicy::default());
+        previews.generate_missing(c.clone(), Some(0), ThumbnailPolicy::default());
         assert!(previews.retain_generation(|p| p == c.as_path()));
         assert!(cancel.load(Ordering::Relaxed));
         assert!(previews.worker.is_some()); // Wait for acknowledgement before starting another job.
-        assert_eq!(previews.manual, VecDeque::from([(c.clone(), Some(0), false)]));
-        assert_eq!(previews.missing_only, vec![(c, Some(0), false)]);
+        assert_eq!(previews.manual, VecDeque::from([(c.clone(), Some(0), false, ThumbnailPolicy::default())]));
+        assert_eq!(previews.missing_only, vec![(c, Some(0), false, ThumbnailPolicy::default())]);
         assert!(previews.progress().is_none());
-        previews.generate_missing(a, Some(0)); // Re-adding a cancelled file is allowed.
+        previews.generate_missing(a, Some(0), ThumbnailPolicy::default()); // Re-adding a cancelled file is allowed.
         assert_eq!(previews.manual.len(), 2);
     }
 
@@ -1587,23 +2452,25 @@ mod tests {
         let a = PathBuf::from("first.mp4");
         let b = PathBuf::from("second.mp4");
         let c = PathBuf::from("third.mp4");
-        previews.regenerate(a.clone(), Some(0));
-        let (path, stream, single) = previews.manual.pop_front().unwrap();
+        previews.regenerate(a.clone(), Some(0), ThumbnailPolicy::default());
+        let (path, stream, single, policy) = previews.manual.pop_front().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let (_tx, result) = std::sync::mpsc::channel();
         previews.worker = Some(Job {
-            kind: JobKind::Generate(path, stream, single),
+            missing_only: true,
+            control: Arc::new(TaskControl::default()),
+            kind: JobKind::Generate(path, stream, single, policy),
             cancel: cancel.clone(),
             progress: Some(Arc::new(GenerationProgress::new(20))),
             result,
         });
-        previews.regenerate(b.clone(), Some(0));
-        previews.regenerate(c.clone(), Some(0));
-        previews.regenerate(a, Some(0));
-        previews.regenerate(b.clone(), Some(0));
+        previews.regenerate(b.clone(), Some(0), ThumbnailPolicy::default());
+        previews.regenerate(c.clone(), Some(0), ThumbnailPolicy::default());
+        previews.regenerate(a, Some(0), ThumbnailPolicy::default());
+        previews.regenerate(b.clone(), Some(0), ThumbnailPolicy::default());
         assert!(!cancel.load(Ordering::Relaxed));
         assert_eq!(previews.batch_total, 3);
-        assert_eq!(previews.manual.pop_front(), Some((b, Some(0), false)));
-        assert_eq!(previews.manual.pop_front(), Some((c, Some(0), false)));
+        assert_eq!(previews.manual.pop_front(), Some((b, Some(0), false, ThumbnailPolicy::default())));
+        assert_eq!(previews.manual.pop_front(), Some((c, Some(0), false, ThumbnailPolicy::default())));
     }
 }

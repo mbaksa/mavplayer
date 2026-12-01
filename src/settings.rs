@@ -1,6 +1,7 @@
 //! User settings and small bits of persistent state (recent files, resume
 //! positions), stored as JSON in the platform config directory.
 
+use crate::engine::thumbnails::{ThumbnailFrequency, ThumbnailPolicy, ThumbnailResolution};
 use crate::engine::{
     Anime4KMode, Anime4KQuality, AudioFx, ChannelMode, Deinterlace, EngineConfig, HwDecode, MediaSource, ScaleQuality,
     Upscaler,
@@ -179,6 +180,232 @@ impl TimelineVisualization {
             Self::FilmstripWaveform => "Filmstrip + waveform",
         }
     }
+}
+
+/// Independent automatic generation options for persistent source-frame barcodes.
+/// Missing fields in older or partial settings remain disabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarcodeImportRules {
+    pub average_color: bool,
+    pub compressed_frames: bool,
+    pub dominant_colors: bool,
+    pub average_brightness: bool,
+    pub brightness_range: bool,
+    pub saturation: bool,
+    pub visual_complexity: bool,
+    pub frame_difference: bool,
+}
+
+impl BarcodeImportRules {
+    pub const MODES: [TimelineVisualization; 8] = [
+        TimelineVisualization::BarcodeAverage,
+        TimelineVisualization::BarcodeCompressed,
+        TimelineVisualization::DominantColors,
+        TimelineVisualization::Luma,
+        TimelineVisualization::LumaRange,
+        TimelineVisualization::Saturation,
+        TimelineVisualization::VisualComplexity,
+        TimelineVisualization::FrameDifference,
+    ];
+
+    pub fn enabled(self, mode: TimelineVisualization) -> bool {
+        use TimelineVisualization as V;
+        match mode {
+            V::BarcodeAverage => self.average_color,
+            V::BarcodeCompressed => self.compressed_frames,
+            V::DominantColors => self.dominant_colors,
+            V::Luma => self.average_brightness,
+            V::LumaRange => self.brightness_range,
+            V::Saturation => self.saturation,
+            V::VisualComplexity => self.visual_complexity,
+            V::FrameDifference => self.frame_difference,
+            V::None | V::Filmstrip | V::Waveform | V::FilmstripWaveform => false,
+        }
+    }
+
+    pub fn set_enabled(&mut self, mode: TimelineVisualization, enabled: bool) {
+        use TimelineVisualization as V;
+        match mode {
+            V::BarcodeAverage => self.average_color = enabled,
+            V::BarcodeCompressed => self.compressed_frames = enabled,
+            V::DominantColors => self.dominant_colors = enabled,
+            V::Luma => self.average_brightness = enabled,
+            V::LumaRange => self.brightness_range = enabled,
+            V::Saturation => self.saturation = enabled,
+            V::VisualComplexity => self.visual_complexity = enabled,
+            V::FrameDifference => self.frame_difference = enabled,
+            V::None | V::Filmstrip | V::Waveform | V::FilmstripWaveform => {}
+        }
+    }
+
+    pub fn enabled_modes(self) -> impl Iterator<Item = TimelineVisualization> {
+        Self::MODES.into_iter().filter(move |&mode| self.enabled(mode))
+    }
+}
+
+/// Number of requested source frames per video, independent of the filmstrip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceBarcodeSampling {
+    Low,
+    #[default]
+    Standard,
+    High,
+    Ultra,
+}
+
+impl SourceBarcodeSampling {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Standard, Self::High, Self::Ultra];
+
+    pub fn count(self) -> u32 {
+        match self {
+            Self::Low => 120,
+            Self::Standard => 240,
+            Self::High => 480,
+            Self::Ultra => 960,
+        }
+    }
+}
+
+/// Output dimensions are independent of the number of decoded source frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceBarcodeWidth {
+    Compact,
+    #[default]
+    Standard,
+    Wide,
+    Ultra,
+}
+
+impl SourceBarcodeWidth {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Standard, Self::Wide, Self::Ultra];
+
+    pub fn pixels(self) -> u32 {
+        match self {
+            Self::Compact => 960,
+            Self::Standard => 1920,
+            Self::Wide => 3840,
+            Self::Ultra => 7680,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceBarcodeHeight {
+    #[default]
+    Standard,
+    High,
+    Ultra,
+}
+
+impl SourceBarcodeHeight {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::High, Self::Ultra];
+
+    pub fn pixels(self) -> u32 {
+        match self {
+            Self::Standard => 32,
+            Self::High => 64,
+            Self::Ultra => 128,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceBarcodeRecipe {
+    pub sampling: SourceBarcodeSampling,
+    pub width: SourceBarcodeWidth,
+    pub height: SourceBarcodeHeight,
+}
+
+impl SourceBarcodeRecipe {
+    /// Scalar algorithms need only a single row; increasing the configured
+    /// height must not invalidate their cache or create redundant pixels.
+    pub fn dimensions(self, mode: TimelineVisualization) -> Option<(u32, u32)> {
+        use TimelineVisualization as V;
+        let height = match mode {
+            V::BarcodeCompressed | V::DominantColors | V::LumaRange => self.height.pixels(),
+            V::BarcodeAverage | V::Luma | V::Saturation | V::VisualComplexity | V::FrameDifference => 1,
+            _ => return None,
+        };
+        Some((self.width.pixels(), height))
+    }
+}
+
+/// Optional independent recipes per algorithm; absent recipes use the common
+/// defaults. These preferences do not enable automatic generation on their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceBarcodeProfiles {
+    pub default: SourceBarcodeRecipe,
+    pub average_color: Option<SourceBarcodeRecipe>,
+    pub compressed_frames: Option<SourceBarcodeRecipe>,
+    pub dominant_colors: Option<SourceBarcodeRecipe>,
+    pub average_brightness: Option<SourceBarcodeRecipe>,
+    pub brightness_range: Option<SourceBarcodeRecipe>,
+    pub saturation: Option<SourceBarcodeRecipe>,
+    pub visual_complexity: Option<SourceBarcodeRecipe>,
+    pub frame_difference: Option<SourceBarcodeRecipe>,
+}
+
+impl SourceBarcodeProfiles {
+    pub fn override_for(self, mode: TimelineVisualization) -> Option<Option<SourceBarcodeRecipe>> {
+        use TimelineVisualization as V;
+        let recipe = match mode {
+            V::BarcodeAverage => self.average_color,
+            V::BarcodeCompressed => self.compressed_frames,
+            V::DominantColors => self.dominant_colors,
+            V::Luma => self.average_brightness,
+            V::LumaRange => self.brightness_range,
+            V::Saturation => self.saturation,
+            V::VisualComplexity => self.visual_complexity,
+            V::FrameDifference => self.frame_difference,
+            _ => return None,
+        };
+        Some(recipe)
+    }
+
+    pub fn recipe_for(self, mode: TimelineVisualization) -> Option<SourceBarcodeRecipe> {
+        Some(self.override_for(mode)?.unwrap_or(self.default))
+    }
+
+    pub fn set_override(&mut self, mode: TimelineVisualization, recipe: Option<SourceBarcodeRecipe>) {
+        use TimelineVisualization as V;
+        let slot = match mode {
+            V::BarcodeAverage => &mut self.average_color,
+            V::BarcodeCompressed => &mut self.compressed_frames,
+            V::DominantColors => &mut self.dominant_colors,
+            V::Luma => &mut self.average_brightness,
+            V::LumaRange => &mut self.brightness_range,
+            V::Saturation => &mut self.saturation,
+            V::VisualComplexity => &mut self.visual_complexity,
+            V::FrameDifference => &mut self.frame_difference,
+            _ => return,
+        };
+        *slot = recipe;
+    }
+
+    pub fn edit_recipe(&mut self, mode: Option<TimelineVisualization>, edit: impl FnOnce(&mut SourceBarcodeRecipe)) {
+        if let Some(mode) = mode {
+            if let Some(mut recipe) = self.recipe_for(mode) {
+                edit(&mut recipe);
+                self.set_override(mode, Some(recipe));
+            }
+        } else {
+            edit(&mut self.default);
+        }
+    }
+}
+
+/// Snapshot of import preferences. Existing automatic generation flags remain
+/// the source of truth until the import pipeline is migrated to this model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportRules {
+    pub representative_thumbnail: bool,
+    pub filmstrip: bool,
+    pub waveform_audio: bool,
+    pub waveform_video: bool,
+    pub barcodes: BarcodeImportRules,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,9 +626,13 @@ pub struct Settings {
     pub timeline_waveform: bool,
     pub waveform_auto_audio: bool,
     pub waveform_auto_video: bool,
+    pub waveform_playback_audio: Option<bool>,
+    pub waveform_playback_video: Option<bool>,
     pub filmstrip_auto_video: bool,
     pub filmstrip_auto_playback: bool,
     pub playlist_thumbnail_auto_video: bool,
+    pub barcode_import_rules: BarcodeImportRules,
+    pub source_barcode_profiles: SourceBarcodeProfiles,
     pub timeline_hover_playhead: bool,
     pub timeline_filmstrip: bool, // legacy setting, used when the new modes are unset
     pub timeline_windowed_visualization: Option<TimelineVisualization>,
@@ -425,6 +656,13 @@ pub struct Settings {
     pub thumbnail_cache_dir: Option<PathBuf>,
     pub thumbnail_cache_days: u32,
     pub thumbnail_cache_mb: u32,
+    pub thumbnail_decoded_ram_mb: u32,
+    pub thumbnail_frequency: ThumbnailFrequency,
+    pub thumbnail_resolution: ThumbnailResolution,
+    #[serde(skip)]
+    pub(crate) collection_thumbnail_overrides: crate::playlist::collections::thumbnail_quality::ThumbnailOverrides,
+    #[serde(skip)]
+    pub(crate) playlist_thumbnail_overrides: crate::playlist::collections::thumbnail_quality::ThumbnailOverrides,
     // Video
     pub hwdec: HwDecode,
     pub deinterlace: Deinterlace,
@@ -531,9 +769,13 @@ impl Default for Settings {
             timeline_waveform: true,
             waveform_auto_audio: true,
             waveform_auto_video: false,
+            waveform_playback_audio: None,
+            waveform_playback_video: None,
             filmstrip_auto_video: false,
             filmstrip_auto_playback: false,
             playlist_thumbnail_auto_video: true,
+            barcode_import_rules: BarcodeImportRules::default(),
+            source_barcode_profiles: SourceBarcodeProfiles::default(),
             timeline_hover_playhead: true,
             timeline_filmstrip: true,
             timeline_windowed_visualization: None,
@@ -557,6 +799,11 @@ impl Default for Settings {
             thumbnail_cache_dir: None,
             thumbnail_cache_days: 90,
             thumbnail_cache_mb: 1024,
+            thumbnail_decoded_ram_mb: 256,
+            thumbnail_frequency: ThumbnailFrequency::default(),
+            thumbnail_resolution: ThumbnailResolution::default(),
+            collection_thumbnail_overrides: Default::default(),
+            playlist_thumbnail_overrides: Default::default(),
             hwdec: HwDecode::Always,
             deinterlace: Deinterlace::Auto,
             scale_quality: ScaleQuality::Good,
@@ -615,6 +862,43 @@ fn sub_lang_prefs(own: &str) -> Vec<String> {
 }
 
 impl Settings {
+    pub fn import_rules(&self) -> ImportRules {
+        ImportRules {
+            representative_thumbnail: self.playlist_thumbnail_auto_video,
+            filmstrip: self.filmstrip_auto_video,
+            waveform_audio: self.waveform_auto_audio,
+            waveform_video: self.waveform_auto_video,
+            barcodes: self.barcode_import_rules,
+        }
+    }
+
+    pub fn waveform_on_playback(&self, video: bool) -> bool {
+        if video {
+            self.waveform_playback_video.unwrap_or(self.waveform_auto_video)
+        } else {
+            self.waveform_playback_audio.unwrap_or(self.waveform_auto_audio)
+        }
+    }
+
+    pub fn set_waveform_on_import(&mut self, video: bool, enabled: bool) {
+        let previous = self.waveform_on_playback(video);
+        if video {
+            self.waveform_playback_video = Some(previous);
+            self.waveform_auto_video = enabled;
+        } else {
+            self.waveform_playback_audio = Some(previous);
+            self.waveform_auto_audio = enabled;
+        }
+    }
+
+    pub fn set_waveform_on_playback(&mut self, video: bool, enabled: bool) {
+        if video {
+            self.waveform_playback_video = Some(enabled);
+        } else {
+            self.waveform_playback_audio = Some(enabled);
+        }
+    }
+
     pub fn playlist_autohide_for(&self, fullscreen: bool) -> bool {
         if fullscreen {
             self.playlist_fullscreen_autohide.unwrap_or(self.playlist_autohide)
@@ -699,7 +983,7 @@ impl Settings {
     pub fn visualization_enabled(&self, fullscreen: bool) -> bool {
         let mode = self.timeline_visualization(fullscreen);
         mode.available(self.timeline_thumbnails, self.timeline_waveform) != TimelineVisualization::None
-            || (mode.uses_video() && self.timeline_waveform && self.waveform_auto_audio)
+            || (mode.uses_video() && self.timeline_waveform && self.waveform_on_playback(false))
     }
 
     pub fn set_timeline_visualization(&mut self, fullscreen: bool, mode: TimelineVisualization) {
@@ -738,6 +1022,37 @@ impl Settings {
             self.timeline_opacity
         })
         .clamp(50, 100)
+    }
+
+    /// Common policy entry point for timeline, generation and browsing.
+    pub fn thumbnail_policy(&self) -> ThumbnailPolicy {
+        self.playlist_thumbnail_overrides.resolve(self.collection_thumbnail_policy())
+    }
+
+    /// Both scopes matter: an explicit active playlist can mask a change
+    /// affecting all other playlists that inherit the collection policy.
+    pub(crate) fn thumbnail_policy_context(&self) -> (ThumbnailPolicy, ThumbnailPolicy) {
+        (self.collection_thumbnail_policy(), self.thumbnail_policy())
+    }
+
+    pub(crate) fn with_thumbnail_policy(&self, policy: ThumbnailPolicy) -> Self {
+        let mut settings = self.clone();
+        settings.playlist_thumbnail_overrides.frequency = Some(policy.frequency);
+        settings.playlist_thumbnail_overrides.resolution = Some(policy.resolution);
+        settings
+    }
+
+    pub fn collection_thumbnail_policy(&self) -> ThumbnailPolicy {
+        self.collection_thumbnail_overrides.resolve(self.global_thumbnail_policy())
+    }
+
+    pub fn global_thumbnail_policy(&self) -> ThumbnailPolicy {
+        ThumbnailPolicy { frequency: self.thumbnail_frequency, resolution: self.thumbnail_resolution }
+    }
+
+    /// Shared target for retained decoded thumbnail sets; not a hard process-wide memory limit.
+    pub fn thumbnail_decoded_ram_bytes(&self) -> u64 {
+        u64::from(self.thumbnail_decoded_ram_mb.clamp(64, 8192)) * 1024 * 1024
     }
 
     pub fn thumbnail_cache_dir(&self) -> PathBuf {
@@ -924,6 +1239,219 @@ impl ResumeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_barcode_profiles_dimensions_and_sampling() {
+        use TimelineVisualization as V;
+        for sampling in SourceBarcodeSampling::ALL {
+            assert!((2..=crate::engine::thumbnails::MAX_THUMBNAILS).contains(&sampling.count()));
+            for width in SourceBarcodeWidth::ALL {
+                for height in SourceBarcodeHeight::ALL {
+                    let recipe = SourceBarcodeRecipe { sampling, width, height };
+                    for mode in BarcodeImportRules::MODES {
+                        let (w, h) = recipe.dimensions(mode).unwrap();
+                        assert!((1..=8192).contains(&w));
+                        assert!((1..=256).contains(&h));
+                        assert_eq!(w, width.pixels());
+                        assert_eq!(
+                            h,
+                            if matches!(mode, V::BarcodeCompressed | V::DominantColors | V::LumaRange) {
+                                height.pixels()
+                            } else {
+                                1
+                            }
+                        );
+                    }
+                    assert_eq!(recipe.dimensions(V::Filmstrip), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn source_barcode_profiles_edit_and_reset_override() {
+        use TimelineVisualization as V;
+        let mut profiles = SourceBarcodeProfiles::default();
+        for mode in BarcodeImportRules::MODES {
+            assert_eq!(profiles.override_for(mode), Some(None));
+            profiles.edit_recipe(Some(mode), |r| r.sampling = SourceBarcodeSampling::Ultra);
+            assert_eq!(profiles.recipe_for(mode).unwrap().sampling, SourceBarcodeSampling::Ultra);
+            assert_eq!(profiles.recipe_for(mode).unwrap().width, profiles.default.width);
+        }
+        profiles.edit_recipe(None, |r| r.width = SourceBarcodeWidth::Wide);
+        for mode in BarcodeImportRules::MODES {
+            assert_eq!(profiles.recipe_for(mode).unwrap().width, SourceBarcodeWidth::Standard);
+            profiles.set_override(mode, None);
+            assert_eq!(profiles.recipe_for(mode), Some(profiles.default));
+        }
+        let before = profiles;
+        profiles.edit_recipe(Some(V::Waveform), |r| r.width = SourceBarcodeWidth::Ultra);
+        assert_eq!(profiles, before);
+        assert_eq!(profiles.override_for(V::Waveform), None);
+    }
+
+    #[test]
+    fn source_barcode_profiles_settings_roundtrip() {
+        use TimelineVisualization as V;
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        let defaults = SourceBarcodeRecipe::default();
+        assert_eq!(settings.source_barcode_profiles.recipe_for(V::BarcodeAverage), Some(defaults));
+        assert_eq!(defaults.sampling.count(), 240);
+        assert_eq!(defaults.dimensions(V::BarcodeAverage), Some((1920, 1)));
+        let custom = SourceBarcodeRecipe {
+            sampling: SourceBarcodeSampling::Ultra,
+            width: SourceBarcodeWidth::Wide,
+            height: SourceBarcodeHeight::High,
+        };
+        settings.source_barcode_profiles.compressed_frames = Some(custom);
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.source_barcode_profiles.recipe_for(V::BarcodeCompressed), Some(custom));
+        assert_eq!(restored.source_barcode_profiles.recipe_for(V::BarcodeAverage), Some(defaults));
+        assert_eq!(restored.source_barcode_profiles.recipe_for(V::Waveform), None);
+        assert_eq!(restored.import_rules().barcodes.enabled_modes().count(), 0);
+    }
+
+    #[test]
+    fn import_rules_preserve_legacy_preferences() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"playlist_thumbnail_auto_video":false,"filmstrip_auto_video":true,"waveform_auto_audio":false,"waveform_auto_video":true}"#,
+        )
+        .unwrap();
+        let rules = settings.import_rules();
+        assert!(!rules.representative_thumbnail);
+        assert!(rules.filmstrip);
+        assert!(!rules.waveform_audio);
+        assert!(rules.waveform_video);
+        assert_eq!(rules.barcodes.enabled_modes().count(), 0);
+        assert_eq!(Settings::default().import_rules().barcodes.enabled_modes().count(), 0);
+    }
+
+    #[test]
+    fn import_rules_waveform_playback_is_independent() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"waveform_auto_audio":false,"waveform_auto_video":true}"#).unwrap();
+        assert!(!settings.waveform_on_playback(false));
+        assert!(settings.waveform_on_playback(true));
+        settings.set_waveform_on_import(false, true);
+        settings.set_waveform_on_import(true, false);
+        assert!(!settings.waveform_on_playback(false));
+        assert!(settings.waveform_on_playback(true));
+        settings.set_waveform_on_playback(false, true);
+        settings.set_waveform_on_playback(true, false);
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(restored.import_rules().waveform_audio);
+        assert!(!restored.import_rules().waveform_video);
+        assert!(restored.waveform_on_playback(false));
+        assert!(!restored.waveform_on_playback(true));
+    }
+
+    #[test]
+    fn import_rules_barcode_modes_are_independent() {
+        for mode in BarcodeImportRules::MODES {
+            let mut rules = BarcodeImportRules::default();
+            rules.set_enabled(mode, true);
+            assert_eq!(rules.enabled_modes().collect::<Vec<_>>(), vec![mode]);
+            rules.set_enabled(TimelineVisualization::Filmstrip, true);
+            assert_eq!(rules.enabled_modes().collect::<Vec<_>>(), vec![mode]);
+            rules.set_enabled(mode, false);
+            assert_eq!(rules.enabled_modes().count(), 0);
+        }
+    }
+
+    #[test]
+    fn import_rules_partial_settings_and_roundtrip() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"barcode_import_rules":{"average_color":true,"frame_difference":true}}"#).unwrap();
+        let rules = settings.import_rules();
+        assert_eq!(
+            rules.barcodes.enabled_modes().collect::<Vec<_>>(),
+            vec![TimelineVisualization::BarcodeAverage, TimelineVisualization::FrameDifference],
+        );
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(rules, restored.import_rules());
+    }
+
+    #[test]
+    fn thumbnail_policy_preserves_standard_specs() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        for (duration, count) in [(60.0, 20), (600.0, 60), (3600.0, 120), (3601.0, 240)] {
+            assert_eq!(
+                settings.thumbnail_policy().spec(2, duration).unwrap(),
+                crate::engine::thumbnails::ThumbnailSpec::standard(2, count),
+            );
+        }
+    }
+
+    #[test]
+    fn thumbnail_policy_global_preferences_roundtrip() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        settings.thumbnail_frequency = ThumbnailFrequency::Ultra;
+        let spec = settings.thumbnail_policy().spec(0, 3601.0).unwrap();
+        assert_eq!((spec.count, spec.width, spec.height), (960, 240, 135));
+        settings.thumbnail_resolution = ThumbnailResolution::Low;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let spec = restored.thumbnail_policy().spec(0, 3601.0).unwrap();
+        assert_eq!((spec.count, spec.width, spec.height), (960, 160, 90));
+    }
+
+    #[test]
+    fn playlist_preview_policy_isolated_from_active_settings() {
+        let mut settings = Settings::default();
+        settings.collection_thumbnail_overrides.frequency = Some(ThumbnailFrequency::High);
+        settings.playlist_thumbnail_overrides.resolution = Some(ThumbnailResolution::Ultra);
+        let other = settings.collection_thumbnail_policy();
+        let preview = settings.with_thumbnail_policy(other);
+        assert_eq!(preview.thumbnail_policy(), other);
+        assert_eq!(settings.thumbnail_policy().resolution, ThumbnailResolution::Ultra);
+        assert_eq!(settings.global_thumbnail_policy(), preview.global_thumbnail_policy());
+    }
+
+    #[test]
+    fn thumbnail_policy_context_detects_masked_parent_changes() {
+        let mut settings = Settings::default();
+        settings.playlist_thumbnail_overrides.frequency = Some(ThumbnailFrequency::Ultra);
+        settings.playlist_thumbnail_overrides.resolution = Some(ThumbnailResolution::Ultra);
+        let before = settings.thumbnail_policy_context();
+        settings.collection_thumbnail_overrides.frequency = Some(ThumbnailFrequency::High);
+        let after = settings.thumbnail_policy_context();
+        assert_eq!(before.1, after.1);
+        assert_ne!(before, after);
+        settings.thumbnail_resolution = ThumbnailResolution::High;
+        let after_global = settings.thumbnail_policy_context();
+        assert_eq!(after.1, after_global.1);
+        assert_ne!(after, after_global);
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.thumbnail_policy(), restored.global_thumbnail_policy());
+        settings.thumbnail_frequency = ThumbnailFrequency::Low;
+        assert_eq!(settings.thumbnail_policy_context(), after_global);
+    }
+
+    #[test]
+    fn collection_thumbnail_quality_does_not_leak_into_global_preferences() {
+        let mut settings = Settings::default();
+        settings.thumbnail_resolution = ThumbnailResolution::High;
+        settings.collection_thumbnail_overrides.frequency = Some(ThumbnailFrequency::Ultra);
+        assert_eq!(settings.thumbnail_policy().frequency, ThumbnailFrequency::Ultra);
+        assert_eq!(settings.thumbnail_policy().resolution, ThumbnailResolution::High);
+        settings.thumbnail_resolution = ThumbnailResolution::Low;
+        assert_eq!(settings.thumbnail_policy().resolution, ThumbnailResolution::Low);
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.thumbnail_policy().frequency, ThumbnailFrequency::Standard);
+        assert_eq!(restored.thumbnail_policy().resolution, ThumbnailResolution::Low);
+    }
+
+    #[test]
+    fn thumbnail_decoded_ram_preferences_roundtrip() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.thumbnail_decoded_ram_bytes(), 256 * 1024 * 1024);
+        settings.thumbnail_decoded_ram_mb = 2048;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.thumbnail_decoded_ram_bytes(), 2 * 1024 * 1024 * 1024);
+        settings.thumbnail_decoded_ram_mb = 0;
+        assert_eq!(settings.thumbnail_decoded_ram_bytes(), 64 * 1024 * 1024);
+        settings.thumbnail_decoded_ram_mb = u32::MAX;
+        assert_eq!(settings.thumbnail_decoded_ram_bytes(), 8 * 1024 * 1024 * 1024);
+    }
 
     #[test]
     fn playlist_entry_playback_preferences_roundtrip() {

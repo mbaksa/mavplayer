@@ -2,7 +2,7 @@
 use super::thumbnails::Preview;
 use crate::engine::{
     MediaSource,
-    thumbnails::{ThumbnailSpec, cache, sample_count},
+    thumbnails::{ThumbnailSpec, cache},
     waveform,
 };
 use crate::playlist::{
@@ -118,7 +118,7 @@ fn load_audio(
     refresh: bool,
 ) -> Option<(Arc<waveform::Peaks>, image::GrayImage, bool)> {
     let stream = entry.audio?;
-    let selection = Selection { path: entry.path.clone(), stream, count: 0, target: 0.0 };
+    let selection = Selection { path: entry.path.clone(), stream, count: 0, width: 240, height: 135, target: 0.0 };
     let mut slot = shared.lock();
     if let Some(id) = playlist {
         if !slot.as_ref().is_some_and(|(dir, old, _)| dir == &entry.directory && *old == id) {
@@ -186,7 +186,7 @@ fn populate_audio(entry: &Entry, playlist: PlaylistId, shared: &SharedPack) {
     let Some(stream) = entry.audio else {
         return;
     };
-    let selection = Selection { path: entry.path.clone(), stream, count: 0, target: 0.0 };
+    let selection = Selection { path: entry.path.clone(), stream, count: 0, width: 240, height: 135, target: 0.0 };
     {
         let mut slot = shared.lock();
         if !slot.as_ref().is_some_and(|(dir, id, _)| dir == &entry.directory && *id == playlist) {
@@ -227,6 +227,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
+        atomic::AtomicBool,
         mpsc::{Receiver, TryRecvError},
     },
     time::{Duration, Instant},
@@ -254,7 +255,7 @@ impl Entry {
         let video = item
             .video_stream
             .zip(item.duration.filter(|d| d.is_finite() && *d > 0.0))
-            .map(|(stream, duration)| ThumbnailSpec { stream, count: sample_count(duration), width: 240, height: 135 });
+            .and_then(|(stream, duration)| settings.thumbnail_policy().spec(stream, duration).ok());
         if video.is_none() && item.audio_stream.is_none() {
             return None;
         }
@@ -272,7 +273,7 @@ impl Entry {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Availability {
-    pub video: bool,
+    pub video: Option<ThumbnailSpec>,
     pub audio: bool,
 }
 type ResultEntry = (Entry, Availability, Option<(Arc<waveform::Peaks>, image::GrayImage, bool)>);
@@ -497,9 +498,11 @@ impl CacheBadges {
                 if std::thread::Builder::new()
                     .name("playlist-cache-status".into())
                     .spawn(move || {
+                        let stop = AtomicBool::new(false);
                         for entry in entries {
-                            let video =
-                                entry.video.is_some_and(|spec| cache::cached(&entry.path, spec, &entry.directory));
+                            let video = entry.video.and_then(|spec| {
+                                cache::compatible_cached_spec(&entry.path, spec, &entry.directory, &stop).ok()
+                            });
                             let peaks = if entry.audio_only {
                                 load_audio(&entry, playlist, &visible_pack, refresh)
                             } else {
@@ -583,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn compatible_cache_badge_preserves_actual_spec_and_rejects_stale_request() {
+        let mut badges = CacheBadges::default();
+        let requested = ThumbnailSpec { stream: 0, count: 240, width: 240, height: 135 };
+        let stored = ThumbnailSpec { count: 480, width: 320, height: 180, ..requested };
+        let mut entry = Entry {
+            id: 1,
+            persistent_id: PlaylistItemId::new(),
+            path: PathBuf::from("video.mp4"),
+            video: Some(requested),
+            audio: None,
+            audio_only: false,
+            directory: PathBuf::from("cache"),
+        };
+        assert!(stored.satisfies(requested));
+        badges.values.insert(entry.id, (entry.clone(), Availability { video: Some(stored), audio: false }));
+        assert_eq!(badges.get(&entry).video, Some(stored));
+        entry.video = Some(ThumbnailSpec { width: 640, height: 360, ..requested });
+        assert_eq!(badges.get(&entry).video, None);
+    }
+
+    #[test]
     fn generation_invalidation_discards_only_affected_media() {
         let mut badges = CacheBadges::default();
         let entry = |id, name: &str| Entry {
@@ -596,7 +620,7 @@ mod tests {
         };
         let a = entry(1, "a.mp3");
         let b = entry(2, "b.mp3");
-        let status = Availability { video: false, audio: true };
+        let status = Availability { video: None, audio: true };
         for entry in [&a, &b] {
             badges.values.insert(entry.id, (entry.clone(), status));
             badges

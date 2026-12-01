@@ -3,6 +3,7 @@
 pub mod actions;
 mod activity;
 mod background_priority;
+mod background_tasks;
 pub mod bar;
 mod barcode;
 mod cache_badges;

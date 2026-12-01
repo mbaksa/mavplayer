@@ -55,6 +55,7 @@ pub fn load_or_generate(
     force: bool,
     stop: &AtomicBool,
     progress: &Progress,
+    checkpoint: &dyn Fn() -> bool,
 ) -> anyhow::Result<Peaks> {
     cancelled(stop)?;
     let key = Key::new(path, stream)?;
@@ -68,7 +69,8 @@ pub fn load_or_generate(
         return Ok(peaks);
     }
     progress.generating.store(true, Ordering::Relaxed);
-    let peaks = generate(path, cfg, stream, stop, progress)?;
+    let peaks = generate(path, cfg, stream, stop, progress, checkpoint)?;
+    anyhow::ensure!(checkpoint(), "waveform generation cancelled");
     cancelled(stop)?;
     anyhow::ensure!(Key::new(path, stream)? == key, "audio source changed during generation");
     match save(&file, &key, &peaks, stop) {
@@ -274,6 +276,7 @@ fn generate(
     stream_index: usize,
     stop: &AtomicBool,
     progress: &Progress,
+    checkpoint: &dyn Fn() -> bool,
 ) -> anyhow::Result<Peaks> {
     let source = MediaSource::File(path.to_owned());
     let ic = super::demux::open_input(&source, cfg, None)?;
@@ -303,6 +306,7 @@ fn generate(
     let mut draining = false;
     loop {
         cancelled(stop)?;
+        anyhow::ensure!(checkpoint(), "waveform generation cancelled");
         let r = unsafe { ff::avcodec_receive_frame(codec.ctx.0, frame.0) };
         if r >= 0 {
             analysis.add(&mut frame, tb, progress)?;
@@ -315,6 +319,7 @@ fn generate(
         anyhow::ensure!(r == av::EAGAIN && !draining, "waveform decode: {}", av::err_str(r));
         loop {
             cancelled(stop)?;
+            anyhow::ensure!(checkpoint(), "waveform generation cancelled");
             packet.unref();
             let r = unsafe { ff::av_read_frame(ic.0, packet.0) };
             if r == ff::AVERROR_EOF {
@@ -334,6 +339,7 @@ fn generate(
     }
     analysis.drain();
     cancelled(stop)?;
+    anyhow::ensure!(checkpoint(), "waveform generation cancelled");
     anyhow::ensure!(analysis.envelope.filled.iter().any(|v| *v), "no audio samples decoded");
     Ok(analysis.envelope.peaks)
 }
@@ -348,6 +354,83 @@ mod tests {
         assert_eq!(e.peaks[0], [0, 0]);
         assert_eq!(e.peaks[BINS / 4], [(-0.8 * 32767.0) as i16, (0.7 * 32767.0) as i16]);
     }
+    // Invoked by the parent test in independent test-binary processes.
+    #[test]
+    fn waveform_cache_concurrent_writer_child() -> anyhow::Result<()> {
+        let Some(root) = std::env::var_os("MAV_TEST_WAVEFORM_CONCURRENT_ROOT") else {
+            return Ok(());
+        };
+        let root = std::path::PathBuf::from(root);
+        let variant: i16 = std::env::var("MAV_TEST_WAVEFORM_CONCURRENT_VARIANT")?.parse()?;
+        let key = Key::new(&root.join("audio.wav"), 0)?;
+        let file = key.file(&root)?;
+        let peaks = vec![[-variant, variant]; BINS];
+        for _ in 0..32 {
+            save(&file, &key, &peaks, &AtomicBool::new(false))?;
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_cache_concurrent_process_replacement() -> anyhow::Result<()> {
+        use std::process::{Command, Stdio};
+        let root = std::env::temp_dir().join(format!("mav-wave-concurrent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let result = (|| -> anyhow::Result<()> {
+            let media = root.join("audio.wav");
+            fs::write(&media, b"audio")?;
+            let key = Key::new(&media, 0)?;
+            let file = key.file(&root)?;
+            save(&file, &key, &vec![[-100, 100]; BINS], &AtomicBool::new(false))?;
+            let executable = std::env::current_exe()?;
+            let spawn = |variant: &str| {
+                Command::new(&executable)
+                    .arg("waveform_cache_concurrent_writer_child")
+                    .env("MAV_TEST_WAVEFORM_CONCURRENT_ROOT", &root)
+                    .env("MAV_TEST_WAVEFORM_CONCURRENT_VARIANT", variant)
+                    .stdout(Stdio::null())
+                    .spawn()
+            };
+            let mut first = spawn("200")?;
+            let mut second = match spawn("300") {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = first.kill();
+                    let _ = first.wait();
+                    return Err(error.into());
+                }
+            };
+            let validate = || -> anyhow::Result<()> {
+                let peaks = load(&file, &key)?;
+                anyhow::ensure!(peaks.len() == BINS, "incomplete waveform cache");
+                let value = peaks[0][1];
+                anyhow::ensure!([100, 200, 300].contains(&value), "unexpected waveform value");
+                anyhow::ensure!(peaks.iter().all(|p| *p == [-value, value]), "mixed waveform records");
+                Ok(())
+            };
+            let reads = (|| -> anyhow::Result<()> {
+                for _ in 0..128 {
+                    validate()?;
+                    std::thread::yield_now();
+                }
+                Ok(())
+            })();
+            // Reap both children even when the reader detects a failure.
+            let first_status = first.wait();
+            let second_status = second.wait();
+            reads?;
+            anyhow::ensure!(first_status?.success(), "first cache writer failed");
+            anyhow::ensure!(second_status?.success(), "second cache writer failed");
+            validate()?;
+            anyhow::ensure!(load(&file, &key)?[0][1] != 100, "cache was not replaced");
+            assert_eq!(fs::read_dir(file.parent().unwrap())?.count(), 1);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
     #[test]
     fn waveform_cache_rejects_changed_media() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -365,6 +448,14 @@ mod tests {
             save(&file, &key, &peaks, &AtomicBool::new(false))?;
             assert_eq!(load(&file, &key)?, peaks);
             assert_eq!(load_cached(&path, 0, &root)?, peaks);
+            let original = fs::read(&file)?;
+            let replacement = vec![[-4321, 1234]; BINS];
+            assert!(save(&file, &key, &replacement, &AtomicBool::new(true)).is_err());
+            assert_eq!(fs::read(&file)?, original);
+            assert_eq!(load(&file, &key)?, peaks);
+            save(&file, &key, &replacement, &AtomicBool::new(false))?;
+            assert_eq!(load(&file, &key)?, replacement);
+            assert_eq!(fs::read_dir(file.parent().unwrap())?.count(), 1);
             fs::write(&path, b"changed audio")?;
             assert!(load(&file, &Key::new(&path, 0)?).is_err());
             assert!(load_cached(&path, 0, &root).is_err());

@@ -363,7 +363,12 @@ mod tests {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
                 .encode_image(&image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])))?;
             let mut writer = Pack::open(&root, playlist)?;
-            writer.append(row.id, Selection { path, stream: 0, count: 20, target: 5. }, 4.9, &jpeg)?;
+            writer.append(
+                row.id,
+                Selection { path, stream: 0, count: 20, width: 240, height: 135, target: 5. },
+                4.9,
+                &jpeg,
+            )?;
             drop(writer);
             let settings = Settings { thumbnail_cache_dir: Some(root.clone()), ..Settings::default() };
             let color = super::super::theme::Theme::dark().accent;

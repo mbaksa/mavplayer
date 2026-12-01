@@ -2,6 +2,7 @@
 use crate::engine::thumbnails::Thumbnail;
 use crate::settings::TimelineVisualization as Mode;
 use image::{Rgba, RgbaImage};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 32;
@@ -172,27 +173,60 @@ fn column(mode: Mode, image: &RgbaImage, previous: Option<&RgbaImage>) -> RgbaIm
     out
 }
 
-pub(super) fn build(mode: Mode, thumbnails: &[Thumbnail], duration: f64) -> RgbaImage {
-    let columns: Vec<_> = thumbnails
-        .iter()
-        .enumerate()
-        .map(|(i, t)| column(mode, &t.image, i.checked_sub(1).map(|p| &thumbnails[p].image)))
-        .collect();
-    let height = columns.first().map_or(1, RgbaImage::height);
+/// Keep only analysis columns and, for frame difference, the previous frame.
+pub(super) fn build_incremental(
+    mode: Mode,
+    samples: impl Iterator<Item = Thumbnail>,
+    duration: f64,
+    stop: &AtomicBool,
+) -> Option<RgbaImage> {
+    build_incremental_checked(mode, samples.map(Ok), duration, stop)
+}
+
+pub(super) fn build_incremental_checked(
+    mode: Mode,
+    samples: impl Iterator<Item = anyhow::Result<Thumbnail>>,
+    duration: f64,
+    stop: &AtomicBool,
+) -> Option<RgbaImage> {
+    let mut columns = Vec::new();
+    let mut previous = None;
+    for sample in samples {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let sample = sample.ok()?;
+        columns.push((sample.time, column(mode, &sample.image, previous.as_ref())));
+        if mode == Mode::FrameDifference {
+            previous = Some(sample.image);
+        }
+    }
+    let height = columns.first().map_or(1, |(_, image)| image.height());
     let mut out = RgbaImage::new(WIDTH, height);
     for x in 0..WIDTH {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
         let time = duration * (f64::from(x) + 0.5) / f64::from(WIDTH);
-        if let Some((index, _)) = thumbnails
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+        if let Some((_, image)) = columns.iter().min_by(|(a, _), (b, _)| (a - time).abs().total_cmp(&(b - time).abs()))
         {
             for y in 0..height {
-                out.put_pixel(x, y, *columns[index].get_pixel(0, y));
+                out.put_pixel(x, y, *image.get_pixel(0, y));
             }
         }
     }
-    out
+    Some(out)
+}
+
+#[cfg(test)]
+fn build(mode: Mode, thumbnails: &[Thumbnail], duration: f64) -> RgbaImage {
+    build_incremental(
+        mode,
+        thumbnails.iter().map(|t| Thumbnail { time: t.time, image: t.image.clone() }),
+        duration,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
 }
 
 /// Scale the display raster without mixing neighboring analysis samples.
@@ -203,6 +237,48 @@ pub(super) fn display_raster(image: &RgbaImage, width: u32, height: u32) -> Rgba
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental_barcode_matches_batch_columns_and_cancels() {
+        let samples = [
+            Thumbnail { time: 0.0, image: RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255])) },
+            Thumbnail { time: 0.2, image: RgbaImage::from_pixel(2, 2, Rgba([90, 50, 20, 255])) },
+            Thumbnail { time: 1.0, image: RgbaImage::from_pixel(2, 2, gray(200)) },
+        ];
+        for mode in [
+            Mode::BarcodeAverage,
+            Mode::BarcodeCompressed,
+            Mode::Luma,
+            Mode::LumaRange,
+            Mode::Saturation,
+            Mode::DominantColors,
+            Mode::VisualComplexity,
+            Mode::FrameDifference,
+        ] {
+            let columns: Vec<_> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, t)| column(mode, &t.image, i.checked_sub(1).map(|p| &samples[p].image)))
+                .collect();
+            let expected = RgbaImage::from_fn(WIDTH, columns[0].height(), |x, y| {
+                let time = (f64::from(x) + 0.5) / f64::from(WIDTH);
+                let (index, _) = samples
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+                    .unwrap();
+                *columns[index].get_pixel(0, y)
+            });
+            assert_eq!(build(mode, &samples, 1.0), expected);
+            let stop = AtomicBool::new(false);
+            let checked = samples.iter().map(|t| Ok(Thumbnail { time: t.time, image: t.image.clone() }));
+            assert_eq!(build_incremental_checked(mode, checked, 1.0, &stop), Some(expected));
+            let broken = std::iter::once(Err(anyhow::anyhow!("bad JPEG")));
+            assert!(build_incremental_checked(mode, broken, 1.0, &stop).is_none());
+        }
+        let stop = AtomicBool::new(true);
+        assert!(build_incremental(Mode::Luma, std::iter::empty(), 1.0, &stop).is_none());
+    }
+
     #[test]
     fn display_raster_preserves_sample_colors() {
         let colors = [Rgba([10, 20, 30, 255]), Rgba([200, 150, 100, 255])];

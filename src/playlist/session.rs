@@ -2,6 +2,8 @@
 //! explicitly saved (or autosaved) snapshot of each workspace.
 
 use super::collections::artwork::PlaylistArtwork;
+use super::collections::thumbnail_quality::ThumbnailOverrides;
+use super::collections::import_rules::ImportOverrides;
 use super::collections::storage::{
     LoadedPlaylist, PlaylistStore, move_items_transaction, move_playlist_transaction, recover_cross_item_move,
     recover_move, recover_playlist_move, sync_directory, write_atomic,
@@ -24,6 +26,8 @@ pub(crate) struct Snapshot {
     pub custom_titles: BTreeMap<usize, String>,
     pub thumbnail_selections: BTreeMap<usize, ThumbnailSelection>,
     pub artwork: Option<PlaylistArtwork>,
+    pub thumbnail_quality: ThumbnailOverrides,
+    pub import_rules: ImportOverrides,
     pub current: Option<usize>,
     pub position: Option<f64>,
 }
@@ -78,6 +82,8 @@ impl Snapshot {
                 .collect(),
             current: manifest.current.and_then(|id| manifest.entries.iter().position(|entry| entry.id == id)),
             artwork: manifest.artwork.clone(),
+            thumbnail_quality: manifest.thumbnail_quality,
+            import_rules: manifest.import_rules,
             position: manifest.position,
         }
     }
@@ -88,6 +94,8 @@ impl Snapshot {
             && self.custom_titles == other.custom_titles
             && self.thumbnail_selections == other.thumbnail_selections
             && self.artwork == other.artwork
+            && self.thumbnail_quality == other.thumbnail_quality
+            && self.import_rules == other.import_rules
     }
 
     fn with_playback_cursor(mut self, previous: &Self) -> Self {
@@ -114,7 +122,7 @@ impl Snapshot {
     fn remove_entries(&mut self, ids: &[PlaylistItemId]) {
         let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
         let current = self.current.and_then(|i| self.ids.get(i)).copied();
-        let mut next = Self { artwork: self.artwork.clone(), ..Self::default() };
+        let mut next = Self { artwork: self.artwork.clone(), thumbnail_quality: self.thumbnail_quality, import_rules: self.import_rules, ..Self::default() };
         for (i, (source, id)) in self.sources.iter().zip(&self.ids).enumerate() {
             if removed.contains(id) {
                 continue;
@@ -164,7 +172,7 @@ impl Snapshot {
             let at = previous.map(|i| i + 1).or(following).unwrap_or(index.min(entries.len()));
             entries.insert(at, saved.entry_at(index));
         }
-        let mut next = Self { artwork: self.artwork.clone(), ..Self::default() };
+        let mut next = Self { artwork: self.artwork.clone(), thumbnail_quality: self.thumbnail_quality, import_rules: self.import_rules, ..Self::default() };
         next.append_entries(&entries);
         next.current = current.and_then(|id| next.ids.iter().position(|candidate| *candidate == id));
         next.position = next.current.and(self.position);
@@ -190,6 +198,8 @@ impl Snapshot {
             || self.custom_titles != saved.custom_titles
             || self.thumbnail_selections != saved.thumbnail_selections
             || self.artwork != saved.artwork
+            || self.thumbnail_quality != saved.thumbnail_quality
+            || self.import_rules != saved.import_rules
             || self.current != saved.current
             || match (self.position, saved.position) {
                 (Some(a), Some(b)) => (a - b).abs() >= 5.0,
@@ -554,6 +564,7 @@ pub(crate) struct Library {
     last_history_edit: u64,
     last_transaction_history_cleanup: Option<std::time::Instant>,
     storage: Option<CollectionStorage>,
+    read_only_quality_origin: Option<(CollectionPaths, CollectionId)>,
     collection_label: String,
     temporary: bool,
     pub keep_session: bool,
@@ -598,6 +609,7 @@ impl Library {
             last_history_edit: 0,
             last_transaction_history_cleanup: None,
             storage: None,
+            read_only_quality_origin: None,
             collection_label: "Temporary collection (memory only)".into(),
             temporary: false,
             keep_session: false,
@@ -843,6 +855,8 @@ impl Library {
                     .collect(),
                 current: manifest.current.and_then(|id| manifest.entries.iter().position(|entry| entry.id == id)),
                 artwork: manifest.artwork.clone(),
+                thumbnail_quality: manifest.thumbnail_quality,
+                import_rules: manifest.import_rules,
                 position: manifest.position,
             };
             slots.push(Slot {
@@ -873,6 +887,7 @@ impl Library {
             deferred_restore_undo: None,
             last_history_edit: 0,
             last_transaction_history_cleanup: None,
+            read_only_quality_origin: read_only.then(|| (paths.clone(), id)),
             storage: lock.map(|lock| CollectionStorage {
                 paths,
                 collection,
@@ -898,7 +913,8 @@ impl Library {
         fs::create_dir_all(dir.parent().ok_or_else(|| io::Error::other("Missing sessions directory"))?)?;
         fs::create_dir(&dir)?;
         let lock = Self::session_lock(&paths, id)?;
-        let playlist = PlaylistManifest::new("Default playlist".into());
+        let mut playlist = PlaylistManifest::new("Default playlist".into());
+        playlist.autosave = false;
         collection.playlist_order.push(playlist.id);
         collection.active_playlist = Some(playlist.id);
         PlaylistStore::new(&paths, id, playlist.id).create(playlist)?;
@@ -1011,9 +1027,10 @@ impl Library {
         let result = (|| -> io::Result<Self> {
             let staged = CollectionPaths::new(&stage);
             for slot in &self.slots {
-                let manifest =
-                    &slot.stored.as_ref().ok_or_else(|| io::Error::other("Missing saved playlist"))?.manifest;
-                PlaylistStore::new(&staged, id, slot.id).create(manifest.clone())?;
+                let mut manifest =
+                    slot.stored.as_ref().ok_or_else(|| io::Error::other("Missing saved playlist"))?.manifest.clone();
+                manifest.autosave = true;
+                PlaylistStore::new(&staged, id, slot.id).create(manifest)?;
             }
             write_atomic(&staged.collection_manifest(id), &serde_json::to_vec_pretty(&collection)?)?;
             sync_directory(&staged.collection_dir(id))?;
@@ -3200,6 +3217,29 @@ impl Library {
         Self::open_selected(&config_dir(), Some(id), false)
     }
 
+    /// Open the destination before dropping any source drafts. Only already
+    /// committed/autosaved state is flushed; the caller must replace the old
+    /// workspace without parking its history after this returns successfully.
+    pub(crate) fn prepare_discard_switch(&mut self, id: CollectionId) -> io::Result<Self> {
+        self.prepare_discard_switch_at(&config_dir(), id)
+    }
+
+    fn prepare_discard_switch_at(&mut self, config: &Path, id: CollectionId) -> io::Result<Self> {
+        self.check_pending_history_edit()?;
+        if self.has_deferred_restore_undo() {
+            return Err(io::Error::other("Undo or Redo is waiting for confirmation from the other collection"));
+        }
+        if self.temporary || !self.writable || self.collection_id().is_none() {
+            return Err(io::Error::other("Cannot discard drafts in this collection"));
+        }
+        if self.collection_id() == Some(id) {
+            return Err(io::Error::other("The destination is already open in this window"));
+        }
+        let next = Self::open_selected(config, Some(id), false)?;
+        self.flush()?;
+        Ok(next)
+    }
+
     /// Do not silently discard unsaved drafts or a recoverable temporary session.
     pub fn can_leave(&self) -> bool {
         if self.temporary {
@@ -3207,16 +3247,57 @@ impl Library {
                 || (self.slots.len() == 1
                     && self.slots[0].name == "Default playlist"
                     && self.slots[0].snapshot().sources.is_empty()
-                    && self.slots[0].snapshot().artwork.is_none());
+                    && self.slots[0].snapshot().artwork.is_none()
+                    && self.slots[0].snapshot().thumbnail_quality.is_inherited()
+                    && self.slots[0].snapshot().import_rules.is_inherited());
         }
-        self.slots.iter().all(|slot| {
-            let draft = slot.snapshot();
-            draft.sources == slot.saved.sources
-                && draft.ids == slot.saved.ids
-                && draft.custom_titles == slot.saved.custom_titles
-                && draft.thumbnail_selections == slot.saved.thumbnail_selections
-                && draft.artwork == slot.saved.artwork
-        })
+        self.unsaved_playlist_ids().is_empty()
+    }
+
+    /// Structural drafts only: playback cursor changes alone do not prevent switching.
+    pub(crate) fn unsaved_playlist_ids(&self) -> Vec<PlaylistId> {
+        self.slots
+            .iter()
+            .filter(|slot| !slot.snapshot().same_contents(&slot.saved))
+            .map(|slot| slot.id)
+            .collect()
+    }
+
+    /// Save one pending workspace without changing Autosave or the active slot.
+    /// Return its Trash receipt so the caller can reconcile the correct history.
+    pub(crate) fn save_switch_draft(
+        &mut self,
+        playlist: PlaylistId,
+    ) -> io::Result<Option<super::collections::trash::TrashRecord>> {
+        self.check_pending_history_edit()?;
+        if self.temporary || !self.writable || self.storage.is_none() {
+            return Err(io::Error::other("Collection drafts are not writable"));
+        }
+        let index = self.playlist_index(playlist).ok_or_else(|| io::Error::other("Playlist no longer exists"))?;
+        if self.slots[index].snapshot().same_contents(&self.slots[index].saved) {
+            return Ok(None);
+        }
+        if index != self.active {
+            return self.save_inactive_workspace(playlist, None);
+        }
+        self.check_move_source(playlist, None)?;
+        self.flush()?;
+        let storage = self.storage.as_ref().unwrap();
+        let slot = &self.slots[index];
+        let store = PlaylistStore::new(&storage.paths, storage.collection.id, playlist);
+        let loaded = slot.stored.as_ref().ok_or_else(|| io::Error::other("Playlist has not been saved"))?;
+        if !loaded.same_disk_version(&store.load()?) {
+            return Err(io::Error::other("Playlist changed on disk; reload before saving"));
+        }
+        let draft = slot.snapshot().clone();
+        self.capture(draft, true, true);
+        match self.flush_with_draft_deletion() {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                self.writable = false;
+                Err(io::Error::other(format!("{err}; reopen the collection before further changes")))
+            }
+        }
     }
 
     pub fn rename_collection(&mut self, config: &Path, name: &str) -> io::Result<()> {
@@ -4830,6 +4911,96 @@ impl Library {
         Ok(())
     }
 
+    /// Set thumbnail quality for a playlist without activating it or committing
+    /// unrelated manual drafts. Saved and working quality stay in sync.
+    pub(crate) fn set_playlist_thumbnail_overrides(&mut self, id: PlaylistId, quality: ThumbnailOverrides) -> io::Result<()> {
+        self.check_pending_history_edit()?;
+        if !self.writable || self.storage.is_none() {
+            return Err(io::Error::other("This playlist is open for viewing only"));
+        }
+        let index = self.playlist_index(id).ok_or_else(|| io::Error::other("Playlist no longer exists"))?;
+        if !self.temporary {
+            self.check_move_source(id, None)?;
+        }
+        if self.slots[index].saved.thumbnail_quality == quality {
+            return Ok(());
+        }
+        self.flush()?;
+        // Inactive quality settings must not overwrite edits made by another window.
+        if index != self.active {
+            let storage = self.storage.as_ref().unwrap();
+            let slot = &self.slots[index];
+            let store = PlaylistStore::new(&storage.paths, storage.collection.id, id);
+            let loaded = slot.stored.as_ref().ok_or_else(|| io::Error::other("Playlist has not been saved"))?;
+            if !loaded.same_disk_version(&store.load()?) {
+                return Err(io::Error::other("Playlist changed on disk; reopen it before changing thumbnail quality"));
+            }
+        }
+        let slot = &mut self.slots[index];
+        let previous = slot.saved.thumbnail_quality.clone();
+        slot.saved.thumbnail_quality = quality;
+        if let Some(draft) = &mut slot.draft {
+            draft.thumbnail_quality = quality;
+        }
+        slot.dirty = true;
+        self.dirty = true;
+        if let Err(err) = self.flush() {
+            self.writable = false;
+            let slot = &mut self.slots[index];
+            slot.saved.thumbnail_quality = previous;
+            if let Some(draft) = &mut slot.draft {
+                draft.thumbnail_quality = previous;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Set import rules for a playlist without activating it or committing
+    /// unrelated manual drafts. Saved and working rules stay in sync.
+    pub(crate) fn set_playlist_import_overrides(&mut self, id: PlaylistId, rules: ImportOverrides) -> io::Result<()> {
+        self.check_pending_history_edit()?;
+        if !self.writable || self.storage.is_none() {
+            return Err(io::Error::other("This playlist is open for viewing only"));
+        }
+        let index = self.playlist_index(id).ok_or_else(|| io::Error::other("Playlist no longer exists"))?;
+        if !self.temporary {
+            self.check_move_source(id, None)?;
+        }
+        if self.slots[index].saved.import_rules == rules {
+            return Ok(());
+        }
+        self.flush()?;
+        // Inactive rules settings must not overwrite edits made by another window.
+        if index != self.active {
+            let storage = self.storage.as_ref().unwrap();
+            let slot = &self.slots[index];
+            let store = PlaylistStore::new(&storage.paths, storage.collection.id, id);
+            let loaded = slot.stored.as_ref().ok_or_else(|| io::Error::other("Playlist has not been saved"))?;
+            if !loaded.same_disk_version(&store.load()?) {
+                return Err(io::Error::other("Playlist changed on disk; reopen it before changing import rules"));
+            }
+        }
+        let slot = &mut self.slots[index];
+        let previous = slot.saved.import_rules.clone();
+        slot.saved.import_rules = rules;
+        if let Some(draft) = &mut slot.draft {
+            draft.import_rules = rules;
+        }
+        slot.dirty = true;
+        self.dirty = true;
+        if let Err(err) = self.flush() {
+            self.writable = false;
+            let slot = &mut self.slots[index];
+            slot.saved.import_rules = previous;
+            if let Some(draft) = &mut slot.draft {
+                draft.import_rules = previous;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn set_autosave(&mut self, enabled: bool) {
         if self.slots[self.active].autosave != enabled {
             self.slots[self.active].autosave = enabled;
@@ -5070,7 +5241,7 @@ impl Library {
     }
 
     pub fn create(&mut self, name: String) {
-        self.slots.push(Slot::new(name, self.writable));
+        self.slots.push(Slot::new(name, self.writable && !self.temporary));
         self.active = self.slots.len() - 1;
         self.dirty = true;
         self.record_membership_edit();
@@ -5200,7 +5371,7 @@ impl Library {
             return false;
         }
         snapshot.normalize();
-        let mut slot = Slot::new(name, true);
+        let mut slot = Slot::new(name, !self.temporary);
         snapshot.ids = snapshot.sources.iter().map(|_| PlaylistItemId::new()).collect();
         slot.saved = snapshot;
         self.slots.push(slot);
@@ -5255,7 +5426,7 @@ impl Library {
         if !original.stored.as_ref().is_some_and(|saved| saved.same_disk_version(&disk)) {
             return Err(io::Error::other("The playlist changed on disk; reopen it before duplicating"));
         }
-        let mut slot = Slot::new(name.to_owned(), activate || original.autosave);
+        let mut slot = Slot::new(name.to_owned(), !self.temporary);
         let mut snapshot = original.snapshot().clone();
         snapshot.normalize();
         snapshot.ids = snapshot.sources.iter().map(|_| PlaylistItemId::new()).collect();
@@ -5266,6 +5437,8 @@ impl Library {
             autosave: slot.autosave,
             revision: 0,
             artwork: snapshot.artwork.clone(),
+            thumbnail_quality: snapshot.thumbnail_quality,
+            import_rules: snapshot.import_rules,
             entries: snapshot
                 .sources
                 .iter()
@@ -5334,6 +5507,8 @@ impl Library {
             || slot.snapshot().custom_titles != slot.saved.custom_titles
             || slot.snapshot().thumbnail_selections != slot.saved.thumbnail_selections
             || slot.snapshot().artwork != slot.saved.artwork
+            || slot.snapshot().thumbnail_quality != slot.saved.thumbnail_quality
+            || slot.snapshot().import_rules != slot.saved.import_rules
         {
             return Err(io::Error::other("Save destination playlist edits before copying"));
         }
@@ -5461,6 +5636,8 @@ impl Library {
                     .collect(),
                 current: m.current.and_then(|id| m.entries.iter().position(|e| e.id == id)),
                 artwork: m.artwork.clone(),
+                thumbnail_quality: m.thumbnail_quality,
+                import_rules: m.import_rules,
                 position: m.position,
             };
             slot.draft = None;
@@ -6648,6 +6825,8 @@ impl Library {
             || snapshot.custom_titles != saved.custom_titles
             || snapshot.thumbnail_selections != saved.thumbnail_selections
             || snapshot.artwork != saved.artwork
+            || snapshot.thumbnail_quality != saved.thumbnail_quality
+            || snapshot.import_rules != saved.import_rules
         {
             return Err(io::Error::other("Save source playlist edits before moving"));
         }
@@ -8252,6 +8431,64 @@ impl Library {
         super::collections::transaction_history::visible(&storage.paths, storage.collection.id)
     }
 
+    // Consumed by the collection properties UI in C.3.2b.
+    #[allow(dead_code)]
+    pub(crate) fn collection_thumbnail_overrides(
+        &self,
+    ) -> io::Result<super::collections::thumbnail_quality::ThumbnailOverrides> {
+        if let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) {
+            return super::collections::thumbnail_quality::load(&storage.paths, storage.collection.id);
+        }
+        if let Some((paths, id)) = &self.read_only_quality_origin {
+            return super::collections::thumbnail_quality::load(paths, *id);
+        }
+        Ok(Default::default())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_collection_thumbnail_overrides(
+        &mut self,
+        overrides: super::collections::thumbnail_quality::ThumbnailOverrides,
+    ) -> io::Result<()> {
+        let storage = self
+            .storage
+            .as_ref()
+            .filter(|_| self.writable && !self.temporary)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Reopen the collection for editing"))?;
+        // Do not silently overwrite malformed settings.
+        super::collections::thumbnail_quality::load(&storage.paths, storage.collection.id)?;
+        super::collections::thumbnail_quality::save(&storage.paths, storage.collection.id, overrides)
+    }
+
+    // Used by the import rules properties UI.
+    #[allow(dead_code)]
+    pub(crate) fn collection_import_overrides(
+        &self,
+    ) -> io::Result<super::collections::import_rules::ImportOverrides> {
+        if let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) {
+            return super::collections::import_rules::load(&storage.paths, storage.collection.id);
+        }
+        if let Some((paths, id)) = &self.read_only_quality_origin {
+            return super::collections::import_rules::load(paths, *id);
+        }
+        Ok(Default::default())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_collection_import_overrides(
+        &mut self,
+        overrides: super::collections::import_rules::ImportOverrides,
+    ) -> io::Result<()> {
+        let storage = self
+            .storage
+            .as_ref()
+            .filter(|_| self.writable && !self.temporary)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Reopen the collection for editing"))?;
+        // Do not silently overwrite malformed settings.
+        super::collections::import_rules::load(&storage.paths, storage.collection.id)?;
+        super::collections::import_rules::save(&storage.paths, storage.collection.id, overrides)
+    }
+
     pub(crate) fn transaction_history_retention_days(&self) -> io::Result<u16> {
         let storage = self
             .storage
@@ -8425,6 +8662,8 @@ impl Library {
                         .collect(),
                     current: manifest.current.and_then(|id| manifest.entries.iter().position(|entry| entry.id == id)),
                     artwork: manifest.artwork.clone(),
+                    thumbnail_quality: manifest.thumbnail_quality,
+                    import_rules: manifest.import_rules,
                     position: manifest.position,
                 };
                 if loaded.externally_edited {
@@ -8496,6 +8735,8 @@ impl Library {
                                 .collect(),
                             current: manifest.current.and_then(|id| manifest.entries.iter().position(|e| e.id == id)),
                             artwork: manifest.artwork.clone(),
+                            thumbnail_quality: manifest.thumbnail_quality,
+                            import_rules: manifest.import_rules,
                             position: manifest.position,
                         };
                         slot.stored = Some(loaded);
@@ -8576,6 +8817,8 @@ impl Library {
             || snapshot.custom_titles != saved.custom_titles
             || snapshot.thumbnail_selections != saved.thumbnail_selections
             || snapshot.artwork != saved.artwork
+            || snapshot.thumbnail_quality != saved.thumbnail_quality
+            || snapshot.import_rules != saved.import_rules
         {
             return Err(io::Error::other("Save the source playlist before moving"));
         }
@@ -8684,6 +8927,8 @@ impl Library {
         let mut manifest = PlaylistManifest::new(name.to_owned());
         manifest.autosave = autosave;
         manifest.artwork = snapshot.artwork.clone();
+        manifest.thumbnail_quality = snapshot.thumbnail_quality;
+        manifest.import_rules = snapshot.import_rules;
         manifest.entries = snapshot
             .sources
             .into_iter()
@@ -9873,6 +10118,8 @@ impl Library {
                 autosave: slot.autosave,
                 revision: slot.stored.as_ref().map_or(0, |loaded| loaded.manifest.revision),
                 artwork: slot.saved.artwork.clone(),
+                thumbnail_quality: slot.saved.thumbnail_quality,
+                import_rules: slot.saved.import_rules,
                 entries,
                 current: slot.saved.current.and_then(|i| slot.saved.ids.get(i).copied()),
                 position: slot.saved.position,
@@ -10172,7 +10419,20 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mavplayer-active-duplicate-history-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
         let original = library.active_playlist_id().unwrap();
-        let source = snapshot("duplicate.mp4", 12.0);
+        let quality = ThumbnailOverrides {
+            frequency: Some(crate::engine::thumbnails::ThumbnailFrequency::High),
+            resolution: Some(crate::engine::thumbnails::ThumbnailResolution::Ultra),
+        };
+        let rules = ImportOverrides {
+            filmstrip: Some(false),
+            waveform_video: Some(true),
+            average_color: Some(true),
+            frame_difference: Some(false),
+            ..Default::default()
+        };
+        let mut source = snapshot("duplicate.mp4", 12.0);
+        source.thumbnail_quality = quality;
+        source.import_rules = rules;
         library.capture(source.clone(), true, true);
         library.flush().unwrap();
         let duplicate = library.duplicate_active_recorded("Copy".into(), source.clone()).unwrap();
@@ -10180,6 +10440,8 @@ mod tests {
         let copy = library.snapshot().clone();
         assert_ne!(source.ids, copy.ids);
         assert_eq!(source.sources, copy.sources);
+        assert_eq!(copy.thumbnail_quality, quality);
+        assert_eq!(copy.import_rules, rules);
         let sequence = library.collection_history_sequence(false);
         assert!(library.collection_replay_removes_active(false));
         let mut draft = copy.clone();
@@ -10487,6 +10749,19 @@ mod tests {
         let failed = library.begin_remote_history_replay(false).unwrap();
         assert!(library.reorder_playlist(active, to).is_err());
         assert!(library.set_playlist_artwork(library.active_playlist_id().unwrap(), None).is_err());
+        let quality = ThumbnailOverrides {
+            frequency: Some(crate::engine::thumbnails::ThumbnailFrequency::High),
+            resolution: Some(crate::engine::thumbnails::ThumbnailResolution::Ultra),
+        };
+        let rules = ImportOverrides {
+            filmstrip: Some(false),
+            waveform_video: Some(true),
+            average_color: Some(true),
+            frame_difference: Some(false),
+            ..Default::default()
+        };
+        assert!(library.set_playlist_thumbnail_overrides(active, quality).is_err());
+        assert!(library.set_playlist_import_overrides(active, rules).is_err());
         let mut moves = MoveProgress::default();
         let mut restores = RestoreProgress::default();
         let live = library.snapshot().clone();
@@ -10592,6 +10867,7 @@ mod tests {
     fn collection_playlist_reorder_preserves_active_and_unsaved_drafts() {
         let root = std::env::temp_dir().join(format!("mavplayer-reorder-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
+        library.set_autosave(false);
         let first = library.active_playlist_id().unwrap();
         library.copy_playlist("Second", false, snapshot("second.mp4", 0.)).unwrap();
         library.copy_playlist("Third", false, snapshot("third.mp4", 0.)).unwrap();
@@ -10820,6 +11096,46 @@ mod tests {
     }
 
     #[test]
+    fn playlist_thumbnail_quality_edit_preserves_inactive_draft() {
+        let root = std::env::temp_dir().join(format!("mavplayer-quality-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        let saved = snapshot("original.mp4", 12.0);
+        lib.capture(saved.clone(), true, true);
+        lib.flush().unwrap();
+        lib.change_autosave(saved.clone(), false).unwrap();
+        let target = lib.active_playlist_id().unwrap();
+        let mut working = saved.clone();
+        working.custom_titles.insert(0, "Unsaved title".into());
+        lib.capture(working.clone(), true, false);
+        lib.create("Other".into());
+        let active = lib.active_playlist_id();
+        let playback = lib.snapshot().clone();
+        let quality = ThumbnailOverrides {
+            resolution: Some(crate::engine::thumbnails::ThumbnailResolution::Ultra),
+            ..Default::default()
+        };
+        lib.set_playlist_thumbnail_overrides(target, quality).unwrap();
+        working.thumbnail_quality = quality;
+        assert_eq!(lib.playlist_browse_snapshot(target), Some(&working));
+        assert_eq!(lib.active_playlist_id(), active);
+        assert_eq!(lib.snapshot(), &playback);
+        let mut disk = Library::open_selected(&root, lib.collection_id(), true).unwrap();
+        let mut committed = saved.clone();
+        committed.thumbnail_quality = quality;
+        assert_eq!(disk.playlist_browse_snapshot(target), Some(&committed));
+        assert!(disk.set_playlist_thumbnail_overrides(target, Default::default()).is_err());
+        drop(disk);
+        lib.set_playlist_thumbnail_overrides(target, Default::default()).unwrap();
+        working.thumbnail_quality = Default::default();
+        assert_eq!(lib.playlist_browse_snapshot(target), Some(&working));
+        drop(lib);
+        let restored = Library::open(&root).unwrap();
+        assert_eq!(restored.playlist_browse_snapshot(target), Some(&saved));
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn playlist_artwork_persists_without_saving_unrelated_draft() {
         let root = std::env::temp_dir().join(format!("mavplayer-artwork-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
@@ -10932,7 +11248,7 @@ mod tests {
         let mut expected = draft.clone();
         expected.ids = copy.ids.clone();
         assert_eq!(copy, expected);
-        assert!(!lib.slots[lib.playlist_index(duplicate).unwrap()].autosave);
+        assert!(lib.slots[lib.playlist_index(duplicate).unwrap()].autosave);
         assert!(lib.trash_records().unwrap().is_empty());
         let sequence = lib.collection_history_sequence(false);
         assert!(sequence.is_some());
@@ -10946,7 +11262,7 @@ mod tests {
             assert_eq!(lib.collection_history_sequence(true), sequence);
             assert_eq!(lib.replay_collection_order(true).unwrap(), Some(duplicate));
             assert_eq!(lib.playlist_browse_snapshot(duplicate), Some(&copy));
-            assert!(!lib.slots[lib.playlist_index(duplicate).unwrap()].autosave);
+            assert!(lib.slots[lib.playlist_index(duplicate).unwrap()].autosave);
         }
         let index = lib.playlist_index(duplicate).unwrap();
         let mut changed = copy.clone();
@@ -10971,12 +11287,14 @@ mod tests {
         let mut library = Library::open(&root).unwrap();
         let mut original = snapshot("source.mp4", 2.0);
         original.artwork = Some(sample_artwork());
+        original.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         library.capture(original.clone(), true, true);
         library.flush().unwrap();
         let mut removed = original.clone();
         removed.remove_entries(&original.ids);
         assert!(removed.sources.is_empty());
         assert_eq!(removed.artwork, original.artwork);
+        assert_eq!(removed.thumbnail_quality, original.thumbnail_quality);
         assert!(library.duplicate("Duplicate".into(), original.clone()));
         assert_ne!(library.snapshot().ids, original.ids);
         assert_eq!(library.snapshot().artwork, original.artwork);
@@ -10984,6 +11302,7 @@ mod tests {
         drop(library);
         let restored = Library::open(&root).unwrap();
         assert_eq!(restored.snapshot().artwork, original.artwork);
+        assert_eq!(restored.snapshot().thumbnail_quality, original.thumbnail_quality);
         drop(restored);
         fs::remove_dir_all(root).unwrap();
     }
@@ -10999,6 +11318,7 @@ mod tests {
         session.capture(first.clone(), false, false);
         session.flush().unwrap();
         session.create("Second".into());
+        assert!(!session.autosave());
         let second = snapshot("second.mp4", 25.0);
         session.capture(second.clone(), false, false);
         session.flush().unwrap();
@@ -11027,6 +11347,7 @@ mod tests {
         let playlist_id = session.slots[0].id;
         session.promote_session(&root, "Saved session").unwrap();
         assert!(!session.is_temporary());
+        assert!(session.autosave());
         assert_eq!(session.snapshot(), &original);
         assert_eq!(session.slots[0].id, playlist_id);
         assert!(Library::list_sessions(&root).unwrap().is_empty());
@@ -11052,6 +11373,40 @@ mod tests {
         let mut recovered = Library::recover_session(&root, id).unwrap();
         assert_eq!(recovered.snapshot(), &original);
         recovered.close_temporary().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_thumbnail_quality_persists_without_changing_membership() {
+        use crate::playlist::collections::thumbnail_quality::ThumbnailOverrides;
+        use crate::engine::thumbnails::ThumbnailFrequency;
+        let root = std::env::temp_dir().join(format!("mavplayer-quality-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let id = library.collection_id().unwrap();
+        let paths = CollectionPaths::new(&root);
+        let manifest = fs::read(paths.collection_manifest(id)).unwrap();
+        assert_eq!(library.collection_thumbnail_overrides().unwrap(), ThumbnailOverrides::default());
+        let overrides = ThumbnailOverrides { frequency: Some(ThumbnailFrequency::Ultra), resolution: None };
+        library.set_collection_thumbnail_overrides(overrides).unwrap();
+        assert_eq!(fs::read(paths.collection_manifest(id)).unwrap(), manifest);
+        let other_id = Library::create_collection(&root, "Other quality").unwrap();
+        let other = Library::open_selected(&root, Some(other_id), false).unwrap();
+        assert_eq!(other.collection_thumbnail_overrides().unwrap(), ThumbnailOverrides::default());
+        drop(other);
+        drop(library);
+        let mut reopened = Library::open_selected(&root, Some(id), false).unwrap();
+        assert_eq!(reopened.collection_thumbnail_overrides().unwrap(), overrides);
+        reopened.set_collection_thumbnail_overrides(ThumbnailOverrides::default()).unwrap();
+        assert_eq!(reopened.collection_thumbnail_overrides().unwrap(), ThumbnailOverrides::default());
+        reopened.set_collection_thumbnail_overrides(overrides).unwrap();
+        drop(reopened);
+        let mut read_only = Library::open_selected(&root, Some(id), true).unwrap();
+        assert_eq!(read_only.collection_thumbnail_overrides().unwrap(), overrides);
+        assert_eq!(
+            read_only.set_collection_thumbnail_overrides(overrides).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(read_only);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -11117,6 +11472,77 @@ mod tests {
         library.capture(draft, true, true);
         library.flush().unwrap();
         assert!(library.can_leave());
+        drop(library);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_switch_discard_only_after_destination_opens() {
+        let root = std::env::temp_dir().join(format!("mavplayer-switch-discard-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let source = library.collection_id().unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.set_autosave(false);
+        library.flush().unwrap();
+        let first_draft = snapshot("first-draft.mp4", 0.0);
+        library.capture(first_draft.clone(), true, false);
+        library.create("Second".into());
+        let second = library.active_playlist_id().unwrap();
+        library.set_autosave(false);
+        library.flush().unwrap();
+        let second_draft = snapshot("second-draft.mp4", 0.0);
+        library.capture(second_draft.clone(), true, false);
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let busy = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert!(library.prepare_discard_switch_at(&root, destination).is_err());
+        assert_eq!(library.playlist_browse_snapshot(first), Some(&first_draft));
+        assert_eq!(library.playlist_browse_snapshot(second), Some(&second_draft));
+        assert!(!library.can_leave());
+        drop(busy);
+        let next = library.prepare_discard_switch_at(&root, destination).unwrap();
+        // Preparation itself must not destroy drafts or park their history.
+        assert_eq!(library.unsaved_playlist_ids(), vec![first, second]);
+        assert!(library.park_collection_history().is_none());
+        drop(library);
+        assert_eq!(next.collection_id(), Some(destination));
+        let library = Library::open_selected(&root, Some(source), false).unwrap();
+        assert!(library.playlist_browse_snapshot(first).unwrap().sources.is_empty());
+        assert!(library.playlist_browse_snapshot(second).unwrap().sources.is_empty());
+        assert!(library.slots.iter().all(|slot| !slot.autosave));
+        drop(library);
+        drop(next);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collection_switch_save_drafts_preserves_autosave_and_active_playlist() {
+        let root = std::env::temp_dir().join(format!("mavplayer-switch-save-{}", uuid::Uuid::new_v4()));
+        let mut library = Library::open(&root).unwrap();
+        let collection = library.collection_id().unwrap();
+        let first = library.active_playlist_id().unwrap();
+        library.set_autosave(false);
+        library.flush().unwrap();
+        let first_draft = snapshot("first-draft.mp4", 0.0);
+        library.capture(first_draft.clone(), true, false);
+        library.create("Second".into());
+        let second = library.active_playlist_id().unwrap();
+        library.set_autosave(false);
+        library.flush().unwrap();
+        let second_draft = snapshot("second-draft.mp4", 0.0);
+        library.capture(second_draft.clone(), true, false);
+        assert_eq!(library.unsaved_playlist_ids(), vec![first, second]);
+        assert!(!library.can_leave());
+        for id in library.unsaved_playlist_ids() {
+            assert!(library.save_switch_draft(id).unwrap().is_none());
+            assert_eq!(library.active_playlist_id(), Some(second));
+        }
+        assert!(library.can_leave());
+        assert!(library.slots.iter().all(|slot| !slot.autosave));
+        drop(library);
+        let library = Library::open_selected(&root, Some(collection), false).unwrap();
+        assert_eq!(library.playlist_browse_snapshot(first), Some(&first_draft));
+        assert_eq!(library.playlist_browse_snapshot(second), Some(&second_draft));
+        assert!(library.slots.iter().all(|slot| !slot.autosave));
         drop(library);
         fs::remove_dir_all(root).unwrap();
     }
@@ -11341,7 +11767,7 @@ mod tests {
         let source = PlaylistId::new();
         let incoming = snapshot("offline-inbox.mp4", 0.0);
         let MediaSource::File(path) = &incoming.sources[0] else { panic!("expected a file") };
-        let selection = Selection { path: path.clone(), stream: 0, count: 20, target: 5.0 };
+        let selection = Selection { path: path.clone(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
         let cache = root.join("cache");
         let mut pack = Pack::open(&cache, source).unwrap();
         pack.append(incoming.ids[0], selection.clone(), 4.0, b"jpeg").unwrap();
@@ -11940,7 +12366,20 @@ mod tests {
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
         source.create("Transfer".into());
-        let original = snapshot("transfer.mp4", 12.5);
+        let quality = ThumbnailOverrides {
+            frequency: Some(crate::engine::thumbnails::ThumbnailFrequency::High),
+            resolution: Some(crate::engine::thumbnails::ThumbnailResolution::Ultra),
+        };
+        let rules = ImportOverrides {
+            filmstrip: Some(false),
+            waveform_video: Some(true),
+            average_color: Some(true),
+            frame_difference: Some(false),
+            ..Default::default()
+        };
+        let mut original = snapshot("transfer.mp4", 12.5);
+        original.thumbnail_quality = quality;
+        original.import_rules = rules;
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
         let id = source.active_playlist_id().unwrap();
@@ -11954,6 +12393,8 @@ mod tests {
         let live = target.snapshot().clone();
         target.poll_moves(&live, &mut progress).unwrap();
         assert_eq!(progress.received, 1);
+        assert_eq!(target.playlist_browse_snapshot(id).unwrap().thumbnail_quality, quality);
+        assert_eq!(target.playlist_browse_snapshot(id).unwrap().import_rules, rules);
         let live = source.snapshot().clone();
         source.poll_moves(&live, &mut progress).unwrap();
         assert_eq!(progress.finished, 1);
@@ -11970,6 +12411,10 @@ mod tests {
             assert_eq!(source.collection_history_sequence(true), sequence);
             source.replay_direct_remote_move_at(&root, true).unwrap();
             assert!(source.playlist_index(id).is_none());
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            assert_eq!(target.playlist_browse_snapshot(id).unwrap().thumbnail_quality, quality);
+            assert_eq!(target.playlist_browse_snapshot(id).unwrap().import_rules, rules);
+            drop(target);
             assert_eq!(source.collection_history_sequence(false), sequence);
         }
         drop(source);
@@ -12134,6 +12579,7 @@ mod tests {
         source.create("Movies".into());
         let mut original = snapshot("movie.mp4", 5.0);
         original.artwork = Some(sample_artwork());
+        original.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
         let id = source.slots[source.active].id;
@@ -12250,6 +12696,7 @@ mod tests {
         original.custom_titles.insert(0, "Custom title".into());
         original.thumbnail_selections.insert(0, ThumbnailSelection::frame(0, 15.0).unwrap());
         original.artwork = Some(sample_artwork());
+        original.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         let (queued_playlist, queued_items) =
             Library::queue_playlist_copy(&root, target_id, "Default playlist", true, original.clone()).unwrap();
         assert_eq!(target.slots.len(), 1);
@@ -12269,6 +12716,7 @@ mod tests {
         assert_eq!(target.snapshot().custom_titles, original.custom_titles);
         assert_eq!(target.snapshot().thumbnail_selections, original.thumbnail_selections);
         assert_eq!(target.snapshot().artwork, original.artwork);
+        assert_eq!(target.snapshot().thumbnail_quality, original.thumbnail_quality);
         assert_ne!(target.snapshot().ids, original.ids);
         drop(target);
         let inbox = CollectionPaths::new(&root).collection_dir(target_id).join("inbox");
@@ -12647,17 +13095,38 @@ mod tests {
     fn remote_playlist_copy_queued_import_undo_redo() {
         let root = std::env::temp_dir().join(format!("mavplayer-copy-queued-auto-{}", uuid::Uuid::new_v4()));
         let mut source = Library::open(&root).unwrap();
+        source.change_autosave(source.snapshot().clone(), false).unwrap();
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        let quality = ThumbnailOverrides {
+            frequency: Some(crate::engine::thumbnails::ThumbnailFrequency::High),
+            resolution: Some(crate::engine::thumbnails::ThumbnailResolution::Ultra),
+        };
+        let rules = ImportOverrides {
+            filmstrip: Some(false),
+            waveform_video: Some(true),
+            average_color: Some(true),
+            frame_difference: Some(false),
+            ..Default::default()
+        };
+        let mut original = snapshot("copy.mp4", 0.);
+        original.thumbnail_quality = quality;
+        original.import_rules = rules;
         let (queued, was_queued) =
-            Library::copy_or_queue_playlist(&root, destination, "Default playlist", false, snapshot("copy.mp4", 0.))
-                .unwrap();
+            Library::copy_or_queue_playlist(&root, destination, "Default playlist", true, original).unwrap();
+        assert_eq!(queued.manifest.thumbnail_quality, quality);
+        assert_eq!(queued.manifest.import_rules, rules);
         assert!(was_queued);
+        assert!(queued.manifest.autosave);
+        assert!(!source.autosave());
         let id = queued.manifest.id;
         assert!(target.playlist_index(id).is_none());
         source.record_remote_copy(&queued).unwrap();
         let sequence = source.collection_history_sequence(false);
         assert_eq!(target.poll_inbox(&mut Vec::new()).unwrap(), 1);
+        assert_eq!(target.playlist_browse_snapshot(id).unwrap().thumbnail_quality, quality);
+        assert_eq!(target.playlist_browse_snapshot(id).unwrap().import_rules, rules);
+        assert!(target.slots[target.playlist_index(id).unwrap()].autosave);
         let mut active = super::super::Playlist::new(crate::settings::RepeatMode::Off, false);
         let mut seen = 0;
         assert!(invalidate_global_redo(&mut seen, &mut active, &mut source, std::iter::empty()));
@@ -12669,6 +13138,11 @@ mod tests {
             assert!(!invalidate_global_redo(&mut seen, &mut active, &mut source, std::iter::empty()));
             assert_eq!(source.collection_history_sequence(!redo), sequence);
             assert_eq!(target.playlist_index(id).is_some(), redo);
+            if redo {
+                assert!(target.slots[target.playlist_index(id).unwrap()].autosave);
+                assert_eq!(target.playlist_browse_snapshot(id).unwrap().thumbnail_quality, quality);
+                assert_eq!(target.playlist_browse_snapshot(id).unwrap().import_rules, rules);
+            }
         }
         drop(target);
         drop(source);
@@ -14116,14 +14590,18 @@ mod tests {
         original.custom_titles.insert(0, "Custom title".into());
         original.thumbnail_selections.insert(0, ThumbnailSelection::frame(0, 15.0).unwrap());
         original.artwork = Some(sample_artwork());
+        original.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
+        source.change_autosave(original.clone(), false).unwrap();
         let original_id = source.slots[0].id;
         let target_id = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(target_id), false).unwrap();
         assert!(Library::open_selected(&root, Some(target_id), false).is_err());
-        let result = target.copy_playlist_with_result(source.name(), source.autosave(), original.clone()).unwrap();
+        let result = target.copy_playlist_with_result(source.name(), true, original.clone()).unwrap();
         assert_eq!(result.destination, target_id);
+        assert!(result.manifest.autosave);
+        assert!(!source.autosave());
         assert_eq!(result.manifest.name, "Default playlist 2");
         assert_eq!(result.manifest.id, target.slots[1].id);
         assert_eq!(&result.manifest, &target.slots[1].stored.as_ref().unwrap().manifest);
@@ -14136,12 +14614,14 @@ mod tests {
         assert_eq!(restored.active, 0);
         assert_eq!(restored.slots[1].id, copied_id);
         assert!(restored.switch(1));
+        assert!(restored.autosave());
         let copied = restored.snapshot();
         assert_ne!(copied.ids, original.ids);
         assert_eq!(copied.sources, original.sources);
         assert_eq!(copied.custom_titles, original.custom_titles);
         assert_eq!(copied.thumbnail_selections, original.thumbnail_selections);
         assert_eq!(copied.artwork, original.artwork);
+        assert_eq!(copied.thumbnail_quality, original.thumbnail_quality);
         assert_eq!(copied.current, original.current);
         assert_eq!(copied.position, original.position);
         drop(restored);
@@ -14209,17 +14689,30 @@ mod tests {
 
     #[test]
     fn move_playlist_between_collections_preserves_ids_and_can_move_back() {
+        use crate::engine::thumbnails::{ThumbnailFrequency as F, ThumbnailPolicy, ThumbnailResolution as R};
+        let global = ThumbnailPolicy { frequency: F::Standard, resolution: R::Low };
         let root = std::env::temp_dir().join(format!("mavplayer-move-playlist-{}", uuid::Uuid::new_v4()));
         let mut source = Library::open(&root).unwrap();
         let source_id = source.collection_id().unwrap();
+        source.set_collection_thumbnail_overrides(ThumbnailOverrides {
+            frequency: Some(F::High),
+            ..Default::default()
+        }).unwrap();
         source.create("Transfer".into());
         let mut original = snapshot("transfer.mp4", 12.5);
         original.artwork = Some(sample_artwork());
+        original.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
+        let source_policy = source.snapshot().thumbnail_quality.resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
+        assert_eq!(source_policy, ThumbnailPolicy { frequency: F::High, resolution: R::Ultra });
         let playlist_id = source.slots[source.active].id;
         let target_id = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(target_id), false).unwrap();
+        target.set_collection_thumbnail_overrides(ThumbnailOverrides {
+            frequency: Some(F::Low),
+            resolution: Some(R::High),
+        }).unwrap();
         let receipt = source.move_playlist_with_result(&mut target, &original).unwrap();
         assert_eq!(receipt.source, source_id);
         assert_eq!(receipt.destination, target_id);
@@ -14240,9 +14733,13 @@ mod tests {
         assert!(target.switch(1));
         assert_eq!(target.slots[1].id, playlist_id);
         assert_eq!(target.snapshot(), &original);
+        let target_policy = target.snapshot().thumbnail_quality.resolve(target.collection_thumbnail_overrides().unwrap().resolve(global));
+        assert_eq!(target_policy, ThumbnailPolicy { frequency: F::Low, resolution: R::Ultra });
         assert_eq!(target.move_playlist_with_result(&mut source, &original).unwrap().after.name, "Transfer");
         assert_eq!(source.slots[1].id, playlist_id);
         assert_eq!(source.slots[1].snapshot(), &original);
+        let returned_policy = source.slots[1].snapshot().thumbnail_quality.resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
+        assert_eq!(returned_policy, source_policy);
         drop(source);
         drop(target);
         fs::remove_dir_all(root).unwrap();
@@ -15715,6 +16212,9 @@ mod tests {
         let record = source.trash_records().unwrap().remove(0);
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        // This scenario requires a draft that is not automatically saved.
+        target.set_autosave(false);
+        target.flush().unwrap();
         let active = target.active_playlist_id();
         let draft = snapshot("unsaved.mp4", 2.0);
         target.capture(draft.clone(), false, false);
@@ -15817,6 +16317,9 @@ mod tests {
         let record = source.trash_records().unwrap().remove(0);
         let destination = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        // This scenario requires a draft that is not automatically saved.
+        target.set_autosave(false);
+        target.flush().unwrap();
         let playlist = target.active_playlist_id().unwrap();
         let saved = snapshot("saved.mp4", 6.0);
         target.capture(saved.clone(), true, true);
@@ -16508,7 +17011,20 @@ mod tests {
         let mut source = Library::open(&root).unwrap();
         source.create("Deleted".into());
         source.flush().unwrap();
+        let quality = ThumbnailOverrides {
+            frequency: Some(crate::engine::thumbnails::ThumbnailFrequency::High),
+            resolution: Some(crate::engine::thumbnails::ThumbnailResolution::Ultra),
+        };
+        let rules = ImportOverrides {
+            filmstrip: Some(false),
+            waveform_video: Some(true),
+            average_color: Some(true),
+            frame_difference: Some(false),
+            ..Default::default()
+        };
         let deleted = source.active_playlist_id().unwrap();
+        source.set_playlist_thumbnail_overrides(deleted, quality).unwrap();
+        source.set_playlist_import_overrides(deleted, rules).unwrap();
         assert!(source.delete_active().unwrap());
         let record = source.trash_records().unwrap().remove(0);
         let destination = Library::create_collection(&root, "Destination").unwrap();
@@ -16549,6 +17065,10 @@ mod tests {
         assert_eq!(promoted.original, record);
         assert_eq!(promoted.destination, destination);
         assert_eq!(promoted.after.id, deleted);
+        assert_eq!(promoted.after.thumbnail_quality, quality);
+        assert_eq!(promoted.after.import_rules, rules);
+        assert_eq!(target.playlist_browse_snapshot(deleted).unwrap().thumbnail_quality, quality);
+        assert_eq!(target.playlist_browse_snapshot(deleted).unwrap().import_rules, rules);
         assert_eq!(target.playlist_index(deleted), Some(promoted.destination_index));
         assert!(source.trash_records().unwrap().is_empty());
         drop(target);
@@ -16560,6 +17080,10 @@ mod tests {
             assert!(target.playlist_index(deleted).is_none());
             drop(target);
             source.replay_remote_restore_at(&root, true).unwrap();
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            assert_eq!(target.playlist_browse_snapshot(deleted).unwrap().thumbnail_quality, quality);
+            assert_eq!(target.playlist_browse_snapshot(deleted).unwrap().import_rules, rules);
+            drop(target);
             assert_eq!(source.collection_history_sequence(false), sequence);
             assert!(source.trash_records().unwrap().is_empty());
         }
@@ -16740,6 +17264,7 @@ mod tests {
         source.create("Deleted".into());
         let mut saved = snapshot("film.mp4", 12.0);
         saved.artwork = Some(sample_artwork());
+        saved.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         source.capture(saved.clone(), true, true);
         source.flush().unwrap();
         let deleted = source.active_playlist_id().unwrap();
@@ -16760,6 +17285,7 @@ mod tests {
         assert!(result.before.is_none());
         assert_eq!(result.after.id, deleted);
         assert_eq!(result.after.name, "Restored");
+        assert_eq!(result.after.thumbnail_quality, saved.thumbnail_quality);
         assert!(source.trash_records().unwrap().is_empty());
         assert!(source.trash_restore_playlist_with_result(&root, record.id, destination, None).is_err());
         let opened = Library::open_selected(&root, Some(destination), false).unwrap();
@@ -17609,6 +18135,30 @@ mod tests {
     }
 
     #[test]
+    fn persistent_playlist_autosave_defaults_and_explicit_disable() {
+        let root = std::env::temp_dir().join(format!("mavplayer-autosave-default-{}", uuid::Uuid::new_v4()));
+        let mut lib = Library::open(&root).unwrap();
+        assert!(lib.autosave());
+        let saved = snapshot("automatic.mp4", 10.0);
+        lib.capture(saved.clone(), true, false);
+        lib.flush().unwrap();
+        assert!(lib.can_leave());
+        lib.change_autosave(saved.clone(), false).unwrap();
+        drop(lib);
+        let mut lib = Library::open(&root).unwrap();
+        assert!(!lib.autosave());
+        assert_eq!(lib.snapshot(), &saved);
+        lib.create_recorded("New playlist".into()).unwrap();
+        assert!(lib.autosave());
+        let id = Library::create_collection(&root, "Other collection").unwrap();
+        let other = Library::open_selected(&root, Some(id), false).unwrap();
+        assert!(other.autosave());
+        drop(other);
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn launch_playlist_does_not_replace_saved_playlist() {
         let root = std::env::temp_dir().join(format!("mavplayer-session-{}", uuid::Uuid::new_v4()));
         let mut lib = Library::open(&root).unwrap();
@@ -17616,6 +18166,7 @@ mod tests {
         lib.capture(saved.clone(), true, true);
         lib.flush().unwrap();
         lib.start_launch_playlist();
+        assert!(!lib.autosave());
         lib.capture(snapshot("launch.mp4", 0.0), true, false);
         lib.flush().unwrap();
         drop(lib);
