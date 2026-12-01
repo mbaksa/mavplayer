@@ -4,8 +4,8 @@
 # Usage (PowerShell, from the repository root):
 #   scripts\package-windows.ps1 [-FfmpegDir C:\path\to\ffmpeg-shared]
 #
-# Without -FfmpegDir (or $env:FFMPEG_DIR) a GPL shared build of FFmpeg 9.0 is
-# downloaded from https://github.com/BtbN/FFmpeg-Builds. Needs: Rust (MSVC),
+# Without -FfmpegDir (or $env:FFMPEG_DIR) a GPL shared build of FFmpeg 9.1 is
+# downloaded from https://github.com/FFmpeg-Builds/FFmpeg-Builds. Needs: Rust (MSVC),
 # LLVM (for bindgen: $env:LIBCLANG_PATH) and, for the installer, Inno Setup 6.
 param([string]$FfmpegDir = $env:FFMPEG_DIR)
 $ErrorActionPreference = "Stop"
@@ -15,18 +15,7 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select
 $dist = Join-Path (Get-Location) "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-if (-not $FfmpegDir) {
-    $name = "ffmpeg-n9.0-latest-win64-gpl-shared-9.0"
-    $FfmpegDir = Join-Path (Get-Location) "ffmpeg-build\$name"
-    if (-not (Test-Path $FfmpegDir)) {
-        New-Item -ItemType Directory -Force -Path "ffmpeg-build" | Out-Null
-        $zip = "ffmpeg-build\$name.zip"
-        Write-Host ">> downloading FFmpeg ($name)"
-        Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $zip
-        Expand-Archive -Path $zip -DestinationPath "ffmpeg-build" -Force
-    }
-}
-$env:FFMPEG_DIR = (Resolve-Path $FfmpegDir).Path
+$env:FFMPEG_DIR = & (Join-Path $PSScriptRoot "prepare-ffmpeg-windows.ps1") -FfmpegDir $FfmpegDir
 Write-Host ">> FFMPEG_DIR = $env:FFMPEG_DIR"
 
 Write-Host ">> building mavplayer $version"
@@ -49,7 +38,7 @@ Run mavplayer.exe. Everything it needs is in this folder; settings are kept in
 MavPlayer is free software under the GNU GPL v3 or later (see LICENSE);
 source: https://github.com/Drogobo/mavplayer. The GPU shaders built into it
 are MIT and LGPL-3.0 licensed (see SHADER-LICENSES.txt). The bundled FFmpeg libraries
-(av*.dll, sw*.dll) are from https://github.com/BtbN/FFmpeg-Builds, also GPL v3;
+(av*.dll, sw*.dll) are from https://github.com/FFmpeg-Builds/FFmpeg-Builds, also GPL v3;
 their source code is available at https://ffmpeg.org.
 "@ | Set-Content -Encoding UTF8 (Join-Path $stage "README-WINDOWS.txt")
 

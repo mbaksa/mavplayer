@@ -52,13 +52,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $name = 'ffmpeg-n9.0-latest-win64-gpl-shared-9.0'
-          $root = Join-Path $PWD 'ffmpeg-build'
-          New-Item -ItemType Directory -Force -Path $root | Out-Null
-          $archive = Join-Path $root "$name.zip"
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $archive
-          Expand-Archive -Path $archive -DestinationPath $root -Force
-          $ffmpeg = (Resolve-Path (Join-Path $root $name)).Path
+          $ffmpeg = & ./scripts/prepare-ffmpeg-windows.ps1
           "FFMPEG_DIR=$ffmpeg" >> $env:GITHUB_ENV
           'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
           (Join-Path $ffmpeg 'bin') >> $env:GITHUB_PATH
