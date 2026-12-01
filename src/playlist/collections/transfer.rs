@@ -2,7 +2,7 @@
 //! steps under their respective exclusive collection locks. Durable receipts
 //! are delivered to the source Outbox to wake its directory watcher.
 
-use super::storage::{LoadedPlaylist, PlaylistStore, render_m3u, sync_directory, write_atomic};
+use super::storage::{LoadedPlaylist, PlaylistStore, create_dir_all_durable, render_m3u, sync_directory, sync_existing_receipt, write_atomic};
 use super::{CollectionId, CollectionPaths, PlaylistItemId, PlaylistManifest};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
@@ -407,6 +407,7 @@ impl MoveRequest {
         if !paths.collection_manifest(self.source).is_file() {
             return Err(conflict("Source collection no longer exists"));
         }
+        sync_existing_receipt(&self.inbox(paths).with_extension("move-done"))?;
         persist(paths.collection_dir(self.source), self.outbox(paths).with_extension("move-ack"), &bytes)?;
         let inbox = self.inbox(paths);
         let intent = inbox.with_extension("move-import");
@@ -932,6 +933,7 @@ impl MoveRequest {
         if !self.has_receipt(paths)? {
             return Ok(false);
         }
+        sync_existing_receipt(&self.inbox(paths).with_extension("move-done"))?;
         let done = outbox.with_extension("source-done");
         match fs::read(&done) {
             Ok(previous) if previous == bytes => return Ok(true),
@@ -1000,6 +1002,7 @@ impl MoveRequest {
         if !self.has_receipt(paths)? {
             return Ok(false);
         }
+        sync_existing_receipt(&self.inbox(paths).with_extension("move-done"))?;
         let done = outbox.with_extension("source-done");
         match fs::read(&done) {
             Ok(previous) if previous == bytes => {
@@ -1254,7 +1257,7 @@ pub(super) fn protect_cache_request(
 // One writer per intent/receipt, enforced by the caller's collection lock.
 fn persist(root: PathBuf, path: PathBuf, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| conflict("Missing transfer directory"))?;
-    fs::create_dir_all(parent)?;
+    create_dir_all_durable(parent)?;
     sync_directory(&root)?;
     match fs::read(&path) {
         Ok(existing) if existing == bytes => sync_directory(parent),

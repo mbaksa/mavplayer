@@ -29,7 +29,13 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(unix)]
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
+    let directory = fs::File::open(path)?;
+    loop {
+        match directory.sync_all() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -37,22 +43,150 @@ pub(crate) fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Windows has no portable directory fsync equivalent. Request write-through
+// when publishing a file instead; this does not cover directory creation or deletion.
+#[cfg(windows)]
+pub(crate) fn rename_durable(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        let name = path.file_name().ok_or_else(|| invalid("Missing transaction filename"))?;
+        let parent = path.parent().ok_or_else(|| invalid("Missing transaction directory"))?;
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        // Canonicalize only the parent, not the file being renamed. This also
+        // supplies the Windows extended-length prefix for long local/UNC paths.
+        let absolute = fs::canonicalize(parent)?.join(name);
+        let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(invalid("Transaction path contains a null character"));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let source = wide_path(source)?;
+    let destination = wide_path(destination)?;
+    // SAFETY: both buffers are null-terminated and remain alive for the call.
+    // Do not allow a cross-volume copy/delete fallback.
+    let result = unsafe {
+        MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    };
+    if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn rename_durable(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+// Recheck existing ancestors as well: a previous creation may have succeeded
+// before its parent synchronization failed (including across process restarts).
+pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+    create_dir_all_durable_with(path, &mut sync_directory)
+}
+
+fn create_dir_all_durable_with(
+    path: &Path,
+    sync: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let exists = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => return Err(invalid("Transaction directory is not a directory")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let Some(parent) = path.parent() else {
+        return if exists { Ok(()) } else { Err(invalid("Missing transaction directory parent")) };
+    };
+    create_dir_all_durable_with(parent, sync)?;
+    if !exists {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    sync(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+}
+
+// A matching existing receipt may have been published before a failed sync.
+// Never acknowledge it to another owner until its directory is durable again.
+pub(crate) fn sync_existing_receipt(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("Missing receipt directory"))?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    create_dir_all_durable(parent)?;
+    sync_directory(parent)
+}
+
+// F_FULLFSYNC asks macOS to flush the storage device's write cache as well.
+// Some filesystems (including network mounts) do not implement this command.
+#[cfg(target_os = "macos")]
+fn sync_transaction_file(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        // SAFETY: the descriptor belongs to a live File; the command ignores arg.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC, 0) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if full_sync_unsupported(&err) {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                log::warn!("Full storage synchronization unavailable ({err}); using fsync on unsupported filesystems");
+            });
+            return file.sync_all();
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn full_sync_unsupported(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::ENOSYS))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_transaction_file(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| invalid("Missing playlist directory"))?;
-    fs::create_dir_all(parent)?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    create_dir_all_durable(parent)?;
     let temp = parent.join(format!(".playlist-{}.tmp", Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temp)?;
-    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    let written = file.write_all(bytes).and_then(|_| sync_transaction_file(&file));
     drop(file);
-    let result = written.and_then(|_| fs::rename(&temp, path)).and_then(|_| sync_directory(parent));
-    if result.is_err() {
+    let published = written.and_then(|_| rename_durable(&temp, path));
+    if let Err(err) = published {
         let _ = fs::remove_file(&temp);
+        return Err(err);
     }
-    result
+    sync_directory(parent).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("File replaced at '{}', but directory synchronization failed: {err}", path.display()),
+        )
+    })
 }
 
 // The M3U representation must never silently omit or split an entry. Relative
@@ -315,8 +449,7 @@ impl PlaylistStore {
         if read_optional(&self.json)?.as_deref() != Some(json) {
             write_atomic(&self.json, json)?;
         }
-        fs::remove_file(&self.pending)?;
-        sync_directory(self.pending.parent().unwrap_or(Path::new(".")))
+        finish_pending_manifest(&self.pending, sync_directory)
     }
 
     /// Roll forward a committed intent after a process crash. Idempotent as
@@ -334,6 +467,20 @@ impl PlaylistStore {
         self.finish(&json, &m3u)?;
         Ok(true)
     }
+}
+
+// Both playlist files and the intent share a directory. Even when recovery
+// finds matching bytes, a previous rename may not have been synchronized.
+fn finish_pending_manifest(pending: &Path, sync: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let parent = pending.parent().unwrap_or(Path::new("."));
+    sync(parent)?;
+    fs::remove_file(pending)?;
+    sync(parent).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("Playlist saved, but synchronization after removing its transaction record failed: {err}"),
+        )
+    })
 }
 
 // A collection-wide intent coordinates both playlist pairs. Exact before/after
@@ -936,6 +1083,71 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transaction_full_sync_fallback_only_for_unsupported_commands() {
+        for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL, libc::ENOSYS] {
+            assert!(full_sync_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::EBADF, libc::EINTR] {
+            assert!(!full_sync_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+    }
+
+    #[test]
+    fn durable_directory_retry_resyncs_existing_ancestors() {
+        let f = Fixture::new();
+        let outer = f.root.join("outer");
+        let inner = outer.join("inner");
+        let mut failed = false;
+        let result = create_dir_all_durable_with(&inner, &mut |parent| {
+            if parent == f.root && outer.is_dir() {
+                failed = true;
+                return Err(io::Error::other("simulated directory sync failure"));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(failed);
+        assert!(outer.is_dir());
+        assert!(!inner.exists());
+        let mut synced = Vec::new();
+        create_dir_all_durable_with(&inner, &mut |parent| {
+            synced.push(parent.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(inner.is_dir());
+        assert!(synced.ends_with(&[f.root.clone(), outer]));
+    }
+
+    #[test]
+    fn atomic_write_creates_nested_directories_and_replaces_file() {
+        let f = Fixture::new();
+        let path = f.root.join("outer").join("inner").join("receipt.json");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        write_atomic(&path, b"replacement").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert!(write_atomic(&path.join("impossible.json"), b"invalid").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn transaction_rename_preserves_unicode_and_existing_destination_on_failure() {
+        let f = Fixture::new();
+        let source = f.root.join("zahtjev-čć.json");
+        let destination = f.root.join("potvrda-žš.json");
+        write_atomic(&source, b"new").unwrap();
+        write_atomic(&destination, b"old").unwrap();
+        rename_durable(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(rename_durable(&source, &destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+    }
+
     #[test]
     fn global_transfer_journals_exclude_new_moves_and_overlapping_recovery() {
         let f = Fixture::new();
@@ -1326,6 +1538,48 @@ mod tests {
         assert!(f.store.recover().unwrap());
         assert!(!f.store.recover().unwrap());
         assert_eq!(f.store.load().unwrap().manifest, next);
+    }
+
+    #[test]
+    fn pending_manifest_sync_failure_preserves_recovery_evidence() {
+        let f = Fixture::new();
+        let mut next = f.store.create(f.manifest.clone()).unwrap().manifest;
+        next.revision += 1;
+        next.entries.swap(0, 1);
+        let json = serde_json::to_vec_pretty(&next).unwrap();
+        write_atomic(&f.store.pending, &json).unwrap();
+        write_atomic(&f.store.m3u, &render_m3u(&next).unwrap()).unwrap();
+        write_atomic(&f.store.json, &json).unwrap();
+
+        let err = finish_pending_manifest(&f.store.pending, |_| Err(io::Error::other("simulated sync failure")))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "simulated sync failure");
+        assert_eq!(fs::read(&f.store.pending).unwrap(), json);
+        assert!(f.store.recover().unwrap());
+        assert!(!f.store.recover().unwrap());
+        assert_eq!(f.store.load().unwrap().manifest, next);
+    }
+
+    #[test]
+    fn pending_manifest_sync_failure_after_cleanup_reports_saved_state() {
+        let f = Fixture::new();
+        let loaded = f.store.create(f.manifest.clone()).unwrap();
+        let json = serde_json::to_vec_pretty(&loaded.manifest).unwrap();
+        write_atomic(&f.store.pending, &json).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = finish_pending_manifest(&f.store.pending, |parent| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                sync_directory(parent)
+            } else {
+                Err(io::Error::other("simulated cleanup sync failure"))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(calls.get(), 2);
+        assert!(err.to_string().contains("Playlist saved"));
+        assert!(!f.store.pending.exists());
+        assert_eq!(f.store.load().unwrap().manifest, loaded.manifest);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! committed: callers must reconcile it with the authoritative live manifest.
 //! All mutation and recovery must hold the original collection's owner lock.
 
-use super::storage::{PlaylistStore, render_m3u, sync_directory, write_atomic};
+use super::storage::{PlaylistStore, create_dir_all_durable, rename_durable, render_m3u, sync_directory, sync_existing_receipt, write_atomic};
 use super::{CollectionId, CollectionPaths, PlaylistId, PlaylistItemId, PlaylistManifest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -440,7 +440,7 @@ impl QueuedRestoreRequest {
         // initial inbox publication was interrupted. The inbox entry protects
         // the destination against removal while the index lock is held.
         let directory = paths.collection_dir(self.destination);
-        fs::create_dir_all(directory.join("inbox"))?;
+        create_dir_all_durable(&directory.join("inbox"))?;
         sync_directory(&directory)?;
         write_request_marker(&self.cancel_path(paths), self)?;
         self.publish(paths)?;
@@ -464,7 +464,7 @@ impl QueuedRestoreRequest {
             Err(err) => return Err(err),
         }
         let directory = paths.collection_dir(self.destination);
-        fs::create_dir_all(directory.join("inbox"))?;
+        create_dir_all_durable(&directory.join("inbox"))?;
         sync_directory(&directory)?;
         write_atomic(&path, &bytes)
     }
@@ -961,7 +961,7 @@ fn publish_queued_ack(paths: &CollectionPaths, receipt: &QueuedRestoreReceipt) -
         if existing != *receipt {
             return Err(io::Error::other("Conflicting restoration confirmations"));
         }
-        return Ok(());
+        return sync_existing_receipt(&queued_ack_path(paths, &receipt.request));
     }
     write_atomic(&queued_ack_path(paths, &receipt.request), &serde_json::to_vec(receipt)?)
 }
@@ -1488,7 +1488,7 @@ impl RestoreCompensationIntent {
         let committed = trash.path(self.original.id, TrashState::Committed);
         if !committed.try_exists()? || trash.read(self.original.id, TrashState::Committed)? != self.original {
             trash.check_cross_restore_reinstatement(&self.original, &self.selected)?;
-            fs::create_dir_all(&trash.root)?;
+            create_dir_all_durable(&trash.root)?;
             sync_directory(trash.root.parent().ok_or_else(|| io::Error::other("Missing trash parent"))?)?;
             write_atomic(&committed, &serde_json::to_vec(&self.original)?)?;
         }
@@ -1952,7 +1952,7 @@ impl TrashStore {
             }
             self.check_cross_restore_reinstatement(original, &result.selected)?;
             request.mark_restore_source_started(&self.paths)?;
-            fs::create_dir_all(&self.root)?;
+            create_dir_all_durable(&self.root)?;
             sync_directory(self.root.parent().ok_or_else(|| io::Error::other("Missing trash parent"))?)?;
             write_atomic(&path, &serde_json::to_vec(original)?)?;
         }
@@ -1977,7 +1977,7 @@ impl TrashStore {
                 ));
             }
         }
-        fs::create_dir_all(&self.root)?;
+        create_dir_all_durable(&self.root)?;
         sync_directory(self.root.parent().ok_or_else(|| io::Error::other("Missing trash parent"))?)?;
         write_atomic(&self.path(record.id, TrashState::Prepared), &serde_json::to_vec(record)?)
     }
@@ -2005,7 +2005,7 @@ impl TrashStore {
             }
         } else {
             self.read(id, TrashState::Prepared)?;
-            fs::rename(pending, committed)?;
+            rename_durable(&pending, &committed)?;
         }
         sync_directory(&self.root)
     }
@@ -2154,7 +2154,7 @@ impl TrashStore {
                 if request.outbox_path(paths) != path {
                     return Err(io::Error::other("Invalid source restoration request path"));
                 }
-                fs::create_dir_all(&self.outbox)?;
+                create_dir_all_durable(&self.outbox)?;
                 sync_directory(&paths.collection_dir(self.collection))?;
                 write_atomic(&path, &serde_json::to_vec(&request)?)?;
                 request

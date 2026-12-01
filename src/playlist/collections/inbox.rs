@@ -1,5 +1,5 @@
 //! Durable, immutable copy requests. Only the collection owner imports them.
-use super::storage::{PlaylistStore, sync_directory, write_atomic};
+use super::storage::{PlaylistStore, create_dir_all_durable, rename_durable, sync_directory, sync_existing_receipt, write_atomic};
 use super::{CollectionId, CollectionManifest, CollectionPaths, PlaylistManifest};
 use std::{fs, io};
 
@@ -8,7 +8,7 @@ pub(crate) fn enqueue(paths: &CollectionPaths, target: CollectionId, manifest: &
     super::storage::render_m3u(manifest)?;
     let root = paths.collection_dir(target);
     let inbox = root.join("inbox");
-    fs::create_dir_all(&inbox)?;
+    create_dir_all_durable(&inbox)?;
     sync_directory(&root)?;
     write_atomic(&inbox.join(format!("{}.json", manifest.id)), &serde_json::to_vec(manifest)?)
 }
@@ -54,7 +54,7 @@ fn persist_copy_result(
     let result = CopyResult::new(destination, manifest.clone());
     let bytes = serde_json::to_vec(&result)?;
     match fs::read(path) {
-        Ok(previous) if previous == bytes => Ok(()),
+        Ok(previous) if previous == bytes => sync_existing_receipt(path),
         Ok(_) => Err(io::Error::other("Copy result conflicts with existing receipt")),
         Err(err) if err.kind() == io::ErrorKind::NotFound => write_atomic(path, &bytes),
         Err(err) => Err(err),
@@ -115,7 +115,7 @@ pub(crate) fn cancel_pending_copy(
         }
         fs::remove_file(&request)?;
     } else {
-        fs::rename(&request, &cancelled)?;
+        rename_durable(&request, &cancelled)?;
     }
     sync_directory(&inbox)?;
     Ok(CopyCancellation::Cancelled)
@@ -201,7 +201,8 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
             if !valid_name || result.manifest != manifest {
                 return Err(io::Error::other("Copy result conflicts with request"));
             }
-            fs::rename(&path, &receipt)?;
+            sync_existing_receipt(&path.with_extension("copy-result"))?;
+            rename_durable(&path, &receipt)?;
             sync_directory(&inbox)?;
             continue;
         }
@@ -243,7 +244,7 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
         // Unlike the original request, this includes the resolved name and revision.
         persist_copy_result(&path.with_extension("copy-result"), collection.id, &manifest)?;
         // Keep a durable receipt, even if the user later deletes the playlist.
-        fs::rename(&path, &receipt)?;
+        rename_durable(&path, &receipt)?;
         sync_directory(&inbox)?;
     }
     Ok(())
@@ -287,7 +288,7 @@ fn persist_item_copy_result(
                 return Err(io::Error::other("Item copy result conflicts with request"));
             }
             // Preserve the original observed positions on retry.
-            return Ok(());
+            return sync_existing_receipt(path);
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
@@ -326,7 +327,7 @@ pub(crate) fn enqueue_items(
     super::storage::render_m3u(&check)?;
     let root = paths.collection_dir(collection);
     let inbox = root.join("inbox");
-    fs::create_dir_all(&inbox)?;
+    create_dir_all_durable(&inbox)?;
     sync_directory(&root)?;
     let request = ItemRequest { version: 1, target, entries };
     let id = uuid::Uuid::new_v4();
@@ -372,7 +373,7 @@ pub(crate) fn cancel_item_copy(
         }
         fs::remove_file(&path)?;
     } else {
-        fs::rename(&path, &cancelled)?;
+        rename_durable(&path, &cancelled)?;
     }
     sync_directory(path.parent().unwrap())?;
     Ok(CopyCancellation::Cancelled)
@@ -483,7 +484,8 @@ pub(crate) fn import_items(
             }
             // Do not consult or modify the current playlist, which may have
             // changed or been deleted since the original successful import.
-            fs::rename(&path, &receipt)?;
+            sync_existing_receipt(&path.with_extension("items-result"))?;
+            rename_durable(&path, &receipt)?;
             sync_directory(&inbox)?;
             // A recovered request is completed even without a new playlist mutation.
             count += 1;
@@ -519,7 +521,7 @@ pub(crate) fn import_items(
         );
         committed(loaded);
         result?;
-        fs::rename(&path, &receipt)?;
+        rename_durable(&path, &receipt)?;
         sync_directory(&inbox)?;
         count += 1;
     }

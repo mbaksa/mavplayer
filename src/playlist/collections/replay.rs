@@ -3,7 +3,7 @@
 //! the actual mutation are separate from message delivery.
 #![allow(dead_code)] // Dispatch is wired in the following subphases.
 
-use super::storage::{sync_directory, write_atomic};
+use super::storage::{create_dir_all_durable, sync_directory, sync_existing_receipt, write_atomic};
 use super::{CollectionId, CollectionPaths, PlaylistId};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,7 +74,7 @@ fn persist(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     if !root.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "Replay collection does not exist"));
     }
-    fs::create_dir_all(parent)?;
+    create_dir_all_durable(parent)?;
     sync_directory(root)?;
     match read_optional(path)? {
         Some(existing) if existing == bytes => sync_directory(parent),
@@ -288,6 +288,7 @@ impl ReplayRequest {
     pub(crate) fn notify_source(&self, paths: &CollectionPaths) -> io::Result<()> {
         self.verify_intent(paths)?;
         let outcome = self.destination_outcome(paths)?.ok_or_else(|| invalid("Missing remote history result"))?;
+        sync_existing_receipt(&self.message_path(paths, true).with_extension("history-result"))?;
         let bytes = serde_json::to_vec(&Receipt { request: self.clone(), outcome })?;
         persist(
             &paths.collection_dir(self.source),
