@@ -3531,10 +3531,15 @@ mod tests {
             other => panic!("{other:?}"),
         };
         #[cfg(unix)]
-        assert_eq!(cd("cdda://3/dev/sr1"), ("/dev/sr1".into(), 3));
+        {
+            assert_eq!(cd("cdda://3/dev/sr1"), ("/dev/sr1".into(), 3));
+            assert_eq!(cd("cdda:///dev/sr1"), ("/dev/sr1".into(), 0));
+        }
         #[cfg(windows)]
-        assert_eq!(cd("cdda://3/D:"), ("D:".into(), 3));
-        assert_eq!(cd("cdda:///dev/sr1"), ("/dev/sr1".into(), 0));
+        {
+            assert_eq!(cd("cdda://3/D:"), ("D:".into(), 3));
+            assert_eq!(cd("cdda:///D:"), ("D:".into(), 0));
+        }
         assert_eq!(cd("cdda://sr0/"), ("/dev/sr0".into(), 0));
         assert_eq!(cd("cdda://sr0/Track%207.wav"), ("/dev/sr0".into(), 7));
         assert_eq!(cd("cdda://2").1, 2);
