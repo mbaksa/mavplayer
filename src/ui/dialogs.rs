@@ -38,6 +38,9 @@ pub enum Dialog {
     DeletePlaylist,
     DeleteInactivePlaylist(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
     RecycleBin,
+    Transactions(bool),
+    ResolveSourceMove(Option<playlist::collections::CollectionId>, uuid::Uuid, bool),
+    ResolveDestinationMove(Option<playlist::collections::CollectionId>, uuid::Uuid, bool),
     OpenDisc,
     JumpTo,
     About,
@@ -95,6 +98,10 @@ impl PlayerView {
         self.modal_scroll.set_offset(gpui::Point::default());
         self.options_scroll.set_offset(gpui::Point::default());
         match d {
+            Dialog::Transactions(_) => {
+                self.refresh_transaction_rows();
+                window.focus(&self.focus);
+            }
             Dialog::RecycleBin => {
                 self.trash_destination = None;
                 self.trash_selection.clear();
@@ -2356,6 +2363,124 @@ impl PlayerView {
         self.modal_impl("Recycle Bin", 760., pane.into_any_element(), Some(footer), true, cx)
     }
 
+    pub(super) fn refresh_transaction_rows(&mut self) {
+        if let Some(Dialog::Transactions(show_history)) = self.dialog {
+            self.transaction_rows = self.collection_transactions_menu(show_history);
+            self.transaction_refresh_at = std::time::Instant::now();
+        }
+    }
+
+    fn transaction_row(&self, row: &M, depth: usize, index: &mut usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        match row {
+            M::Header(label) => div().text_size(px(13.)).text_color(t.text_dim).child(label.clone()).into_any_element(),
+            M::Separator => div().h(px(1.)).bg(t.border).into_any_element(),
+            M::Action { label, enabled, run, .. } => {
+                *index += 1;
+                if *enabled {
+                    let run = run.clone();
+                    self.text_button(
+                        SharedString::from(format!("transaction-action-{}", *index)),
+                        label.clone(),
+                        false,
+                        move |this, _, w, cx| {
+                            run(this, w, cx);
+                            this.refresh_transaction_rows();
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    div().text_color(t.text_disabled).text_size(px(13.)).child(label.clone()).into_any_element()
+                }
+            }
+            M::Submenu { label, items, .. } => {
+                let mut group = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_size(px(14.)).child(label.clone()));
+                if depth > 0 {
+                    group = group.p_2().rounded(px(6.)).border_1().border_color(t.border);
+                }
+                for item in items {
+                    group = group.child(self.transaction_row(item, depth + 1, index, cx));
+                }
+                group.into_any_element()
+            }
+        }
+    }
+
+    fn transactions_dialog(&self, show_history: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let mut list = div().p_4().flex().flex_col().gap_3();
+        let mut index = 0;
+        for row in &self.transaction_rows {
+            list = list.child(self.transaction_row(row, 0, &mut index, cx));
+        }
+        let toolbar = div()
+            .flex()
+            .gap_2()
+            .p_3()
+            .border_b_1()
+            .border_color(t.border)
+            .child(self.text_button(
+                "transactions-active",
+                "Active",
+                !show_history,
+                |this, _, _, cx| {
+                    this.dialog = Some(Dialog::Transactions(false));
+                    this.modal_scroll.set_offset(gpui::Point::default());
+                    this.refresh_transaction_rows();
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(self.text_button(
+                "transactions-all",
+                "Include history",
+                show_history,
+                |this, _, _, cx| {
+                    this.dialog = Some(Dialog::Transactions(true));
+                    this.modal_scroll.set_offset(gpui::Point::default());
+                    this.refresh_transaction_rows();
+                    cx.notify();
+                },
+                cx,
+            ));
+        let body = div().h(px(520.)).min_h_0().flex().flex_col().child(toolbar).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("transactions-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.modal_scroll)
+                        .child(list),
+                )
+                .child(scrollbar("transactions-bar", &self.modal_scroll, t)),
+        );
+        let footer = self
+            .text_button(
+                "transactions-close",
+                "Close",
+                false,
+                |this, _, w, cx| {
+                    this.close_dialog(w, cx);
+                },
+                cx,
+            )
+            .into_any_element();
+        self.modal_impl("Transactions", 680., body.into_any_element(), Some(footer), true, cx)
+    }
+
     pub fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dialog?;
         // Keep text input colours in sync with the theme.
@@ -2368,6 +2493,77 @@ impl PlayerView {
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
             Dialog::MediaInfo => self.media_info_dialog(cx),
             Dialog::RecycleBin => self.recycle_bin_dialog(cx),
+            Dialog::Transactions(show_history) => self.transactions_dialog(show_history, cx),
+            Dialog::ResolveDestinationMove(collection, attempt, show_history) => {
+                let body = div().p_4().flex().flex_col().gap_2()
+                    .child("Keep the received playlist as an independent playlist? The original playlist will not be removed by this move.")
+                    .child("Close the source collection and switch away from the received playlist first. Collection Undo/Redo history may be cleared.")
+                    .into_any_element();
+                let footer = div()
+                    .flex()
+                    .gap_2()
+                    .child(self.text_button(
+                        "resolve-received-cancel",
+                        "Cancel",
+                        false,
+                        move |this, _, w, cx| {
+                            this.show_dialog(Dialog::Transactions(show_history), w, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.text_button(
+                        "resolve-received-confirm",
+                        "Keep received playlist",
+                        true,
+                        move |this, _, w, cx| {
+                            if this.playlist_library.collection_id() == collection {
+                                this.resolve_destination_move(attempt, cx);
+                            } else {
+                                this.osd("The collection has changed. Open Transactions again.", cx);
+                            }
+                            this.show_dialog(Dialog::Transactions(show_history), w, cx);
+                        },
+                        cx,
+                    ))
+                    .into_any_element();
+                self.modal("Resolve move", 500., body, Some(footer), cx)
+            }
+
+            Dialog::ResolveSourceMove(collection, attempt, show_history) => {
+                let body = div().p_4().flex().flex_col().gap_2()
+                    .child("Keep the original playlist and stop this move? If the destination already received the playlist, it will be kept as an independent playlist. Close the destination collection first.")
+                    .child("If the destination is missing, its received playlist may still need separate resolution when it returns. Collection Undo/Redo history may be cleared.")
+                    .into_any_element();
+                let footer = div()
+                    .flex()
+                    .gap_2()
+                    .child(self.text_button(
+                        "resolve-move-cancel",
+                        "Cancel",
+                        false,
+                        move |this, _, w, cx| {
+                            this.show_dialog(Dialog::Transactions(show_history), w, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.text_button(
+                        "resolve-move-confirm",
+                        "Keep original",
+                        true,
+                        move |this, _, w, cx| {
+                            if this.playlist_library.collection_id() == collection {
+                                this.resolve_source_move(attempt, cx);
+                            } else {
+                                this.osd("The collection has changed. Open Transactions again.", cx);
+                            }
+                            this.show_dialog(Dialog::Transactions(show_history), w, cx);
+                        },
+                        cx,
+                    ))
+                    .into_any_element();
+                self.modal("Resolve move", 500., body, Some(footer), cx)
+            }
+
             Dialog::OpenUrl => {
                 let body = div()
                     .p_4()

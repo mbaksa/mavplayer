@@ -365,6 +365,185 @@ pub(crate) fn requests(
     Ok(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayInventoryState {
+    Pending,
+    RecoveryRequired,
+    AwaitingAck,
+    Committed,
+    Rejected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReplayInventoryRow {
+    pub attempt: Uuid,
+    pub source: CollectionId,
+    pub destination: CollectionId,
+    pub playlist: PlaylistId,
+    pub kind: ReplayKind,
+    pub redo: bool,
+    pub state: ReplayInventoryState,
+    pub reason: Option<String>,
+}
+
+/// Read-only accounting of local replay evidence. Counts are per collection
+/// side, not globally unique attempts. Logical file lengths are not allocated
+/// disk blocks. This snapshot must never authorize deletion.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReplayInventory {
+    pub pending: usize,
+    pub recovery_required: usize,
+    pub awaiting_ack: usize,
+    pub committed: usize,
+    pub rejected: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub rows: Vec<ReplayInventoryRow>,
+}
+
+pub(crate) fn inventory(paths: &CollectionPaths, collection: CollectionId) -> io::Result<ReplayInventory> {
+    let mut result = ReplayInventory::default();
+    for inbound in [false, true] {
+        for request in requests(paths, collection, inbound)? {
+            let path = request.message_path(paths, inbound);
+            let extensions: &[&str] = if inbound {
+                &["history-replay", "history-result", "history-started", "history-restore-plan"]
+            } else {
+                &["history-replay", "history-ack", "history-restore-started", "history-restore-ready"]
+            };
+            for extension in extensions {
+                match fs::symlink_metadata(path.with_extension(extension)) {
+                    Ok(metadata) if metadata.is_file() => {
+                        result.files += 1;
+                        result.bytes = result
+                            .bytes
+                            .checked_add(metadata.len())
+                            .ok_or_else(|| invalid("Replay inventory size overflow"))?;
+                    }
+                    Ok(_) => return Err(invalid("Replay evidence is not a regular file")),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && *extension != "history-replay" => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            use ReplayInventoryState as State;
+            let (state, reason) = match request.outcome(paths)? {
+                Some(ReplayOutcome::Committed(_)) => (State::Committed, None),
+                Some(ReplayOutcome::Rejected(reason)) => (State::Rejected, Some(reason)),
+                None => {
+                    // A source intent may legitimately precede inbound publication.
+                    if !inbound && read_optional(&request.message_path(paths, true))?.is_none() {
+                        if request.destination_outcome(paths)?.is_some()
+                            || read_optional(&request.message_path(paths, true).with_extension("history-started"))?
+                                .is_some()
+                        {
+                            return Err(invalid("Replay evidence exists without destination intent"));
+                        }
+                        (State::Pending, None)
+                    } else {
+                        match request.destination_state(paths)? {
+                            ReplayState::Pending => (State::Pending, None),
+                            ReplayState::RecoveryRequired => (State::RecoveryRequired, None),
+                            ReplayState::Committed | ReplayState::Rejected => {
+                                let reason = match request.destination_outcome(paths)? {
+                                    Some(ReplayOutcome::Rejected(reason)) => Some(reason),
+                                    _ => None,
+                                };
+                                (State::AwaitingAck, reason)
+                            }
+                        }
+                    }
+                }
+            };
+            match state {
+                State::Pending => result.pending += 1,
+                State::RecoveryRequired => result.recovery_required += 1,
+                State::AwaitingAck => result.awaiting_ack += 1,
+                State::Committed => result.committed += 1,
+                State::Rejected => result.rejected += 1,
+            }
+            result.rows.push(ReplayInventoryRow {
+                attempt: request.attempt,
+                source: request.source,
+                destination: request.destination,
+                playlist: request.playlist,
+                kind: request.kind,
+                redo: request.redo,
+                state,
+                reason,
+            });
+        }
+    }
+    Ok(result)
+}
+
+// Presentation-only dismissal. Protocol receipts remain authoritative.
+fn dismissal_path(paths: &CollectionPaths, collection: CollectionId, attempt: Uuid) -> PathBuf {
+    paths.collection_dir(collection).join("transaction-history-hidden").join(attempt.to_string())
+}
+
+pub(crate) fn visible_inventory(paths: &CollectionPaths, collection: CollectionId) -> io::Result<ReplayInventory> {
+    let mut summary = inventory(paths, collection)?;
+    let mut rows = Vec::new();
+    for row in summary.rows.drain(..) {
+        if matches!(row.state, ReplayInventoryState::Committed | ReplayInventoryState::Rejected)
+            && read_optional(&dismissal_path(paths, collection, row.attempt))?.as_deref() == Some(b"hidden")
+        {
+            match row.state {
+                ReplayInventoryState::Committed => summary.committed -= 1,
+                ReplayInventoryState::Rejected => summary.rejected -= 1,
+                _ => unreachable!(),
+            }
+        } else {
+            rows.push(row);
+        }
+    }
+    summary.rows = rows;
+    Ok(summary)
+}
+
+pub(crate) fn dismiss_history(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    attempt: Option<Uuid>,
+) -> io::Result<usize> {
+    let summary = visible_inventory(paths, collection)?;
+    let mut count = 0;
+    for row in summary.rows {
+        if attempt.is_some_and(|id| id != row.attempt)
+            || !matches!(row.state, ReplayInventoryState::Committed | ReplayInventoryState::Rejected)
+        {
+            continue;
+        }
+        write_atomic(&dismissal_path(paths, collection, row.attempt), b"hidden")?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Hide only confirmed outcomes old enough on both sides. Retain all evidence.
+pub(super) fn expire_history(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    now: std::time::SystemTime,
+    days: u16,
+) -> io::Result<usize> {
+    use super::transaction_history::{expired, terminal_time};
+    let mut count = 0;
+    for row in visible_inventory(paths, collection)?.rows {
+        if !matches!(row.state, ReplayInventoryState::Committed | ReplayInventoryState::Rejected) {
+            continue;
+        }
+        let ack = paths.collection_dir(row.source).join("outbox").join(format!("{}.history-ack", row.attempt));
+        let result =
+            paths.collection_dir(row.destination).join("inbox").join(format!("{}.history-result", row.attempt));
+        if expired(terminal_time(&[&ack, &result]), now, days) {
+            write_atomic(&dismissal_path(paths, collection, row.attempt), b"hidden")?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Protect the exact trash records needed by unresolved playlist and item copy replays.
 /// The destination owner calls this before destructive trash operations.
 pub(crate) fn protected_copy_deletions(
@@ -435,8 +614,15 @@ pub(crate) fn poll_transport(paths: &CollectionPaths, collection: CollectionId) 
     }
     for request in requests(paths, collection, true)? {
         request.verify_intent(paths)?;
-        if request.destination_outcome(paths)?.is_some() && request.outcome(paths)?.is_none() {
-            request.notify_source(paths)?;
+        if let Some(result) = request.destination_outcome(paths)? {
+            // Both intents were verified above. Reuse this result instead of
+            // outcome(), which would read both intents and the result again.
+            let ack = request.read_receipt(&request.message_path(paths, false).with_extension("history-ack"))?;
+            match ack {
+                Some(ack) if ack == result => {}
+                Some(_) => return Err(invalid("Remote history acknowledgement does not match destination result")),
+                None => request.notify_source(paths)?,
+            }
         }
     }
     Ok(retry)
@@ -450,6 +636,170 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn remote_replay_inventory_is_read_only() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-replay-inventory-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        fs::create_dir_all(paths.collection_dir(source)).unwrap();
+        fs::create_dir_all(paths.collection_dir(destination)).unwrap();
+        let request = ReplayRequest::new(
+            Uuid::new_v4(),
+            42,
+            false,
+            source,
+            destination,
+            PlaylistId::new(),
+            ReplayKind::PlaylistCopy,
+            vec![1],
+        )
+        .unwrap();
+        assert_eq!(inventory(&paths, source).unwrap(), ReplayInventory::default());
+        request.publish(&paths).unwrap();
+        assert_eq!(inventory(&paths, source).unwrap().pending, 1);
+        assert_eq!(inventory(&paths, destination).unwrap().pending, 1);
+        assert!(request.claim_execution(&paths).unwrap());
+        assert_eq!(inventory(&paths, source).unwrap().recovery_required, 1);
+        request.persist_outcome(&paths, ReplayOutcome::Committed(vec![2])).unwrap();
+        assert_eq!(inventory(&paths, destination).unwrap().awaiting_ack, 1);
+        request.notify_source(&paths).unwrap();
+        let source_inventory = inventory(&paths, source).unwrap();
+        assert_eq!(source_inventory.committed, 1);
+        assert_eq!(source_inventory.rows.len(), 1);
+        let row = &source_inventory.rows[0];
+        assert_eq!(row.attempt, request.attempt);
+        assert_eq!(row.source, source);
+        assert_eq!(row.destination, destination);
+        assert_eq!(row.playlist, request.playlist);
+        assert_eq!(row.kind, ReplayKind::PlaylistCopy);
+        assert!(!row.redo);
+        assert_eq!(row.state, ReplayInventoryState::Committed);
+        assert_eq!(row.reason, None);
+        assert_eq!(source_inventory.files, 2);
+        assert_eq!(
+            source_inventory.bytes,
+            fs::metadata(request.message_path(&paths, false)).unwrap().len()
+                + fs::metadata(request.message_path(&paths, false).with_extension("history-ack")).unwrap().len()
+        );
+        let destination_inventory = inventory(&paths, destination).unwrap();
+        assert_eq!(destination_inventory.committed, 1);
+        assert_eq!(destination_inventory.files, 3);
+        assert_eq!(inventory(&paths, source).unwrap(), source_inventory);
+        assert_eq!(inventory(&paths, destination).unwrap(), destination_inventory);
+        fs::write(request.message_path(&paths, false).with_extension("history-ack"), b"invalid").unwrap();
+        assert!(inventory(&paths, source).is_err());
+        assert_eq!(fs::read(request.message_path(&paths, false).with_extension("history-ack")).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn transaction_history_retention_preserves_replay_evidence() {
+        use super::super::transaction_history::expire_history;
+        use std::time::{Duration, SystemTime};
+        let temp = Temp(std::env::temp_dir().join(format!("mav-replay-expiry-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        fs::create_dir_all(paths.collection_dir(source)).unwrap();
+        fs::create_dir_all(paths.collection_dir(destination)).unwrap();
+        let request = ReplayRequest::new(
+            Uuid::new_v4(),
+            42,
+            false,
+            source,
+            destination,
+            PlaylistId::new(),
+            ReplayKind::PlaylistCopy,
+            vec![1],
+        )
+        .unwrap();
+        request.publish(&paths).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(31 * 86_400);
+        assert_eq!(expire_history(&paths, source, later).unwrap(), 0);
+        assert!(request.claim_execution(&paths).unwrap());
+        request.persist_outcome(&paths, ReplayOutcome::Committed(vec![2])).unwrap();
+        assert_eq!(expire_history(&paths, destination, later).unwrap(), 0);
+        request.notify_source(&paths).unwrap();
+        let evidence = inventory(&paths, source).unwrap();
+        assert_eq!(expire_history(&paths, source, later).unwrap(), 1);
+        assert_eq!(expire_history(&paths, source, later).unwrap(), 0);
+        assert_eq!(visible_inventory(&paths, source).unwrap().committed, 0);
+        assert_eq!(visible_inventory(&paths, destination).unwrap().committed, 1);
+        assert_eq!(inventory(&paths, source).unwrap(), evidence);
+        assert_eq!(request.outcome(&paths).unwrap(), Some(ReplayOutcome::Committed(vec![2])));
+    }
+
+    #[test]
+    fn remote_replay_dismiss_history_preserves_evidence() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-replay-dismiss-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        fs::create_dir_all(paths.collection_dir(source)).unwrap();
+        fs::create_dir_all(paths.collection_dir(destination)).unwrap();
+        let request = ReplayRequest::new(
+            Uuid::new_v4(),
+            42,
+            false,
+            source,
+            destination,
+            PlaylistId::new(),
+            ReplayKind::PlaylistCopy,
+            vec![1],
+        )
+        .unwrap();
+        request.publish(&paths).unwrap();
+        assert_eq!(dismiss_history(&paths, source, None).unwrap(), 0);
+        assert!(request.claim_execution(&paths).unwrap());
+        request.persist_outcome(&paths, ReplayOutcome::Committed(vec![2])).unwrap();
+        assert_eq!(dismiss_history(&paths, source, None).unwrap(), 0);
+        request.notify_source(&paths).unwrap();
+        let evidence = inventory(&paths, source).unwrap();
+        assert_eq!(dismiss_history(&paths, source, Some(request.attempt)).unwrap(), 1);
+        assert_eq!(visible_inventory(&paths, source).unwrap().committed, 0);
+        assert_eq!(inventory(&paths, source).unwrap(), evidence);
+        assert_eq!(visible_inventory(&paths, destination).unwrap().committed, 1);
+        assert_eq!(dismiss_history(&paths, source, None).unwrap(), 0);
+        assert_eq!(request.outcome(&paths).unwrap(), Some(ReplayOutcome::Committed(vec![2])));
+    }
+
+    #[test]
+    fn remote_replay_inventory_reports_rejection_reason() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-replay-detail-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        fs::create_dir_all(paths.collection_dir(source)).unwrap();
+        fs::create_dir_all(paths.collection_dir(destination)).unwrap();
+        let request = ReplayRequest::new(
+            Uuid::new_v4(),
+            42,
+            true,
+            source,
+            destination,
+            PlaylistId::new(),
+            ReplayKind::ItemMove,
+            vec![1],
+        )
+        .unwrap();
+        request.publish(&paths).unwrap();
+        request.persist_outcome(&paths, ReplayOutcome::Rejected("Playlist changed".into())).unwrap();
+        for collection in [source, destination] {
+            let summary = inventory(&paths, collection).unwrap();
+            assert_eq!(summary.awaiting_ack, 1);
+            assert_eq!(summary.rows[0].state, ReplayInventoryState::AwaitingAck);
+            assert_eq!(summary.rows[0].reason.as_deref(), Some("Playlist changed"));
+            assert!(summary.rows[0].redo);
+        }
+        request.notify_source(&paths).unwrap();
+        for collection in [source, destination] {
+            let summary = inventory(&paths, collection).unwrap();
+            assert_eq!(summary.rejected, 1);
+            assert_eq!(summary.rows[0].state, ReplayInventoryState::Rejected);
+            assert_eq!(summary.rows[0].reason.as_deref(), Some("Playlist changed"));
         }
     }
 
@@ -484,6 +834,60 @@ mod tests {
         assert_eq!(request.outcome(&paths).unwrap(), Some(outcome));
         assert!(!poll_transport(&paths, source).unwrap());
         assert!(!poll_transport(&paths, destination).unwrap());
+    }
+
+    #[test]
+    fn remote_replay_transport_terminal_poll_checks_both_intents_and_ack() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-replay-terminal-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let source = CollectionId::new();
+        let destination = CollectionId::new();
+        fs::create_dir_all(paths.collection_dir(source)).unwrap();
+        fs::create_dir_all(paths.collection_dir(destination)).unwrap();
+        for outcome in [ReplayOutcome::Committed(vec![2]), ReplayOutcome::Rejected("conflict".into())] {
+            let request = ReplayRequest::new(
+                Uuid::new_v4(),
+                42,
+                false,
+                source,
+                destination,
+                PlaylistId::new(),
+                ReplayKind::PlaylistCopy,
+                vec![1],
+            )
+            .unwrap();
+            request.publish(&paths).unwrap();
+            request.finish(&paths, outcome.clone()).unwrap();
+            let intent_path = request.message_path(&paths, false);
+            let ack_path = intent_path.with_extension("history-ack");
+            let result_path = request.message_path(&paths, true).with_extension("history-result");
+            let intent = fs::read(&intent_path).unwrap();
+            let ack = fs::read(&ack_path).unwrap();
+            let result = fs::read(&result_path).unwrap();
+            for _ in 0..3 {
+                assert!(!poll_transport(&paths, destination).unwrap());
+                assert_eq!(fs::read(&intent_path).unwrap(), intent);
+                assert_eq!(fs::read(&ack_path).unwrap(), ack);
+                assert_eq!(fs::read(&result_path).unwrap(), result);
+            }
+            // Missing acknowledgement still triggers notification.
+            fs::remove_file(&ack_path).unwrap();
+            assert!(!poll_transport(&paths, destination).unwrap());
+            assert_eq!(request.outcome(&paths).unwrap(), Some(outcome));
+            // A well-formed but conflicting outcome must not be overwritten.
+            let conflicting =
+                serde_json::to_vec(&Receipt { request: request.clone(), outcome: ReplayOutcome::Committed(vec![99]) })
+                    .unwrap();
+            fs::write(&ack_path, &conflicting).unwrap();
+            assert!(poll_transport(&paths, destination).is_err());
+            assert_eq!(fs::read(&ack_path).unwrap(), conflicting);
+            fs::write(&ack_path, &ack).unwrap();
+            // Even a completed attempt requires matching intents.
+            fs::write(&intent_path, b"invalid").unwrap();
+            assert!(poll_transport(&paths, destination).is_err());
+            fs::write(&intent_path, &intent).unwrap();
+            assert!(!poll_transport(&paths, destination).unwrap());
+        }
     }
 
     #[test]

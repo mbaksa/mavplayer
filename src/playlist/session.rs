@@ -552,6 +552,7 @@ pub(crate) struct Library {
     pending_copy_publication: Option<super::collections::replay::ReplayRequest>,
     deferred_restore_undo: Option<u64>,
     last_history_edit: u64,
+    last_transaction_history_cleanup: Option<std::time::Instant>,
     storage: Option<CollectionStorage>,
     collection_label: String,
     temporary: bool,
@@ -595,6 +596,7 @@ impl Library {
             pending_copy_publication: None,
             deferred_restore_undo: None,
             last_history_edit: 0,
+            last_transaction_history_cleanup: None,
             storage: None,
             collection_label: "Temporary collection (memory only)".into(),
             temporary: false,
@@ -870,6 +872,7 @@ impl Library {
             pending_copy_publication: None,
             deferred_restore_undo: None,
             last_history_edit: 0,
+            last_transaction_history_cleanup: None,
             storage: lock.map(|lock| CollectionStorage {
                 paths,
                 collection,
@@ -6851,6 +6854,7 @@ impl Library {
     /// A native watcher gates the existing UI tick; only unresolved requests
     /// (or a platform without a native watcher) use the timer fallback.
     pub(crate) fn transfer_wakeup(&mut self, fallback_due: bool) -> bool {
+        self.maintain_transaction_history();
         if !self.writable || self.temporary {
             return false;
         }
@@ -7316,6 +7320,15 @@ impl Library {
         let Some(storage) = self.storage.as_ref() else { return Ok(()) };
         let mut incoming = transfer::requests(&storage.paths, storage.collection.id, true)?;
         let mut outgoing = transfer::requests(&storage.paths, storage.collection.id, false)?;
+        // A source-only resolution cannot certify that a returning destination
+        // has detached its identities. Leave it visible for manual recovery.
+        let mut blocked = Vec::new();
+        for request in &incoming {
+            if request.source_retained(&storage.paths)? {
+                blocked.push(request.id);
+            }
+        }
+        incoming.retain(|request| !blocked.contains(&request.id));
         if reserved {
             for request in &incoming {
                 if !self.is_reserved_history_move(request)
@@ -7743,13 +7756,219 @@ impl Library {
         Ok(())
     }
 
+    /// Initial integration: the source remains open, while the destination
+    /// must be closed. Never replace a playlist identity in another live workspace.
+    pub(crate) fn resolve_keep_both_closed_destination(
+        &mut self,
+        attempt: uuid::Uuid,
+        live: &Snapshot,
+    ) -> io::Result<()> {
+        use super::collections::transfer::MoveRequest;
+        self.check_pending_history_edit()?;
+        if !self.writable || self.temporary || self.dirty || self.has_deferred_restore_undo() {
+            return Err(io::Error::other("Save collection changes and finish pending Undo or Redo first"));
+        }
+        let storage = self.storage.as_ref().ok_or_else(|| io::Error::other("The source collection is unavailable"))?;
+        let paths = storage.paths.clone();
+        let source = storage.collection.id;
+        let request = MoveRequest::source_request(&paths, source, attempt)?
+            .ok_or_else(|| io::Error::other("The original move request is missing"))?;
+        let index = self
+            .playlist_index(request.snapshot.id)
+            .ok_or_else(|| io::Error::other("The original playlist is missing"))?;
+        let slot = &self.slots[index];
+        if slot.dirty
+            || !slot.snapshot().same_contents(&slot.saved)
+            || (index == self.active && !live.same_contents(&slot.saved))
+        {
+            return Err(io::Error::other("Save the original playlist before resolving the move"));
+        }
+        if Self::read_collection(&paths, source)? != storage.collection {
+            return Err(io::Error::other("The source collection changed on disk; reopen it first"));
+        }
+        match fs::symlink_metadata(paths.collection_dir(request.destination)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let already_retained = request.source_retained(&paths)?;
+                request.retain_source_with_missing_destination(&paths)?;
+                if !already_retained {
+                    self.record_membership_edit();
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+            Ok(_) => {}
+        }
+        // Do not open the destination through Library: opening it can process
+        // pending transfers. Keep its owner lock until all disk writes finish.
+        Self::read_collection(&paths, request.destination)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.collection_dir(request.destination).join("collection.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Close the destination collection before resolving the move",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+        let already_resolved = request.manually_resolved(&paths)?;
+        let result = request.commit_keep_both_destination(&paths);
+        // Once committed, the old queued move cannot be replayed as a normal
+        // move. Use the existing conservative collection history boundary.
+        if !already_resolved && request.manually_resolved(&paths)? {
+            self.record_membership_edit();
+        }
+        result
+    }
+
+    pub(crate) fn can_offer_destination_move_resolution(&self, attempt: uuid::Uuid) -> bool {
+        use super::collections::transfer::{self, MoveTarget};
+        let Some(storage) = self.storage.as_ref().filter(|_| self.writable && !self.temporary) else {
+            return false;
+        };
+        transfer::incoming_move_status_requests(&storage.paths, storage.collection.id).is_ok_and(|requests| {
+            requests.iter().any(|request| {
+                request.id == attempt
+                    && request.target == MoveTarget::Collection
+                    && !request.has_history_placement()
+                    && request.has_receipt(&storage.paths).unwrap_or(false)
+                    && self.playlist_index(request.snapshot.id).is_some_and(|index| index != self.active)
+            })
+        })
+    }
+
+    /// Replace only an inactive workspace; never change the decoder's live identity.
+    pub(crate) fn resolve_destination_move(&mut self, attempt: uuid::Uuid) -> io::Result<PlaylistId> {
+        use super::collections::transfer::{self, MoveTarget};
+        self.check_pending_history_edit()?;
+        if !self.writable || self.temporary || self.dirty || self.has_deferred_restore_undo() {
+            return Err(io::Error::other("Save collection changes and finish pending Undo or Redo first"));
+        }
+        let storage =
+            self.storage.as_ref().ok_or_else(|| io::Error::other("The destination collection is unavailable"))?;
+        let paths = storage.paths.clone();
+        let destination = storage.collection.id;
+        let before = storage.collection.clone();
+        let request = transfer::incoming_move_status_requests(&paths, destination)?
+            .into_iter()
+            .find(|request| request.id == attempt)
+            .ok_or_else(|| io::Error::other("The received move is no longer pending"))?;
+        if request.target != MoveTarget::Collection
+            || request.has_history_placement()
+            || !request.has_receipt(&paths)?
+        {
+            return Err(io::Error::other("Only received whole-playlist moves can be resolved here"));
+        }
+        let old = request.snapshot.id;
+        let index = self.playlist_index(old).ok_or_else(|| io::Error::other("The received playlist is missing"))?;
+        let slot = &self.slots[index];
+        if index == self.active || slot.dirty || !slot.snapshot().same_contents(&slot.saved) {
+            return Err(io::Error::other("Switch to another playlist and save changes before resolving the move"));
+        }
+        if Self::read_collection(&paths, destination)? != before {
+            return Err(io::Error::other("The destination collection changed on disk; reopen it first"));
+        }
+        let source_lock = match fs::symlink_metadata(paths.collection_dir(request.source)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+            Ok(_) => {
+                Self::read_collection(&paths, request.source)?;
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(paths.collection_dir(request.source).join("collection.lock"))?;
+                match lock.try_lock() {
+                    Ok(()) => Some(lock),
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Close the source collection before resolving the move",
+                        ));
+                    }
+                    Err(std::fs::TryLockError::Error(err)) => return Err(err),
+                }
+            }
+        };
+        let result = if source_lock.is_some() {
+            request.verify_source_intent(&paths)?;
+            request.check_keep_both_playlists(&paths)?;
+            request.commit_keep_both_destination(&paths)
+        } else {
+            request.keep_destination_with_missing_source(&paths)
+        };
+        // A failed commit may have replaced membership already. Never save
+        // the old workspace after an ambiguous outcome.
+        let refreshed = (|| -> io::Result<()> {
+            result?;
+            let after = Self::read_collection(&paths, destination)?;
+            let new =
+                *after.playlist_order.get(index).ok_or_else(|| io::Error::other("Replacement playlist is missing"))?;
+            let mut expected = before.clone();
+            expected.playlist_order[index] = new;
+            if new == old || after != expected {
+                return Err(io::Error::other("Unexpected collection membership after resolution"));
+            }
+            let loaded = PlaylistStore::new(&paths, destination, new).load()?;
+            if loaded.externally_edited {
+                return Err(io::Error::other("Replacement playlist changed on disk"));
+            }
+            self.slots[index] = Slot {
+                id: new,
+                name: loaded.manifest.name.clone(),
+                autosave: loaded.manifest.autosave,
+                saved: Snapshot::from_manifest(&loaded.manifest),
+                stored: Some(loaded),
+                dirty: false,
+                draft: None,
+                draft_deleted: Vec::new(),
+            };
+            self.storage.as_mut().unwrap().collection = after;
+            self.record_membership_edit();
+            Ok(())
+        })();
+        if let Err(err) = refreshed {
+            self.writable = false;
+            return Err(io::Error::other(format!("{err}; reopen the collection before further changes")));
+        }
+        Ok(old)
+    }
+
+    /// Advisory UI eligibility only; the resolver repeats its safety checks.
+    pub(crate) fn can_offer_source_move_resolution(&self, attempt: uuid::Uuid) -> bool {
+        use super::collections::transfer::{MoveRequest, MoveTarget};
+        let Some(storage) = self.storage.as_ref().filter(|_| self.writable && !self.temporary) else {
+            return false;
+        };
+        let Ok(Some(request)) = MoveRequest::source_request(&storage.paths, storage.collection.id, attempt) else {
+            return false;
+        };
+        request.target == MoveTarget::Collection
+            && !request.has_history_placement()
+            && (request.has_receipt(&storage.paths).unwrap_or(false)
+                || matches!(fs::symlink_metadata(storage.paths.collection_dir(request.destination)),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound))
+    }
+
     /// Inspect pending moves without importing, acknowledging or removing anything.
     pub fn move_pending_summary(&self, inbound: bool) -> io::Result<Vec<(String, String, uuid::Uuid, bool)>> {
         use super::collections::transfer::{self, MoveTarget};
         let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) else { return Ok(Vec::new()) };
         let paths = &storage.paths;
         let mut rows = Vec::new();
-        for request in transfer::requests(paths, storage.collection.id, inbound)? {
+        let requests = if inbound {
+            transfer::incoming_move_status_requests(paths, storage.collection.id)?
+        } else {
+            transfer::requests(paths, storage.collection.id, false)?
+        };
+        for request in requests {
             let other = if inbound { request.source } else { request.destination };
             let other_name =
                 Self::read_collection(paths, other).map(|c| c.name).unwrap_or_else(|_| "Unavailable collection".into());
@@ -7764,6 +7983,16 @@ impl Library {
                     request.snapshot.name
                 ),
             };
+            if request.source_retained(paths)? {
+                rows.push((
+                    label,
+                    "The original playlist was retained manually. This received playlist still needs resolution."
+                        .into(),
+                    request.id,
+                    false,
+                ));
+                continue;
+            }
             let receipt = match request.has_receipt(paths) {
                 Ok(receipt) => receipt,
                 Err(err) => {
@@ -7791,7 +8020,13 @@ impl Library {
                 "Waiting for collection changes to be saved"
             } else if inbound {
                 if receipt {
-                    "Items saved; waiting to notify the source collection"
+                    if !paths.collection_manifest(request.source).is_file() {
+                        "Items saved, but the source collection is unavailable. Recovery required; keep both transaction records."
+                    } else if request.verify_source_intent(paths).is_err() {
+                        "Items saved, but the original move request is missing or invalid. Recovery required."
+                    } else {
+                        "Items saved; open the source collection and check its pending moves to finish removal of the originals."
+                    }
                 } else if request.target == MoveTarget::Collection
                     && self.slots.iter().any(|slot| {
                         slot.id != request.snapshot.id && slot.name.eq_ignore_ascii_case(&request.snapshot.name)
@@ -7821,8 +8056,17 @@ impl Library {
                     stored.manifest == request.snapshot
                         || request.expected_source_after_items().is_ok_and(|after| stored.manifest == after)
                 }) {
-                    "The original playlist changed after the move was requested; it has been kept"
-                } else if index == self.active && request.target == MoveTarget::Collection {
+                    if request.check_keep_both_playlists(paths).is_ok() {
+                        "The original playlist changed after the move was requested; both saved playlists still exist"
+                    } else {
+                        "The original playlist changed after the move was requested; it has been kept"
+                    }
+                } else if request.target == MoveTarget::Collection && self.slots.len() <= 1 {
+                    "Create another playlist in this collection and switch to it to finish moving this playlist"
+                } else if index == self.active
+                    && request.target == MoveTarget::Collection
+                    && !request.has_history_placement()
+                {
                     "The destination saved the playlist; switch to another playlist to finish moving it"
                 } else if index == self.active
                     && slot
@@ -7838,7 +8082,27 @@ impl Library {
             } else {
                 "The destination saved the move; waiting to verify source removal"
             };
-            rows.push((label, status.into(), request.id, can_cancel));
+            let status = if inbound
+                && receipt
+                && !rejected
+                && request.target == MoveTarget::Collection
+                && !request.has_history_placement()
+                && request.verify_source_intent(paths).is_ok()
+            {
+                match Self::read_collection(paths, request.source) {
+                    Ok(source) if source.active_playlist == Some(request.snapshot.id) => {
+                        if source.playlist_order.len() <= 1 {
+                            format!("Create another playlist in '{}' and switch to it to finish the move", source.name)
+                        } else {
+                            format!("Waiting for you to switch to another playlist in '{}'", source.name)
+                        }
+                    }
+                    _ => status.into(),
+                }
+            } else {
+                status.into()
+            };
+            rows.push((label, status, request.id, can_cancel));
         }
         Ok(rows)
     }
@@ -7959,6 +8223,97 @@ impl Library {
             return Ok(false);
         };
         if inbound { request.reject(&storage.paths) } else { request.request_cancel(&storage.paths) }
+    }
+
+    /// Read-only snapshot for the Transactions menu, never part of periodic polling.
+    pub(crate) fn replay_inventory(&self) -> io::Result<super::collections::replay::ReplayInventory> {
+        let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) else {
+            return Ok(super::collections::replay::ReplayInventory::default());
+        };
+        super::collections::replay::inventory(&storage.paths, storage.collection.id)
+    }
+
+    pub(crate) fn visible_replay_inventory(&self) -> io::Result<super::collections::replay::ReplayInventory> {
+        let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) else {
+            return Ok(super::collections::replay::ReplayInventory::default());
+        };
+        super::collections::replay::visible_inventory(&storage.paths, storage.collection.id)
+    }
+
+    pub(crate) fn transfer_history(&self) -> io::Result<Vec<super::collections::transaction_history::HistoryRow>> {
+        let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) else { return Ok(Vec::new()) };
+        super::collections::transaction_history::visible(&storage.paths, storage.collection.id)
+    }
+
+    pub(crate) fn transaction_history_retention_days(&self) -> io::Result<u16> {
+        let storage = self
+            .storage
+            .as_ref()
+            .filter(|_| !self.temporary)
+            .ok_or_else(|| io::Error::other("No persistent collection"))?;
+        super::collections::transaction_history::retention_days(&storage.paths, storage.collection.id)
+    }
+
+    pub(crate) fn set_transaction_history_retention_days(&mut self, days: u16) -> io::Result<()> {
+        let storage = self
+            .storage
+            .as_ref()
+            .filter(|_| self.writable && !self.temporary)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Reopen the collection for editing"))?;
+        super::collections::transaction_history::set_retention_days(&storage.paths, storage.collection.id, days)?;
+        self.last_transaction_history_cleanup = None;
+        Ok(())
+    }
+
+    fn maintain_transaction_history(&mut self) {
+        if !self.writable
+            || self.temporary
+            || self
+                .last_transaction_history_cleanup
+                .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(86_400))
+        {
+            return;
+        }
+        let Some(storage) = self.storage.as_ref() else { return };
+        // Throttle even failed scans; never repeat filesystem scans on every UI tick.
+        self.last_transaction_history_cleanup = Some(std::time::Instant::now());
+        if let Err(err) = super::collections::transaction_history::expire_history(
+            &storage.paths,
+            storage.collection.id,
+            std::time::SystemTime::now(),
+        ) {
+            log::warn!("Could not expire transaction history: {err}");
+        }
+    }
+
+    pub(crate) fn dismiss_transfer_history(&self, key: Option<&str>) -> io::Result<usize> {
+        let storage = self
+            .storage
+            .as_ref()
+            .filter(|_| self.writable && !self.temporary)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Reopen the collection for editing"))?;
+        super::collections::transaction_history::dismiss(&storage.paths, storage.collection.id, key)
+    }
+
+    pub(crate) fn dismiss_replay_history(&self, attempt: Option<uuid::Uuid>) -> io::Result<usize> {
+        let storage = self
+            .storage
+            .as_ref()
+            .filter(|_| self.writable && !self.temporary)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Reopen the collection for editing"))?;
+        super::collections::replay::dismiss_history(&storage.paths, storage.collection.id, attempt)
+    }
+
+    pub(crate) fn replay_collection_name(&self, id: CollectionId) -> String {
+        if let Some(storage) = &self.storage {
+            if storage.collection.id == id {
+                return storage.collection.name.clone();
+            }
+            if let Ok(collection) = Self::read_collection(&storage.paths, id) {
+                return collection.name;
+            }
+        }
+        format!("Unavailable collection ({id})")
     }
 
     pub fn inbox_pending_summary(&self) -> io::Result<Vec<(String, String)>> {
@@ -11402,8 +11757,10 @@ mod tests {
                     source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
                     target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
                     target.poll_playlist_copy_replays(None).unwrap();
-                    assert!(matches!(source.poll_remote_history_completion().unwrap(),
-                        Some(RemoteHistoryCompletion::Committed { redo: false })));
+                    assert!(matches!(
+                        source.poll_remote_history_completion().unwrap(),
+                        Some(RemoteHistoryCompletion::Committed { redo: false })
+                    ));
                 }
                 assert!(source.replay_whole_move_at(&root, redo).unwrap());
                 let attempt = source.pending_remote_history.unwrap().attempt;
@@ -11411,7 +11768,8 @@ mod tests {
                 let replay_request = replay::source_request(&paths, source_id, attempt).unwrap();
                 if redo && boundary == 0 {
                     // Model a staged source intent before destination publication.
-                    fs::remove_file(paths.collection_dir(destination).join("inbox").join(format!("{attempt}.move"))).unwrap();
+                    fs::remove_file(paths.collection_dir(destination).join("inbox").join(format!("{attempt}.move")))
+                        .unwrap();
                 }
                 if !redo && boundary >= 1 {
                     target.poll_playlist_copy_replays(None).unwrap();
@@ -11431,7 +11789,10 @@ mod tests {
                     } else {
                         target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
                     }
-                    assert_eq!(MoveRequest::source_request(&paths, owner, attempt).unwrap().unwrap().state(&paths).unwrap(), MoveState::Completed);
+                    assert_eq!(
+                        MoveRequest::source_request(&paths, owner, attempt).unwrap().unwrap().state(&paths).unwrap(),
+                        MoveState::Completed
+                    );
                 }
                 drop(source);
                 let mut source = Library::open_selected(&root, Some(source_id), false).unwrap();
@@ -11450,7 +11811,10 @@ mod tests {
                 assert_eq!(request.state(&paths).unwrap(), MoveState::Completed);
                 assert_eq!(source.playlist_index(id), if redo { None } else { Some(original_index) });
                 assert_eq!(target.playlist_index(id), if redo { Some(destination_index) } else { None });
-                assert_eq!(if redo { target.playlist_browse_snapshot(id) } else { source.playlist_browse_snapshot(id) }, Some(&original));
+                assert_eq!(
+                    if redo { target.playlist_browse_snapshot(id) } else { source.playlist_browse_snapshot(id) },
+                    Some(&original)
+                );
                 assert_eq!(source.active_playlist_id(), source_active);
                 assert_eq!(target.active_playlist_id(), target_active);
                 assert_eq!(source.collection_history_sequence(false), None);
@@ -11644,6 +12008,103 @@ mod tests {
     }
 
     #[test]
+    fn move_protocol_resolve_received_workspace() {
+        for missing_source in [false, true] {
+            let root = std::env::temp_dir().join(format!("mavplayer-resolve-received-{}", uuid::Uuid::new_v4()));
+            let mut source = Library::open(&root).unwrap();
+            let source_id = source.collection_id().unwrap();
+            let destination = Library::create_collection(&root, "Destination").unwrap();
+            let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+            source.create("Movies".into());
+            let original = snapshot("movie.mp4", 5.0);
+            source.capture(original.clone(), true, true);
+            source.flush().unwrap();
+            let old = source.active_playlist_id().unwrap();
+            source.queue_playlist_move_recorded(old, destination, &original).unwrap();
+            let live = target.snapshot().clone();
+            let active = target.active_playlist_id();
+            target.poll_moves(&live, &mut MoveProgress::default()).unwrap();
+            let attempt = source.move_pending_summary(false).unwrap()[0].2;
+            assert!(target.can_offer_destination_move_resolution(attempt));
+            assert!(target.resolve_destination_move(attempt).is_err());
+            assert!(target.writable);
+            let paths = source.storage.as_ref().unwrap().paths.clone();
+            drop(source);
+            let moved = root.join("offline-source");
+            if missing_source {
+                fs::rename(paths.collection_dir(source_id), &moved).unwrap();
+            }
+            assert_eq!(target.resolve_destination_move(attempt).unwrap(), old);
+            assert_eq!(target.active_playlist_id(), active);
+            assert_eq!(target.snapshot(), &live);
+            assert!(target.playlist_index(old).is_none());
+            let detached = &target.slots[1];
+            assert_ne!(detached.id, old);
+            assert_ne!(detached.saved.ids, original.ids);
+            assert_eq!(detached.saved.sources, original.sources);
+            let new = detached.id;
+            assert!(target.check_move_source(new, None).is_ok());
+            assert!(target.move_pending_summary(true).unwrap().is_empty());
+            target.flush().unwrap();
+            drop(target);
+            if missing_source {
+                fs::rename(&moved, paths.collection_dir(source_id)).unwrap();
+            }
+            let mut source = Library::open_selected(&root, Some(source_id), false).unwrap();
+            let live_source = source.snapshot().clone();
+            source.poll_moves(&live_source, &mut MoveProgress::default()).unwrap();
+            assert!(source.playlist_index(old).is_some());
+            assert!(source.move_pending_summary(false).unwrap().is_empty());
+            let target = Library::open_selected(&root, Some(destination), false).unwrap();
+            assert!(target.playlist_index(new).is_some());
+            assert!(target.playlist_index(old).is_none());
+            drop(target);
+            drop(source);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn move_protocol_keep_both_closed_destination_workspace() {
+        let root = std::env::temp_dir().join(format!("mavplayer-keep-both-workspace-{}", uuid::Uuid::new_v4()));
+        let mut source = Library::open(&root).unwrap();
+        let source_id = source.collection_id().unwrap();
+        let destination = Library::create_collection(&root, "Destination").unwrap();
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        source.create("Movies".into());
+        let original = snapshot("movie.mp4", 5.0);
+        source.capture(original.clone(), true, true);
+        source.flush().unwrap();
+        let id = source.slots[source.active].id;
+        source.queue_playlist_move_recorded(id, destination, &original).unwrap();
+        let live = target.snapshot().clone();
+        target.poll_moves(&live, &mut MoveProgress::default()).unwrap();
+        let attempt = source.move_pending_summary(false).unwrap()[0].2;
+        assert!(source.resolve_keep_both_closed_destination(attempt, &original).is_err());
+        assert!(target.check_move_source(id, None).is_err());
+        drop(target);
+        source.resolve_keep_both_closed_destination(attempt, &original).unwrap();
+        assert_eq!(source.slots[source.active].id, id);
+        assert_eq!(source.snapshot(), &original);
+        assert!(source.move_pending_summary(false).unwrap().is_empty());
+        assert!(source.check_move_source(id, None).is_ok());
+        assert!(!source.has_collection_history(false));
+        source.resolve_keep_both_closed_destination(attempt, &original).unwrap();
+        let target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.slots.len(), 2);
+        let detached = &target.slots[1];
+        assert_ne!(detached.id, id);
+        assert_ne!(detached.saved.ids, original.ids);
+        assert_eq!(detached.saved.sources, original.sources);
+        assert!(target.check_move_source(detached.id, None).is_ok());
+        assert!(target.move_pending_summary(true).unwrap().is_empty());
+        assert_eq!(source.collection_id(), Some(source_id));
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn move_protocol_live_playlist_roundtrip_waits_for_source_switch() {
         use super::super::collections::transfer::MoveTarget;
         let root = std::env::temp_dir().join(format!("mavplayer-live-playlist-move-{}", uuid::Uuid::new_v4()));
@@ -11665,16 +12126,42 @@ mod tests {
         assert_eq!(target.slots[1].id, id);
         assert_eq!(target.slots[1].saved, original);
         assert!(target.check_move_source(id, None).is_err());
+        let rows = target.move_pending_summary(true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].0.contains("Movies"));
+        assert!(!rows[0].3);
+        assert!(rows[0].1.contains("switch to another playlist"));
+        let outgoing = source.move_pending_summary(false).unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert!(outgoing[0].1.contains("switch to another playlist"));
+        let paths = CollectionPaths::new(&root);
+        let request =
+            super::super::collections::transfer::MoveRequest::source_request(&paths, source_id, outgoing[0].2)
+                .unwrap()
+                .unwrap();
+        assert!(request.check_keep_both_playlists(&paths).is_ok());
+        let cleanup = paths.collection_dir(source_id).join("outbox").join(format!("{}.source-cleanup", request.id));
+        fs::write(&cleanup, b"unfinished cleanup").unwrap();
+        assert!(request.check_keep_both_playlists(&paths).is_err());
+        assert!(cleanup.is_file());
+        fs::remove_file(cleanup).unwrap();
+        drop(target);
+        let mut target = Library::open_selected(&root, Some(destination), false).unwrap();
+        assert_eq!(target.move_pending_summary(true).unwrap().len(), 1);
+        assert!(target.check_move_source(id, None).is_err());
         let mut waiting = MoveProgress::default();
         source.poll_moves(&original, &mut waiting).unwrap();
         assert_eq!(waiting.finished, 0);
         assert!(waiting.retry);
         assert!(source.switch(0));
         source.flush().unwrap();
+        assert!(!target.move_pending_summary(true).unwrap()[0].1.contains("switch to another playlist"));
         let mut done = MoveProgress::default();
         let live = source.snapshot().clone();
         source.poll_moves(&live, &mut done).unwrap();
         assert_eq!(done.finished, 1);
+        assert!(target.move_pending_summary(true).unwrap().is_empty());
+        assert!(target.check_move_source(id, None).is_ok());
         assert_eq!(source.slots.len(), 1);
         let paths = CollectionPaths::new(&root);
         assert!(!paths.playlist_manifest(source_id, id).exists());
@@ -12096,7 +12583,8 @@ mod tests {
                 }
                 let request = source.prepare_playlist_copy_replay(redo).unwrap();
                 request.publish(&paths).unwrap();
-                let ack = paths.collection_dir(source_id).join("outbox").join(format!("{}.history-ack", request.attempt));
+                let ack =
+                    paths.collection_dir(source_id).join("outbox").join(format!("{}.history-ack", request.attempt));
                 if boundary != 0 {
                     assert!(target.dispatch_playlist_copy_replay(&request).unwrap());
                     if boundary == 1 {
@@ -12216,9 +12704,7 @@ mod tests {
             for i in 0..count {
                 let target = (i + 1) % count;
                 receipts.push(
-                    owners[target]
-                        .copy_playlist_with_result("Incoming", false, snapshot("copy.mp4", 0.))
-                        .unwrap(),
+                    owners[target].copy_playlist_with_result("Incoming", false, snapshot("copy.mp4", 0.)).unwrap(),
                 );
             }
             for (owner, receipt) in owners.iter_mut().zip(&receipts) {
@@ -12295,6 +12781,9 @@ mod tests {
         // The target has not confirmed the replay yet. A new local command
         // must not replace the exact history entry reserved for confirmation.
         assert!(source.replay_playlist_copy_at(&root, false).unwrap());
+        assert!(source.has_pending_remote_history());
+        assert_eq!(source.replay_inventory().unwrap().pending, 1);
+        assert_eq!(target.replay_inventory().unwrap().pending, 1);
         assert!(source.has_pending_remote_history());
         assert!(source.create_recorded("Concurrent creation".into()).is_err());
         assert!(source.delete_active().is_err());
@@ -12546,7 +13035,8 @@ mod tests {
         use super::super::collections::replay::ReplayOutcome;
         for redo in [false, true] {
             for boundary in 0..3 {
-                let root = std::env::temp_dir().join(format!("mavplayer-item-copy-source-reopen-{}", uuid::Uuid::new_v4()));
+                let root =
+                    std::env::temp_dir().join(format!("mavplayer-item-copy-source-reopen-{}", uuid::Uuid::new_v4()));
                 let paths = CollectionPaths::new(&root);
                 let mut source = Library::open(&root).unwrap();
                 let source_id = source.collection_id().unwrap();
@@ -12573,7 +13063,8 @@ mod tests {
                 }
                 let request = source.prepare_item_copy_replay(redo).unwrap();
                 request.publish(&paths).unwrap();
-                let ack = paths.collection_dir(source_id).join("outbox").join(format!("{}.history-ack", request.attempt));
+                let ack =
+                    paths.collection_dir(source_id).join("outbox").join(format!("{}.history-ack", request.attempt));
                 if boundary != 0 {
                     assert!(target.dispatch_item_copy_replay(&request, None).unwrap());
                     if boundary == 1 {
@@ -12891,7 +13382,8 @@ mod tests {
         };
         for redo in [false, true] {
             for boundary in 0..4 {
-                let root = std::env::temp_dir().join(format!("mavplayer-item-move-source-reopen-{}", uuid::Uuid::new_v4()));
+                let root =
+                    std::env::temp_dir().join(format!("mavplayer-item-move-source-reopen-{}", uuid::Uuid::new_v4()));
                 let paths = CollectionPaths::new(&root);
                 let mut source = Library::open(&root).unwrap();
                 let source_id = source.collection_id().unwrap();
@@ -12939,8 +13431,10 @@ mod tests {
                     source.poll_moves(&source.snapshot().clone(), &mut progress).unwrap();
                     target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
                     target.poll_playlist_copy_replays(None).unwrap();
-                    assert!(matches!(source.poll_remote_history_completion().unwrap(),
-                        Some(RemoteHistoryCompletion::Committed { redo: false })));
+                    assert!(matches!(
+                        source.poll_remote_history_completion().unwrap(),
+                        Some(RemoteHistoryCompletion::Committed { redo: false })
+                    ));
                 }
                 assert!(source.replay_item_move_at(&root, redo, None).unwrap());
                 let attempt = source.pending_remote_history.unwrap().attempt;
@@ -12948,7 +13442,8 @@ mod tests {
                 let replay_request = replay::source_request(&paths, source_id, attempt).unwrap();
                 if redo && boundary == 0 {
                     // Model a staged source intent before destination publication.
-                    fs::remove_file(paths.collection_dir(destination).join("inbox").join(format!("{attempt}.move"))).unwrap();
+                    fs::remove_file(paths.collection_dir(destination).join("inbox").join(format!("{attempt}.move")))
+                        .unwrap();
                 }
                 if !redo && boundary >= 1 {
                     target.poll_playlist_copy_replays(None).unwrap();
@@ -12968,7 +13463,10 @@ mod tests {
                     } else {
                         target.poll_moves(&target.snapshot().clone(), &mut progress).unwrap();
                     }
-                    assert_eq!(MoveRequest::source_request(&paths, owner, attempt).unwrap().unwrap().state(&paths).unwrap(), MoveState::Completed);
+                    assert_eq!(
+                        MoveRequest::source_request(&paths, owner, attempt).unwrap().unwrap().state(&paths).unwrap(),
+                        MoveState::Completed
+                    );
                 }
                 drop(source);
                 let mut source = Library::open_selected(&root, Some(source_id), false).unwrap();
@@ -12988,7 +13486,10 @@ mod tests {
                 if redo {
                     assert_eq!(source.playlist_browse_snapshot(source_playlist).unwrap().ids, without_moved);
                     assert_eq!(target.playlist_browse_snapshot(target_playlist).unwrap().ids, with_moved);
-                    assert_eq!(target.playlist_browse_snapshot(target_playlist).unwrap().custom_titles.get(&1), original.custom_titles.get(&1));
+                    assert_eq!(
+                        target.playlist_browse_snapshot(target_playlist).unwrap().custom_titles.get(&1),
+                        original.custom_titles.get(&1)
+                    );
                 } else {
                     assert_eq!(source.playlist_browse_snapshot(source_playlist), Some(&original));
                     assert_eq!(target.playlist_browse_snapshot(target_playlist), Some(&existing));
@@ -13831,7 +14332,12 @@ mod tests {
         drop(target);
         assert!(matches!(
             source
-                .trash_restore_to_collection_auto(&root, record.id, destination, QueuedRestoreTarget::Playlist { name: None })
+                .trash_restore_to_collection_auto(
+                    &root,
+                    record.id,
+                    destination,
+                    QueuedRestoreTarget::Playlist { name: None }
+                )
                 .unwrap(),
             RestoreOutcome::Playlist
         ));

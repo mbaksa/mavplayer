@@ -92,10 +92,7 @@ pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
     create_dir_all_durable_with(path, &mut sync_directory)
 }
 
-fn create_dir_all_durable_with(
-    path: &Path,
-    sync: &mut impl FnMut(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+fn create_dir_all_durable_with(path: &Path, sync: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
@@ -1157,9 +1154,7 @@ mod tests {
         let loaded = f.store.create(f.manifest.clone()).unwrap();
         let restore = paths.index().with_file_name("restore-compensation.pending.json");
         write_atomic(&restore, b"unfinished restore").unwrap();
-        let err = move_playlist_transaction(&paths, &source, &destination, &loaded, "Moved".into(), 0)
-            .err()
-            .unwrap();
+        let err = move_playlist_transaction(&paths, &source, &destination, &loaded, "Moved".into(), 0).err().unwrap();
         assert_eq!(err.to_string(), "A previous transfer requires recovery");
         let err = cross_item_move_transaction(
             &paths,
@@ -1551,8 +1546,8 @@ mod tests {
         write_atomic(&f.store.m3u, &render_m3u(&next).unwrap()).unwrap();
         write_atomic(&f.store.json, &json).unwrap();
 
-        let err = finish_pending_manifest(&f.store.pending, |_| Err(io::Error::other("simulated sync failure")))
-            .unwrap_err();
+        let err =
+            finish_pending_manifest(&f.store.pending, |_| Err(io::Error::other("simulated sync failure"))).unwrap_err();
         assert_eq!(err.to_string(), "simulated sync failure");
         assert_eq!(fs::read(&f.store.pending).unwrap(), json);
         assert!(f.store.recover().unwrap());

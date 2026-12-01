@@ -163,7 +163,10 @@ fn collect_transfer_roots(
         for request in super::replay::requests(paths, collection, inbound)? {
             check_cancel(cancel)?;
             if request.outcome(paths)?.is_none() {
-                return Err(io::Error::other(format!("Unresolved cache protection history replay: {}", request.attempt)));
+                return Err(io::Error::other(format!(
+                    "Unresolved cache protection history replay: {}",
+                    request.attempt
+                )));
             }
         }
     }

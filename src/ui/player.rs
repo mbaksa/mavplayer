@@ -363,6 +363,8 @@ pub struct PlayerView {
     pub menu: Option<OpenMenu>,
     pub media_keys: Option<super::media_keys::MediaKeys>,
     pub dialog: Option<Dialog>,
+    pub(super) transaction_rows: Vec<super::menu::MenuItem>,
+    pub(super) transaction_refresh_at: Instant,
     pub(super) trash_selection: HashMap<uuid::Uuid, TrashSelection>,
     pub(super) trash_previews: super::trash_previews::TrashPreviews,
     pub(super) trash_records: Vec<playlist::collections::trash::TrashRecord>,
@@ -868,6 +870,8 @@ impl PlayerView {
             menu: None,
             media_keys,
             dialog: None,
+            transaction_rows: Vec::new(),
+            transaction_refresh_at: Instant::now(),
             trash_selection: HashMap::new(),
             trash_previews: super::trash_previews::TrashPreviews::default(),
             trash_records: Vec::new(),
@@ -1420,7 +1424,7 @@ impl PlayerView {
         // A filesystem notification schedules transfer work on this existing
         // tick. Keep selectors and drag operations stable until they close.
         if self.menu.is_none()
-            && self.dialog.is_none()
+            && (self.dialog.is_none() || matches!(self.dialog, Some(Dialog::Transactions(_))))
             && self.pl_drop.is_none()
             && self.playlist_library.transfer_wakeup(self.inbox_poll_at.elapsed() >= Duration::from_secs(2))
         {
@@ -1752,6 +1756,12 @@ impl PlayerView {
                 }
                 Err(err) => log::warn!("Could not confirm restoration Undo: {err}"),
             }
+        }
+        if matches!(self.dialog, Some(Dialog::Transactions(_)))
+            && self.transaction_refresh_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.refresh_transaction_rows();
+            changed = true;
         }
         if self.scrub.is_none() {
             self.player.set_hushed(false);
@@ -2547,6 +2557,18 @@ impl PlayerView {
         }
     }
 
+    /// The reserved operation, not the next command in the opposite history branch.
+    pub(super) fn pending_history_notice(&self) -> Option<String> {
+        if self.playlist_library.has_pending_remote_history() {
+            let label = self.playlist_library.pending_remote_history_label().unwrap_or_default();
+            Some(history_waiting_notice(&label))
+        } else if self.playlist_library.has_deferred_restore_undo() {
+            Some(history_waiting_notice("Undo Restore to Collection"))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn global_history_availability(&self, redo: bool, cx: &App) -> Result<(), HistoryUnavailable> {
         if self.playlist_library.has_deferred_restore_undo() || self.playlist_library.has_pending_remote_history() {
             return Err(HistoryUnavailable::Pending);
@@ -2579,8 +2601,8 @@ impl PlayerView {
         if self.dialog.is_some() || self.menu.is_some() || self.editing_volume || cx.has_active_drag() {
             return;
         }
-        if self.playlist_library.has_deferred_restore_undo() || self.playlist_library.has_pending_remote_history() {
-            self.osd(HistoryUnavailable::Pending.message(redo), cx);
+        if let Some(notice) = self.pending_history_notice() {
+            self.osd(notice, cx);
             return;
         }
         if !self.playlist_library.writable {
@@ -2704,7 +2726,7 @@ impl PlayerView {
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
-                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
+                Ok(true) => self.osd(history_waiting_notice(&label), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -2719,7 +2741,7 @@ impl PlayerView {
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
-                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
+                Ok(true) => self.osd(history_waiting_notice(&label), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -2751,7 +2773,7 @@ impl PlayerView {
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
-                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
+                Ok(true) => self.osd(history_waiting_notice(&label), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -2765,7 +2787,7 @@ impl PlayerView {
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
-                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
+                Ok(true) => self.osd(history_waiting_notice(&label), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -2777,7 +2799,7 @@ impl PlayerView {
                     self.enforce_history_budget();
                     self.osd(history_confirmation(&label, redo), cx);
                 }
-                Ok(true) => self.osd(format!("{label} - waiting for confirmation from the other collection"), cx),
+                Ok(true) => self.osd(history_waiting_notice(&label), cx),
                 Err(err) => self.osd(format!("Could not {label} - {err}"), cx),
             }
             return;
@@ -4104,6 +4126,25 @@ impl PlayerView {
         self.refresh_trash_records(cx);
     }
 
+    pub(super) fn resolve_destination_move(&mut self, attempt: uuid::Uuid, cx: &mut Context<Self>) {
+        match self.playlist_library.resolve_destination_move(attempt) {
+            Ok(old) => {
+                self.invalidate_parked_playlist_history(old);
+                self.playlist_previews.invalidate_read_cache();
+                self.osd("Move resolved manually. The received playlist was kept independently.", cx);
+            }
+            Err(err) => self.osd(format!("Could not resolve the move - {err}"), cx),
+        }
+    }
+
+    pub(super) fn resolve_source_move(&mut self, attempt: uuid::Uuid, cx: &mut Context<Self>) {
+        let live = self.playlist_snapshot();
+        match self.playlist_library.resolve_keep_both_closed_destination(attempt, &live) {
+            Ok(()) => self.osd("Move resolved manually. The original playlist was kept.", cx),
+            Err(err) => self.osd(format!("Could not resolve the move - {err}"), cx),
+        }
+    }
+
     fn playlist_snapshot(&self) -> PlaylistSnapshot {
         self.playlist_snapshot_for(&self.playlist)
     }
@@ -4994,7 +5035,7 @@ impl PlayerView {
                 {
                     Ok(()) => {
                         self.enforce_history_budget();
-                        self.osd("Move requested. Switch to another playlist to finish moving this one after it is received.", cx);
+                        self.osd(format!("Move requested for playlist '{}'. Switch to another playlist in '{}' to finish the move after it is received.", self.playlist_library.name(), self.playlist_library.collection_label()), cx);
                     }
                     Err(err) => self.osd(format!("Could not request the playlist move: {err}"), cx),
                 }
@@ -6782,6 +6823,7 @@ impl PlayerView {
             let _ = std::fs::write(crate::integration::prompt_marker(), b"asked");
         }
         self.capturing_key = None;
+        self.transaction_rows.clear();
         if self.dialog == Some(Dialog::RecycleBin) {
             // The Recycle Bin may have consumed the watcher notification for
             // a new incoming restore/copy/move while reviewing requests.
@@ -7619,6 +7661,13 @@ fn percentage_jump(duration: f64, percent: u8) -> Option<(f64, String)> {
     ))
 }
 
+/// A submitted command is not yet a completed history operation.
+pub(super) fn history_waiting_notice(label: &str) -> String {
+    let label = label.trim();
+    let action = if label.is_empty() { "Undo or Redo" } else { label };
+    format!("{action} - waiting for confirmation from the other collection")
+}
+
 /// The menu describes a command; the OSD confirms its completion.
 pub(super) fn history_confirmation(label: &str, redo: bool) -> String {
     let (prefix, completed) = if redo { ("Redo", "Redone") } else { ("Undo", "Undone") };
@@ -7640,7 +7689,7 @@ pub fn parse_volume(text: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{history_confirmation, parse_volume, percentage_jump};
+    use super::{history_confirmation, history_waiting_notice, parse_volume, percentage_jump};
 
     #[test]
     fn global_history_lost_owner_keeps_reachable_commands() {
@@ -7691,6 +7740,19 @@ mod tests {
             assert_eq!(percentage_jump(duration, 20), None);
         }
         assert_eq!(percentage_jump(60.0, 101), None);
+    }
+
+    #[test]
+    fn history_osd_waiting_notice() {
+        assert_eq!(
+            history_waiting_notice("Undo Copy Items"),
+            "Undo Copy Items - waiting for confirmation from the other collection"
+        );
+        assert_eq!(
+            history_waiting_notice("Redo Move Items"),
+            "Redo Move Items - waiting for confirmation from the other collection"
+        );
+        assert_eq!(history_waiting_notice(""), "Undo or Redo - waiting for confirmation from the other collection");
     }
 
     #[test]

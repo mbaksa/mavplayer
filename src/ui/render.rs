@@ -3098,7 +3098,7 @@ impl PlayerView {
     }
 
     pub(super) fn transfers_menu_item(&self) -> M {
-        M::submenu("Transactions", self.collection_transactions_menu())
+        M::action("Transactions…", |this, w, cx| this.show_dialog(super::dialogs::Dialog::Transactions(false), w, cx))
             .enabled(self.playlist_library.collection_id().is_some())
     }
 
@@ -3182,9 +3182,8 @@ impl PlayerView {
         items
     }
 
-    /// A snapshot of pending cross-collection operations, displayed as a normal
-    /// submenu. Reopening Management refreshes the snapshot.
-    fn collection_transactions_menu(&self) -> Vec<M> {
+    /// A snapshot of cross-collection operations for the Transactions dialog.
+    pub(super) fn collection_transactions_menu(&self, show_history: bool) -> Vec<M> {
         let collection = self.playlist_library.collection_id();
         if collection.is_none() {
             return Vec::new();
@@ -3227,10 +3226,35 @@ impl PlayerView {
                                     Ok(false) => this.osd("Could not cancel this move because it is no longer waiting to be imported.", cx),
                                     Err(err) => {
                                         log::warn!("Could not cancel move {id}: {err}");
-                                        this.osd("Could not record the cancellation. The move may still finish; reopen Transactions to check its status.", cx);
+                                        this.osd("Could not record the cancellation. The move may still finish; check Transactions for its status.", cx);
                                     }
                                 }
-                                // The menu closes after an action. Reopen Transactions to see the updated status.
+                            }));
+                        }
+                        if !inbound && self.playlist_library.can_offer_source_move_resolution(id) {
+                            details.push(M::action("Resolve move…", move |this, w, cx| {
+                                if this.playlist_library.collection_id() != collection {
+                                    this.osd("The collection has changed. Open Transactions again.", cx);
+                                    return;
+                                }
+                                this.show_dialog(
+                                    super::dialogs::Dialog::ResolveSourceMove(collection, id, show_history),
+                                    w,
+                                    cx,
+                                );
+                            }));
+                        }
+                        if inbound && self.playlist_library.can_offer_destination_move_resolution(id) {
+                            details.push(M::action("Resolve received move…", move |this, w, cx| {
+                                if this.playlist_library.collection_id() != collection {
+                                    this.osd("The collection has changed. Open Transactions again.", cx);
+                                    return;
+                                }
+                                this.show_dialog(
+                                    super::dialogs::Dialog::ResolveDestinationMove(collection, id, show_history),
+                                    w,
+                                    cx,
+                                );
                             }));
                         }
                         moves.push(M::submenu(label, details));
@@ -3261,10 +3285,9 @@ impl PlayerView {
                                     Ok(false) => this.osd("This restoration can no longer be cancelled or rejected.", cx),
                                     Err(err) => {
                                         log::warn!("Could not cancel restoration {operation}: {err}");
-                                        this.osd("Could not record the cancellation. Reopen Transactions to check its status.", cx);
+                                        this.osd("Could not record the cancellation. Check Transactions for its status.", cx);
                                     }
                                 }
-                                // The menu closes after an action. Reopen Transactions to see the updated status.
                             }));
                         }
                         restores.push(M::submenu(row.label.clone(), details));
@@ -3281,9 +3304,9 @@ impl PlayerView {
         if read_failed {
             items.push(M::Header("Some transactions could not be read".into()));
         } else if total == 0 {
-            items.push(M::Header("No pending transactions".into()));
+            items.push(M::Header("No pending copies, moves or restores".into()));
         } else {
-            items.push(M::Header(format!("{total} pending transactions").into()));
+            items.push(M::Header(format!("{total} pending copies, moves or restores").into()));
         }
         for (name, count, entries) in
             [("Copies", copy_count, copies), ("Moves", move_count, moves), ("Restores", restore_count, restores)]
@@ -3293,6 +3316,209 @@ impl PlayerView {
                 items.push(M::submenu(label, entries));
             }
         }
+        // Replay counts are separate: a history move or restore can also appear
+        // in the transfer summaries above. Do not add them to the same total.
+        let mut history = Vec::new();
+        let collection = self.playlist_library.collection_id();
+        let writable = self.playlist_library.writable && !self.playlist_library.is_temporary();
+        items.insert(
+            1,
+            M::action("Check pending transactions", move |this, _, cx| {
+                if this.playlist_library.collection_id() != collection
+                    || !this.playlist_library.writable
+                    || this.playlist_library.is_temporary()
+                {
+                    this.osd("Could not check transactions - reopen the collection for editing.", cx);
+                    return;
+                }
+                // Use the ordinary transfer tick, including playback and history
+                // reconciliation. Never clear a claim or execute a replay here.
+                this.playlist_library.retry_transfers(true);
+                this.osd("Transaction check requested. The status will refresh automatically.", cx);
+            })
+            .enabled(writable && collection.is_some()),
+        );
+        if let Some(notice) = self.pending_history_notice() {
+            history.push(M::Header(notice.into()));
+        }
+        match self.playlist_library.visible_replay_inventory() {
+            Ok(summary) => {
+                use crate::playlist::collections::replay::{ReplayInventoryState as State, ReplayKind};
+                if show_history && summary.committed + summary.rejected > 0 {
+                    history.push(
+                        M::action("Clear Undo/Redo transaction history", move |this, _, cx| {
+                            if this.playlist_library.collection_id() != collection {
+                                return;
+                            }
+                            match this.playlist_library.dismiss_replay_history(None) {
+                                Ok(_) => this.osd("Transaction history cleared. Recovery records were kept.", cx),
+                                Err(err) => this.osd(format!("Could not clear transaction history - {err}"), cx),
+                            }
+                        })
+                        .enabled(writable),
+                    );
+                }
+                for (label, count, state) in [
+                    ("Pending", summary.pending, State::Pending),
+                    ("Recovery required", summary.recovery_required, State::RecoveryRequired),
+                    ("Awaiting confirmation", summary.awaiting_ack, State::AwaitingAck),
+                    ("Committed", summary.committed, State::Committed),
+                    ("Rejected", summary.rejected, State::Rejected),
+                ] {
+                    if !show_history && matches!(state, State::Committed | State::Rejected) {
+                        continue;
+                    }
+                    let heading = format!("{label}: {count}");
+                    if count == 0 {
+                        history.push(M::Header(heading.into()));
+                        continue;
+                    }
+                    let mut details = Vec::new();
+                    // Keep historical records bounded in the dialog. Unresolved requests remain visible.
+                    let limit = if matches!(state, State::Committed | State::Rejected) { 20 } else { usize::MAX };
+                    for row in summary.rows.iter().filter(|row| row.state == state).take(limit) {
+                        let action = if row.redo { "Redo" } else { "Undo" };
+                        let kind = match row.kind {
+                            ReplayKind::PlaylistCopy => "playlist copy",
+                            ReplayKind::ItemCopy => "item copy",
+                            ReplayKind::PlaylistMove => "playlist move",
+                            ReplayKind::ItemMove => "item move",
+                            ReplayKind::Restore => "restore",
+                        };
+                        let source = self.playlist_library.replay_collection_name(row.source);
+                        let destination = self.playlist_library.replay_collection_name(row.destination);
+                        let mut record = vec![
+                            M::Header(format!("Requested by: {source}").into()),
+                            M::Header(format!("Processed by: {destination}").into()),
+                            M::Header(format!("Playlist ID: {}", row.playlist).into()),
+                            M::Header(format!("Transaction ID: {}", row.attempt).into()),
+                        ];
+                        if let Some(reason) = &row.reason {
+                            record.push(M::Header(format!("Reason: {reason}").into()));
+                        }
+                        match state {
+                            State::Pending => {
+                                record.push(M::Header(
+                                    format!("Keep '{destination}' open for editing to process the request.").into(),
+                                ));
+                            }
+                            State::AwaitingAck => {
+                                record
+                                    .push(M::Header("Keep both collections available to finish confirmation.".into()));
+                            }
+                            State::RecoveryRequired => {
+                                record.push(M::Header("The outcome is not confirmed. Do not repeat the original operation or delete its records.".into()));
+                                record.push(M::Header(
+                                    "Use Check pending transactions to attempt normal recovery.".into(),
+                                ));
+                            }
+                            State::Rejected => {
+                                record
+                                    .push(M::Header("Review the reason before attempting Undo or Redo again.".into()));
+                            }
+                            State::Committed => {}
+                        }
+                        if matches!(state, State::Committed | State::Rejected) {
+                            let attempt = row.attempt;
+                            record.push(
+                                M::action("Remove from history", move |this, _, cx| {
+                                    if this.playlist_library.collection_id() != collection {
+                                        return;
+                                    }
+                                    match this.playlist_library.dismiss_replay_history(Some(attempt)) {
+                                        Ok(_) => this
+                                            .osd("Transaction removed from history. Recovery records were kept.", cx),
+                                        Err(err) => {
+                                            this.osd(format!("Could not remove transaction from history - {err}"), cx)
+                                        }
+                                    }
+                                })
+                                .enabled(writable),
+                            );
+                        }
+                        details.push(M::submenu(format!("{action} {kind} - {source} → {destination}"), record));
+                    }
+                    if count > limit {
+                        details.push(M::Header(format!("Showing {limit} of {count} records").into()));
+                    }
+                    history.push(M::submenu(heading, details));
+                }
+            }
+            Err(err) => {
+                log::warn!("Could not inspect remote history transactions: {err}");
+                history.push(M::Header("Could not read Undo/Redo transaction records".into()));
+            }
+        }
+        if show_history {
+            match self.playlist_library.transaction_history_retention_days() {
+                Ok(current) => {
+                    let mut options = Vec::new();
+                    for &days in crate::playlist::collections::transaction_history::RETENTION_DAYS {
+                        let label = if days == 0 { "Forever".to_owned() } else { format!("{days} days") };
+                        let label = if current == days { format!("{label} (current)") } else { label };
+                        options.push(
+                            M::action(label, move |this, _, cx| {
+                                if this.playlist_library.collection_id() != collection {
+                                    return;
+                                }
+                                match this.playlist_library.set_transaction_history_retention_days(days) {
+                                    Ok(()) => this.osd("Transaction history retention updated.", cx),
+                                    Err(err) => this.osd(format!("Could not change history retention - {err}"), cx),
+                                }
+                            })
+                            .enabled(writable && current != days),
+                        );
+                    }
+                    items.push(M::submenu("Automatically remove history after", options));
+                }
+                Err(err) => items.push(M::Header(format!("Could not read history retention - {err}").into())),
+            }
+            let mut entries = Vec::new();
+            match self.playlist_library.transfer_history() {
+                Ok(rows) => {
+                    entries.push(M::Header(format!("Copy, Move and Restore history: {}", rows.len()).into()));
+                    if !rows.is_empty() {
+                        entries.push(
+                            M::action("Clear transfer history", move |this, _, cx| {
+                                if this.playlist_library.collection_id() != collection {
+                                    return;
+                                }
+                                match this.playlist_library.dismiss_transfer_history(None) {
+                                    Ok(_) => this.osd("Transfer history cleared. Recovery records were kept.", cx),
+                                    Err(err) => this.osd(format!("Could not clear transfer history - {err}"), cx),
+                                }
+                            })
+                            .enabled(writable),
+                        );
+                    }
+                    for row in rows.into_iter().take(60) {
+                        let key = row.key;
+                        entries.push(M::submenu(
+                            row.label,
+                            vec![
+                                M::Header(row.status.into()),
+                                M::action("Remove from history", move |this, _, cx| {
+                                    if this.playlist_library.collection_id() != collection {
+                                        return;
+                                    }
+                                    match this.playlist_library.dismiss_transfer_history(Some(&key)) {
+                                        Ok(_) => this
+                                            .osd("Transaction removed from history. Recovery records were kept.", cx),
+                                        Err(err) => {
+                                            this.osd(format!("Could not remove transaction from history - {err}"), cx)
+                                        }
+                                    }
+                                })
+                                .enabled(writable),
+                            ],
+                        ));
+                    }
+                }
+                Err(err) => entries.push(M::Header(format!("Could not read transfer history - {err}").into())),
+            }
+            items.push(M::submenu("Transfer history", entries));
+        }
+        items.push(M::submenu("Undo/Redo", history));
         items
     }
 

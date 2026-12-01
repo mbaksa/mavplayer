@@ -2,7 +2,10 @@
 //! steps under their respective exclusive collection locks. Durable receipts
 //! are delivered to the source Outbox to wake its directory watcher.
 
-use super::storage::{LoadedPlaylist, PlaylistStore, create_dir_all_durable, render_m3u, sync_directory, sync_existing_receipt, write_atomic};
+use super::storage::{
+    LoadedPlaylist, PlaylistStore, create_dir_all_durable, render_m3u, sync_directory, sync_existing_receipt,
+    write_atomic,
+};
 use super::{CollectionId, CollectionPaths, PlaylistItemId, PlaylistManifest};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
@@ -325,6 +328,7 @@ impl MoveRequest {
     /// Called by the source owner. Persist the intent before publishing it.
     /// A retry uses the same ID; it must never replace a different request.
     pub(crate) fn stage(&self, paths: &CollectionPaths, source: &LoadedPlaylist) -> io::Result<()> {
+        self.ensure_not_manually_resolving(paths)?;
         self.validate()?;
         let disk = PlaylistStore::new(paths, self.source, self.snapshot.id).load()?;
         if source.externally_edited
@@ -341,6 +345,7 @@ impl MoveRequest {
     /// Called by the source owner, including after a crash between stage and
     /// publication. The destination's normal copy importer ignores .move files.
     pub(crate) fn publish(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.ensure_not_manually_resolving(paths)?;
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
         let outbox = self.outbox(paths);
@@ -371,6 +376,7 @@ impl MoveRequest {
 
     /// Validate the authoritative destination receipt, not just its existence.
     pub(crate) fn has_receipt(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        self.ensure_not_manually_resolving(paths)?;
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
         match fs::read(self.inbox(paths).with_extension("move-done")) {
@@ -425,6 +431,7 @@ impl MoveRequest {
 
     /// The published request must have a matching durable source intent.
     pub(crate) fn verify_source_intent(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.ensure_not_manually_resolving(paths)?;
         self.validate()?;
         if fs::read(self.outbox(paths))? != serde_json::to_vec(self)? {
             return Err(conflict("Original move request changed"));
@@ -588,6 +595,7 @@ impl MoveRequest {
         paths: &CollectionPaths,
         collection: &mut super::CollectionManifest,
     ) -> io::Result<Option<LoadedPlaylist>> {
+        self.ensure_not_manually_resolving(paths)?;
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
         if collection.id != self.destination {
@@ -718,6 +726,7 @@ impl MoveRequest {
     /// Destination owner only, after durable import. Check actual disk state,
     /// not a runtime draft. The receipt contains the complete immutable intent.
     pub(crate) fn acknowledge(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.ensure_not_manually_resolving(paths)?;
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
         let request = self.inbox(paths);
@@ -1092,6 +1101,407 @@ impl MoveRequest {
         Ok(true)
     }
 
+    /// Source-side immutable barrier. It is not a completion receipt and
+    /// must remain present while the destination identity is being detached.
+    fn manual_resolution_path(&self, paths: &CollectionPaths) -> PathBuf {
+        self.outbox(paths).with_extension("move-resolving")
+    }
+
+    /// Source-only resolution does not certify destination detachment.
+    pub(crate) fn source_retained(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        self.marker_matches(self.outbox(paths).with_extension("move-source-retained"))
+    }
+
+    /// Source owner only. A missing destination is not proof that it never
+    /// received the playlist. Keep the original and retain a permanent barrier.
+    pub(crate) fn retain_source_with_missing_destination(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)?;
+        let marker = self.outbox(paths).with_extension("move-source-retained");
+        if fs::read(self.outbox(paths))? != bytes {
+            return Err(conflict("Original move request changed"));
+        }
+        if self.source_retained(paths)? {
+            return sync_existing_receipt(&marker);
+        }
+        self.ensure_not_manually_resolving(paths)?;
+        if self.target != MoveTarget::Collection || self.has_history_placement() {
+            return Err(conflict("Only ordinary whole-playlist moves are supported"));
+        }
+        super::storage::ensure_global_transfer_idle(paths)?;
+        match fs::symlink_metadata(paths.collection_dir(self.destination)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(conflict("Destination collection still exists")),
+        }
+        if self.source_completed(paths)? || self.outbox(paths).with_extension("source-cleanup").try_exists()? {
+            return Err(conflict("Removal of the original playlist has already started"));
+        }
+        let source: super::CollectionManifest =
+            serde_json::from_slice(&fs::read(paths.collection_manifest(self.source))?)?;
+        source.validate().map_err(io::Error::other)?;
+        if source.id != self.source || !source.playlist_order.contains(&self.snapshot.id) {
+            return Err(conflict("Original playlist is missing"));
+        }
+        let json = paths.playlist_manifest(self.source, self.snapshot.id);
+        if json.with_extension("pending.json").try_exists()? {
+            return Err(conflict("Original playlist has an unfinished save"));
+        }
+        let original = PlaylistStore::new(paths, self.source, self.snapshot.id).load()?;
+        if original.externally_edited {
+            return Err(conflict("Original playlist was edited outside MavPlayer"));
+        }
+        sync_existing_receipt(&json)?;
+        sync_existing_receipt(&paths.playlist_m3u8(self.source, self.snapshot.id))?;
+        sync_existing_receipt(&paths.collection_manifest(self.source))?;
+        persist(paths.collection_dir(self.source), marker, &bytes)
+    }
+
+    fn destination_resolution_path(&self, paths: &CollectionPaths) -> PathBuf {
+        self.inbox(paths).with_extension("move-resolving-offline")
+    }
+
+    fn destination_resolution_started(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        self.marker_matches(self.destination_resolution_path(paths))
+    }
+
+    /// Select the journal location using the durable protective record, never
+    /// merely the availability of the other collection.
+    fn resolution_record(&self, paths: &CollectionPaths, extension: &str) -> io::Result<PathBuf> {
+        if self.destination_resolution_started(paths)? {
+            Ok(self.inbox(paths).with_extension(extension))
+        } else {
+            Ok(self.outbox(paths).with_extension(extension))
+        }
+    }
+
+    fn resolution_root(&self, paths: &CollectionPaths) -> io::Result<PathBuf> {
+        Ok(paths.collection_dir(if self.destination_resolution_started(paths)? {
+            self.destination
+        } else {
+            self.source
+        }))
+    }
+
+    /// Destination owner only. Do not treat an inaccessible source as absent.
+    /// A returned source must be exclusively acquired by a later integration
+    /// path before retrying an incomplete resolution.
+    pub(crate) fn keep_destination_with_missing_source(&self, paths: &CollectionPaths) -> io::Result<()> {
+        self.validate()?;
+        if self.target != MoveTarget::Collection || self.has_history_placement() {
+            return Err(conflict("Only ordinary whole-playlist moves are supported"));
+        }
+        super::storage::ensure_global_transfer_idle(paths)?;
+        match fs::symlink_metadata(paths.collection_dir(self.source)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(conflict("Source collection still exists")),
+        }
+        let receipt = self.inbox(paths).with_extension("move-done");
+        if !self.marker_matches(receipt.clone())? || self.rejected(paths)? {
+            return Err(conflict("Received move has no unambiguous confirmation"));
+        }
+        sync_existing_receipt(&receipt)?;
+        let marker = self.destination_resolution_path(paths);
+        if !self.destination_resolution_started(paths)? {
+            let destination: super::CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(self.destination))?)?;
+            destination.validate().map_err(io::Error::other)?;
+            if destination.id != self.destination || !destination.playlist_order.contains(&self.snapshot.id) {
+                return Err(conflict("Received playlist is missing"));
+            }
+            let json = paths.playlist_manifest(self.destination, self.snapshot.id);
+            if json.with_extension("pending.json").try_exists()? {
+                return Err(conflict("Received playlist has an unfinished save"));
+            }
+            let original = PlaylistStore::new(paths, self.destination, self.snapshot.id).load()?;
+            if original.externally_edited {
+                return Err(conflict("Received playlist was edited outside MavPlayer"));
+            }
+            sync_existing_receipt(&json)?;
+            sync_existing_receipt(&paths.playlist_m3u8(self.destination, self.snapshot.id))?;
+            persist(paths.collection_dir(self.destination), marker.clone(), &serde_json::to_vec(self)?)?;
+        }
+        sync_existing_receipt(&marker)?;
+        self.commit_keep_both_destination(paths)
+    }
+
+    fn ensure_not_manually_resolving(&self, paths: &CollectionPaths) -> io::Result<()> {
+        if self.destination_resolution_started(paths)? {
+            return Err(conflict("Received playlist is being retained manually"));
+        }
+        if self.source_retained(paths)? {
+            return Err(conflict("Original playlist was retained manually"));
+        }
+        match fs::read(self.manual_resolution_path(paths)) {
+            Ok(bytes) if bytes == serde_json::to_vec(self)? => Err(conflict("Move is awaiting manual resolution")),
+            Ok(_) => Err(conflict("Manual move resolution record conflicts with request")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Only call while holding exclusive access to both collections.
+    /// Retrying an identical barrier is idempotent.
+    fn begin_keep_both_resolution(&self, paths: &CollectionPaths) -> io::Result<()> {
+        let path = self.manual_resolution_path(paths);
+        let bytes = serde_json::to_vec(self)?;
+        match fs::read(&path) {
+            Ok(existing) if existing == bytes => return sync_existing_receipt(&path),
+            Ok(_) => return Err(conflict("Manual move resolution record conflicts with request")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        self.check_keep_both_playlists(paths)?;
+        persist(paths.collection_dir(self.source), path, &bytes)
+    }
+
+    /// Prepare a detached destination pair under both collection locks.
+    /// The original membership and files remain intact until the later commit
+    /// step. The durable plan fixes the new identities across retries.
+    fn prepare_keep_both_destination(&self, paths: &CollectionPaths) -> io::Result<LoadedPlaylist> {
+        if self.destination_resolution_started(paths)? {
+            sync_existing_receipt(&self.destination_resolution_path(paths))?;
+        } else {
+            self.begin_keep_both_resolution(paths)?;
+        }
+        let plan = self.resolution_record(paths, "move-detach-plan")?;
+        let original = PlaylistStore::new(paths, self.destination, self.snapshot.id).load()?;
+        if original.externally_edited {
+            return Err(conflict("Received playlist was edited outside MavPlayer"));
+        }
+        let (before, detached): (PlaylistManifest, PlaylistManifest) = match fs::read(&plan) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut detached = original.manifest.clone();
+                detached.id = super::PlaylistId::new();
+                detached.revision = 1;
+                for entry in &mut detached.entries {
+                    let old = entry.id;
+                    entry.id = PlaylistItemId::new();
+                    if detached.current == Some(old) {
+                        detached.current = Some(entry.id);
+                    }
+                }
+                detached.validate().map_err(io::Error::other)?;
+                let pair = (original.manifest.clone(), detached);
+                persist(self.resolution_root(paths)?, plan.clone(), &serde_json::to_vec(&pair)?)?;
+                pair
+            }
+            Err(err) => return Err(err),
+        };
+        detached.validate().map_err(io::Error::other)?;
+        let mut normalized = detached.clone();
+        normalized.id = before.id;
+        normalized.revision = before.revision;
+        if detached.id == before.id || detached.entries.len() != before.entries.len() {
+            return Err(conflict("Invalid detached playlist identities"));
+        }
+        for (entry, old) in normalized.entries.iter_mut().zip(&before.entries) {
+            if before.entries.iter().any(|previous| previous.id == entry.id) {
+                return Err(conflict("Detached playlist reuses an original item identity"));
+            }
+            if normalized.current == Some(entry.id) {
+                normalized.current = Some(old.id);
+            }
+            entry.id = old.id;
+        }
+        if before != original.manifest || normalized != before || detached.revision != 1 {
+            return Err(conflict("Received playlist or detachment plan changed"));
+        }
+        sync_existing_receipt(&plan)?;
+        let store = PlaylistStore::new(paths, self.destination, detached.id);
+        store.recover()?;
+        let json = paths.playlist_manifest(self.destination, detached.id);
+        let m3u = paths.playlist_m3u8(self.destination, detached.id);
+        if json.try_exists()? || m3u.try_exists()? {
+            let loaded = store.load()?;
+            if loaded.externally_edited || loaded.manifest != detached {
+                return Err(conflict("Detached playlist conflicts with existing data"));
+            }
+            sync_directory(&paths.playlists_dir(self.destination))?;
+            return Ok(loaded);
+        }
+        store.create(detached)
+    }
+
+    /// Manual resolution is distinct from successful source removal.
+    pub(crate) fn manually_resolved(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        let done = self.resolution_record(paths, "move-resolved")?;
+        if !self.marker_matches(done)? {
+            return Ok(false);
+        }
+        if !self.destination_resolution_started(paths)? && !self.marker_matches(self.manual_resolution_path(paths))? {
+            return Err(conflict("Manual move resolution has no protective record"));
+        }
+        Ok(true)
+    }
+
+    /// Both collection owners must be exclusively held, with no live drafts.
+    /// Record the old destination pair before changing membership. No source
+    /// playlist is removed here.
+    pub(crate) fn commit_keep_both_destination(&self, paths: &CollectionPaths) -> io::Result<()> {
+        if self.destination_resolution_started(paths)? {
+            match fs::symlink_metadata(paths.collection_dir(self.source)) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(_) => return Err(conflict("Source collection returned during resolution")),
+            }
+        }
+        if self.manually_resolved(paths)? {
+            return self.cleanup_keep_both_destination(paths);
+        }
+        super::storage::ensure_global_transfer_idle(paths)?;
+        let detached = self.prepare_keep_both_destination(paths)?;
+        if !self.destination_resolution_started(paths)? {
+            let source: super::CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(self.source))?)?;
+            source.validate().map_err(io::Error::other)?;
+            if source.id != self.source
+                || !source.playlist_order.contains(&self.snapshot.id)
+                || self.outbox(paths).with_extension("source-cleanup").try_exists()?
+                || self.source_completed(paths)?
+            {
+                return Err(conflict("Original playlist is no longer available for resolution"));
+            }
+        }
+        let path = paths.collection_manifest(self.destination);
+        let mut destination: super::CollectionManifest = serde_json::from_slice(&fs::read(&path)?)?;
+        destination.validate().map_err(io::Error::other)?;
+        if destination.id != self.destination {
+            return Err(conflict("Destination collection identity changed"));
+        }
+        let old = self.snapshot.id;
+        let new = detached.manifest.id;
+        let cleanup = self.resolution_record(paths, "move-detach-cleanup")?;
+        let json = paths.playlist_manifest(self.destination, old);
+        let m3u = paths.playlist_m3u8(self.destination, old);
+        let pair = (fs::read(&json)?, fs::read(&m3u)?);
+        persist(self.resolution_root(paths)?, cleanup, &serde_json::to_vec(&pair)?)?;
+        match (destination.playlist_order.contains(&old), destination.playlist_order.contains(&new)) {
+            (true, false) => {
+                for id in &mut destination.playlist_order {
+                    if *id == old {
+                        *id = new;
+                    }
+                }
+                if destination.active_playlist == Some(old) {
+                    destination.active_playlist = Some(new);
+                }
+                destination.validate().map_err(io::Error::other)?;
+                write_atomic(&path, &serde_json::to_vec_pretty(&destination)?)?;
+            }
+            (false, true) => {} // Membership was already committed before interruption.
+            _ => return Err(conflict("Destination playlist membership conflicts with resolution")),
+        }
+        sync_directory(&paths.collection_dir(self.destination))?;
+        persist(
+            self.resolution_root(paths)?,
+            self.resolution_record(paths, "move-resolved")?,
+            &serde_json::to_vec(self)?,
+        )?;
+        self.cleanup_keep_both_destination(paths)
+    }
+
+    /// Retryable cleanup of the exact old destination pair, never media files.
+    /// Both collection owners must remain exclusively held.
+    fn cleanup_keep_both_destination(&self, paths: &CollectionPaths) -> io::Result<()> {
+        if !self.manually_resolved(paths)? {
+            return Err(conflict("Manual move resolution is not committed"));
+        }
+        sync_existing_receipt(&self.resolution_record(paths, "move-resolved")?)?;
+        let finished = self.resolution_record(paths, "move-detach-cleaned")?;
+        if self.marker_matches(finished.clone())? {
+            return sync_existing_receipt(&finished);
+        }
+        let cleanup = self.resolution_record(paths, "move-detach-cleanup")?;
+        let pair: (Vec<u8>, Vec<u8>) = serde_json::from_slice(&fs::read(&cleanup)?)?;
+        sync_existing_receipt(&cleanup)?;
+        let plan = self.resolution_record(paths, "move-detach-plan")?;
+        let (before, detached): (PlaylistManifest, PlaylistManifest) = serde_json::from_slice(&fs::read(&plan)?)?;
+        sync_existing_receipt(&plan)?;
+        before.validate().map_err(io::Error::other)?;
+        detached.validate().map_err(io::Error::other)?;
+        let old = self.snapshot.id;
+        let destination: super::CollectionManifest =
+            serde_json::from_slice(&fs::read(paths.collection_manifest(self.destination))?)?;
+        destination.validate().map_err(io::Error::other)?;
+        if destination.id != self.destination
+            || before.id != old
+            || detached.id == old
+            || !destination.playlist_order.contains(&detached.id)
+            || destination.playlist_order.contains(&old)
+            || serde_json::from_slice::<PlaylistManifest>(&pair.0)? != before
+        {
+            return Err(conflict("Destination membership conflicts with manual move cleanup"));
+        }
+        // A missing or changed replacement must not lead to deletion of
+        // the remaining original evidence.
+        let replacement = PlaylistStore::new(paths, self.destination, detached.id).load()?;
+        if replacement.externally_edited || replacement.manifest != detached {
+            return Err(conflict("Detached destination playlist changed before cleanup"));
+        }
+        sync_existing_receipt(&paths.playlist_manifest(self.destination, detached.id))?;
+        sync_existing_receipt(&paths.playlist_m3u8(self.destination, detached.id))?;
+        let json = paths.playlist_manifest(self.destination, old);
+        let m3u = paths.playlist_m3u8(self.destination, old);
+        if json.with_extension("pending.json").try_exists()? {
+            return Err(conflict("Old destination playlist has an unfinished save"));
+        }
+        // Validate both files before deleting either one.
+        for (file, expected) in [(&json, &pair.0), (&m3u, &pair.1)] {
+            match fs::read(file) {
+                Ok(actual) if actual == *expected => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(_) => return Err(conflict("Old destination playlist changed after resolution")),
+            }
+        }
+        sync_directory(&paths.collection_dir(self.destination))?;
+        for (file, expected) in [(&m3u, &pair.1), (&json, &pair.0)] {
+            match fs::read(file) {
+                Ok(actual) if actual == *expected => fs::remove_file(file)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(_) => return Err(conflict("Old destination playlist changed after resolution")),
+            }
+        }
+        sync_directory(&paths.playlists_dir(self.destination))?;
+        persist(self.resolution_root(paths)?, finished, &serde_json::to_vec(self)?)
+    }
+
+    /// Advisory preflight for a future explicit keep-both resolution. This
+    /// does not authorize writes: the checks must be repeated under both
+    /// collection owners' exclusive access before committing a resolution.
+    pub(crate) fn check_keep_both_playlists(&self, paths: &CollectionPaths) -> io::Result<()> {
+        if self.target != MoveTarget::Collection || self.has_history_placement() {
+            return Err(conflict("Only ordinary whole-playlist moves are supported"));
+        }
+        super::storage::ensure_global_transfer_idle(paths)?;
+        if self.state(paths)? != MoveState::Received {
+            return Err(conflict("The move is not awaiting source removal"));
+        }
+        if self.outbox(paths).with_extension("source-cleanup").try_exists()? {
+            return Err(conflict("Removal of the original playlist has already started"));
+        }
+        for collection in [self.source, self.destination] {
+            let manifest: super::CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(collection))?)?;
+            manifest.validate().map_err(io::Error::other)?;
+            if manifest.id != collection || !manifest.playlist_order.contains(&self.snapshot.id) {
+                return Err(conflict("One of the playlists is no longer in its collection"));
+            }
+            if paths.playlist_manifest(collection, self.snapshot.id).with_extension("pending.json").try_exists()? {
+                return Err(conflict("A playlist has an unfinished save"));
+            }
+            let loaded = PlaylistStore::new(paths, collection, self.snapshot.id).load()?;
+            if loaded.externally_edited {
+                return Err(conflict("One of the playlists was edited outside MavPlayer"));
+            }
+        }
+        Ok(())
+    }
+
     /// Source owner only. A matching receipt is necessary, but not sufficient:
     /// session integration must also check runtime state and transact deletion.
     #[cfg(test)]
@@ -1166,11 +1576,72 @@ pub(crate) fn unfinished_import(
                     && selected.is_none_or(|selected| request.selected.iter().any(|id| selected.contains(id)))
             }
         };
-        if relevant && !request.source_completed(paths)? {
+        if relevant && !request.source_completed(paths)? && !request.manually_resolved(paths)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Read terminal move receipts without changing protocol state.
+pub(super) fn move_history(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+) -> io::Result<Vec<super::transaction_history::HistoryRow>> {
+    use super::transaction_history::{HistoryRow, records, terminal_time};
+    let mut rows = Vec::new();
+    for (directory, extensions) in
+        [("outbox", &["source-done", "move-rejected"][..]), ("inbox", &["move-done", "move-rejected"][..])]
+    {
+        for path in records(paths, collection, directory, extensions)? {
+            let request: MoveRequest = serde_json::from_slice(&fs::read(&path)?)?;
+            request.validate()?;
+            let base = if directory == "outbox" { request.outbox(paths) } else { request.inbox(paths) };
+            if base.with_extension(path.extension().unwrap()) != path {
+                continue;
+            }
+            // Manual resolution has a different terminal protocol, not a successful move.
+            if request.manually_resolved(paths)? || request.source_retained(paths)? {
+                continue;
+            }
+            let status = match request.state(paths) {
+                Ok(MoveState::Completed) => "Committed",
+                Ok(MoveState::Cancelled) => "Cancelled",
+                Ok(_) => continue,
+                Err(err) => {
+                    log::warn!("Could not classify historical move {}: {err}", request.id);
+                    continue;
+                }
+            };
+            if directory == "inbox" && base.try_exists()? {
+                continue;
+            }
+            if (status == "Cancelled") != path.extension().is_some_and(|ext| ext == "move-rejected") {
+                continue;
+            }
+            let label = match request.target {
+                MoveTarget::Collection => format!("Move playlist '{}'", request.snapshot.name),
+                MoveTarget::Playlist(_) => {
+                    format!("Move {} items from '{}'", request.selected.len(), request.snapshot.name)
+                }
+            };
+            let source_terminal = request.outbox(paths).with_extension(if status == "Cancelled" {
+                "move-rejected"
+            } else {
+                "source-done"
+            });
+            let destination_terminal =
+                request.inbox(paths).with_extension(if status == "Cancelled" { "move-rejected" } else { "move-done" });
+            let terminal_at = terminal_time(&[&source_terminal, &destination_terminal]);
+            rows.push(HistoryRow {
+                terminal_at,
+                key: format!("move-{}", request.id),
+                label: format!("{label} - {} → {}", request.source, request.destination),
+                status,
+            });
+        }
+    }
+    Ok(rows)
 }
 
 /// Read immutable, correctly addressed request files. Invalid requests stay
@@ -1216,10 +1687,52 @@ pub(crate) fn requests(
             log::warn!("Invalid transfer request retained: {}", path.display());
             continue;
         }
-        if request.rejection_delivered(paths)? || (!inbound && request.source_completed(paths)?) {
+        if request.manually_resolved(paths)?
+            || request.rejection_delivered(paths)?
+            || (!inbound && (request.source_completed(paths)? || request.source_retained(paths)?))
+        {
             continue;
         }
         result.push(request);
+    }
+    result.sort_by_key(|request| request.id);
+    Ok(result)
+}
+
+/// Include received moves whose incoming request was already removed after
+/// notification. These receipts still protect destination items until the
+/// source completes cleanup. This reader is for diagnostics, not execution.
+pub(crate) fn incoming_move_status_requests(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+) -> io::Result<Vec<MoveRequest>> {
+    let mut result = requests(paths, collection, true)?;
+    let inbox = paths.collection_dir(collection).join("inbox");
+    let entries = match fs::read_dir(inbox) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(result),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("move-done") {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let request: MoveRequest = serde_json::from_slice(&bytes)?;
+        request.validate()?;
+        if request.destination != collection
+            || request.inbox(paths).with_extension("move-done") != path
+            || serde_json::to_vec(&request)? != bytes
+        {
+            return Err(conflict("Invalid move confirmation"));
+        }
+        if !request.source_completed(paths)?
+            && !request.manually_resolved(paths)?
+            && !result.iter().any(|row| row.id == request.id)
+        {
+            result.push(request);
+        }
     }
     result.sort_by_key(|request| request.id);
     Ok(result)
@@ -1243,7 +1756,9 @@ pub(super) fn protect_cache_request(
         return Err(conflict("Invalid cache protection move request path"));
     }
     if path.extension().is_some_and(|ext| ext == "move")
-        && (request.source_completed(paths)? || request.rejection_delivered(paths)?)
+        && (request.source_completed(paths)?
+            || request.rejection_delivered(paths)?
+            || request.manually_resolved(paths)?)
     {
         return Ok(());
     }
@@ -1329,6 +1844,298 @@ mod tests {
         assert!(next.import_destination(&paths, &mut destination).unwrap().is_some());
         assert!(next.has_receipt(&paths).unwrap());
         assert_eq!(next.state(&paths).unwrap(), MoveState::Received);
+    }
+
+    #[test]
+    fn move_protocol_manual_resolution_barrier_preserves_both_playlists() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-resolve-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let mut source = CollectionManifest::new("Source".into());
+        let mut destination = CollectionManifest::new("Destination".into());
+        let playlist = PlaylistManifest::new("Videos".into());
+        let other = PlaylistManifest::new("Other".into());
+        source.playlist_order.extend([other.id, playlist.id]);
+        source.active_playlist = Some(other.id);
+        PlaylistStore::new(&paths, source.id, other.id).create(other).unwrap();
+        let store = PlaylistStore::new(&paths, source.id, playlist.id);
+        let loaded = store.create(playlist).unwrap();
+        for collection in [&source, &destination] {
+            write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec(collection).unwrap()).unwrap();
+        }
+        let request =
+            MoveRequest::new(source.id, destination.id, MoveTarget::Collection, loaded.manifest.clone(), vec![])
+                .unwrap();
+        request.stage(&paths, &loaded).unwrap();
+        assert!(request.begin_keep_both_resolution(&paths).is_err());
+        request.publish(&paths).unwrap();
+        let received = request.import_destination(&paths, &mut destination).unwrap().unwrap();
+        request.notify_source(&paths).unwrap();
+        request.begin_keep_both_resolution(&paths).unwrap();
+        request.begin_keep_both_resolution(&paths).unwrap();
+        assert!(!request.source_completed(&paths).unwrap());
+        assert!(request.publish(&paths).is_err());
+        assert!(request.import_destination(&paths, &mut destination).is_err());
+        assert!(request.request_cancel(&paths).is_err());
+        assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
+        assert!(unfinished_import(&paths, destination.id, loaded.manifest.id, None).unwrap());
+        assert_eq!(store.load().unwrap().manifest, loaded.manifest);
+        assert_eq!(
+            PlaylistStore::new(&paths, destination.id, loaded.manifest.id).load().unwrap().manifest,
+            received.manifest
+        );
+        assert!(source.playlist_order.contains(&loaded.manifest.id));
+        assert!(destination.playlist_order.contains(&loaded.manifest.id));
+        // A conflicting marker must also stop ordinary processing and remain intact.
+        let marker = request.manual_resolution_path(&paths);
+        write_atomic(&marker, b"conflicting resolution").unwrap();
+        assert!(request.begin_keep_both_resolution(&paths).is_err());
+        assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"conflicting resolution");
+    }
+
+    #[test]
+    fn move_protocol_retain_source_when_destination_missing() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-retain-source-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let mut source = CollectionManifest::new("Source".into());
+        let mut destination = CollectionManifest::new("Destination".into());
+        let playlist = PlaylistManifest::new("Videos".into());
+        let other = PlaylistManifest::new("Other".into());
+        source.playlist_order.extend([other.id, playlist.id]);
+        source.active_playlist = Some(other.id);
+        PlaylistStore::new(&paths, source.id, other.id).create(other).unwrap();
+        let store = PlaylistStore::new(&paths, source.id, playlist.id);
+        let loaded = store.create(playlist).unwrap();
+        for collection in [&source, &destination] {
+            write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec(collection).unwrap()).unwrap();
+        }
+        let request =
+            MoveRequest::new(source.id, destination.id, MoveTarget::Collection, loaded.manifest.clone(), vec![])
+                .unwrap();
+        request.stage(&paths, &loaded).unwrap();
+        request.publish(&paths).unwrap();
+        request.import_destination(&paths, &mut destination).unwrap().unwrap();
+        request.notify_source(&paths).unwrap();
+        assert!(request.retain_source_with_missing_destination(&paths).is_err());
+        let destination_dir = paths.collection_dir(destination.id);
+        let removed = temp.0.join("offline-destination");
+        fs::rename(&destination_dir, &removed).unwrap();
+        request.retain_source_with_missing_destination(&paths).unwrap();
+        request.retain_source_with_missing_destination(&paths).unwrap();
+        assert!(request.source_retained(&paths).unwrap());
+        assert!(!request.manually_resolved(&paths).unwrap());
+        assert!(requests(&paths, source.id, false).unwrap().is_empty());
+        assert_eq!(store.load().unwrap().manifest, loaded.manifest);
+        fs::rename(&removed, &destination_dir).unwrap();
+        assert!(request.publish(&paths).is_err());
+        assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
+        assert!(unfinished_import(&paths, destination.id, loaded.manifest.id, None).unwrap());
+        assert_eq!(incoming_move_status_requests(&paths, destination.id).unwrap(), vec![request]);
+    }
+
+    #[test]
+    fn move_protocol_keep_destination_when_source_missing() {
+        for interrupted in [false, true] {
+            let temp = Temp(std::env::temp_dir().join(format!("mav-retain-destination-{}", Uuid::new_v4())));
+            let paths = CollectionPaths::new(&temp.0);
+            let mut source = CollectionManifest::new("Source".into());
+            let mut destination = CollectionManifest::new("Destination".into());
+            let mut playlist = PlaylistManifest::new("Videos".into());
+            let entry = PlaylistEntry::new(MediaSource::File(temp.0.join("video.mp4")));
+            playlist.current = Some(entry.id);
+            playlist.entries.push(entry);
+            let other = PlaylistManifest::new("Other".into());
+            source.playlist_order.extend([other.id, playlist.id]);
+            source.active_playlist = Some(other.id);
+            PlaylistStore::new(&paths, source.id, other.id).create(other).unwrap();
+            let store = PlaylistStore::new(&paths, source.id, playlist.id);
+            let loaded = store.create(playlist).unwrap();
+            for collection in [&source, &destination] {
+                write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec(collection).unwrap())
+                    .unwrap();
+            }
+            let request =
+                MoveRequest::new(source.id, destination.id, MoveTarget::Collection, loaded.manifest.clone(), vec![])
+                    .unwrap();
+            request.stage(&paths, &loaded).unwrap();
+            request.publish(&paths).unwrap();
+            request.import_destination(&paths, &mut destination).unwrap().unwrap();
+            request.notify_source(&paths).unwrap();
+            assert!(request.keep_destination_with_missing_source(&paths).is_err());
+            let source_dir = paths.collection_dir(source.id);
+            let removed = temp.0.join("offline-source");
+            fs::rename(&source_dir, &removed).unwrap();
+            let prepared = if interrupted {
+                // Simulate interruption after preparing the replacement, but
+                // before committing collection membership.
+                persist(
+                    paths.collection_dir(destination.id),
+                    request.destination_resolution_path(&paths),
+                    &serde_json::to_vec(&request).unwrap(),
+                )
+                .unwrap();
+                let prepared = request.prepare_keep_both_destination(&paths).unwrap();
+                assert!(!request.manually_resolved(&paths).unwrap());
+                Some(prepared.manifest)
+            } else {
+                None
+            };
+            request.keep_destination_with_missing_source(&paths).unwrap();
+            request.keep_destination_with_missing_source(&paths).unwrap();
+            assert!(request.manually_resolved(&paths).unwrap());
+            assert!(!source_dir.exists());
+            let disk: CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(destination.id)).unwrap()).unwrap();
+            assert_eq!(disk.playlist_order.len(), 1);
+            let new_id = disk.playlist_order[0];
+            assert_ne!(new_id, loaded.manifest.id);
+            let detached = PlaylistStore::new(&paths, destination.id, new_id).load().unwrap();
+            if let Some(prepared) = prepared {
+                assert_eq!(detached.manifest, prepared);
+            }
+            assert_ne!(detached.manifest.entries[0].id, loaded.manifest.entries[0].id);
+            assert_eq!(detached.manifest.entries[0].source, loaded.manifest.entries[0].source);
+            assert!(!unfinished_import(&paths, destination.id, new_id, None).unwrap());
+            assert!(incoming_move_status_requests(&paths, destination.id).unwrap().is_empty());
+            fs::rename(&removed, &source_dir).unwrap();
+            assert!(request.publish(&paths).is_err());
+            assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
+            assert!(requests(&paths, source.id, false).unwrap().is_empty());
+            assert_eq!(store.load().unwrap().manifest, loaded.manifest);
+        }
+    }
+
+    #[test]
+    fn move_protocol_keep_both_prepares_stable_detached_identity() {
+        let temp = Temp(std::env::temp_dir().join(format!("mav-detach-{}", Uuid::new_v4())));
+        let paths = CollectionPaths::new(&temp.0);
+        let mut source = CollectionManifest::new("Source".into());
+        let mut destination = CollectionManifest::new("Destination".into());
+        let mut playlist = PlaylistManifest::new("Videos".into());
+        let mut entry = PlaylistEntry::new(MediaSource::File(temp.0.join("video.mp4")));
+        entry.custom_title = Some("My title".into());
+        playlist.current = Some(entry.id);
+        playlist.position = Some(12.0);
+        playlist.entries.push(entry);
+        source.playlist_order.push(playlist.id);
+        source.active_playlist = Some(playlist.id);
+        let loaded = PlaylistStore::new(&paths, source.id, playlist.id).create(playlist).unwrap();
+        for collection in [&source, &destination] {
+            write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec(collection).unwrap()).unwrap();
+        }
+        let request =
+            MoveRequest::new(source.id, destination.id, MoveTarget::Collection, loaded.manifest.clone(), vec![])
+                .unwrap();
+        request.stage(&paths, &loaded).unwrap();
+        request.publish(&paths).unwrap();
+        let received = request.import_destination(&paths, &mut destination).unwrap().unwrap();
+        request.notify_source(&paths).unwrap();
+        let detached = request.prepare_keep_both_destination(&paths).unwrap();
+        assert_ne!(detached.manifest.id, received.manifest.id);
+        assert_ne!(detached.manifest.entries[0].id, received.manifest.entries[0].id);
+        assert_eq!(detached.manifest.current, Some(detached.manifest.entries[0].id));
+        assert_eq!(detached.manifest.position, received.manifest.position);
+        assert_eq!(detached.manifest.entries[0].custom_title, received.manifest.entries[0].custom_title);
+        assert_eq!(detached.manifest.entries[0].source, received.manifest.entries[0].source);
+        assert_eq!(request.prepare_keep_both_destination(&paths).unwrap().manifest, detached.manifest);
+        assert!(!destination.playlist_order.contains(&detached.manifest.id));
+        assert_eq!(
+            PlaylistStore::new(&paths, destination.id, received.manifest.id).load().unwrap().manifest,
+            received.manifest
+        );
+        assert_eq!(PlaylistStore::new(&paths, source.id, loaded.manifest.id).load().unwrap().manifest, loaded.manifest);
+        assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
+        let store = PlaylistStore::new(&paths, destination.id, detached.manifest.id);
+        let mut changed = store.load().unwrap();
+        changed.manifest.name = "Changed".into();
+        store.save(&mut changed).unwrap();
+        assert!(request.prepare_keep_both_destination(&paths).is_err());
+        assert_eq!(store.load().unwrap().manifest, changed.manifest);
+    }
+
+    #[test]
+    fn move_protocol_keep_both_commits_membership() {
+        for interrupted in [false, true] {
+            let temp = Temp(std::env::temp_dir().join(format!("mav-detach-{}", Uuid::new_v4())));
+            let paths = CollectionPaths::new(&temp.0);
+            let mut source = CollectionManifest::new("Source".into());
+            let mut destination = CollectionManifest::new("Destination".into());
+            let mut playlist = PlaylistManifest::new("Videos".into());
+            let mut entry = PlaylistEntry::new(MediaSource::File(temp.0.join("video.mp4")));
+            entry.custom_title = Some("My title".into());
+            playlist.current = Some(entry.id);
+            playlist.position = Some(12.0);
+            playlist.entries.push(entry);
+            source.playlist_order.push(playlist.id);
+            source.active_playlist = Some(playlist.id);
+            let loaded = PlaylistStore::new(&paths, source.id, playlist.id).create(playlist).unwrap();
+            for collection in [&source, &destination] {
+                write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec(collection).unwrap())
+                    .unwrap();
+            }
+            let request =
+                MoveRequest::new(source.id, destination.id, MoveTarget::Collection, loaded.manifest.clone(), vec![])
+                    .unwrap();
+            request.stage(&paths, &loaded).unwrap();
+            request.publish(&paths).unwrap();
+            let received = request.import_destination(&paths, &mut destination).unwrap().unwrap();
+            request.notify_source(&paths).unwrap();
+            let detached = request.prepare_keep_both_destination(&paths).unwrap();
+            if interrupted {
+                let mut next = destination.clone();
+                for id in &mut next.playlist_order {
+                    if *id == received.manifest.id {
+                        *id = detached.manifest.id;
+                    }
+                }
+                if next.active_playlist == Some(received.manifest.id) {
+                    next.active_playlist = Some(detached.manifest.id);
+                }
+                write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&next).unwrap()).unwrap();
+            }
+            request.commit_keep_both_destination(&paths).unwrap();
+            assert!(request.manually_resolved(&paths).unwrap());
+            let old_json = paths.playlist_manifest(destination.id, received.manifest.id);
+            let old_m3u = paths.playlist_m3u8(destination.id, received.manifest.id);
+            assert!(!old_json.exists());
+            assert!(!old_m3u.exists());
+            // Reconstruct the state just after resolution and before old
+            // pair cleanup. Changed data must not be deleted.
+            let cleanup = request.outbox(&paths).with_extension("move-detach-cleanup");
+            let pair: (Vec<u8>, Vec<u8>) = serde_json::from_slice(&fs::read(cleanup).unwrap()).unwrap();
+            fs::remove_file(request.outbox(&paths).with_extension("move-detach-cleaned")).unwrap();
+            fs::write(&old_json, &pair.0).unwrap();
+            fs::write(&old_m3u, b"changed data").unwrap();
+            assert!(request.commit_keep_both_destination(&paths).is_err());
+            assert_eq!(fs::read(&old_json).unwrap(), pair.0);
+            assert_eq!(fs::read(&old_m3u).unwrap(), b"changed data");
+            // Simulate interruption after deleting the old M3U8.
+            fs::remove_file(&old_m3u).unwrap();
+            request.commit_keep_both_destination(&paths).unwrap();
+            assert!(!old_json.exists());
+            assert!(!old_m3u.exists());
+            // A later file at the old path must not be deleted by a retry.
+            fs::write(&old_json, b"unrelated data").unwrap();
+            request.commit_keep_both_destination(&paths).unwrap();
+            assert_eq!(fs::read(&old_json).unwrap(), b"unrelated data");
+            assert!(!request.source_completed(&paths).unwrap());
+            let disk: CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(destination.id)).unwrap()).unwrap();
+            assert!(disk.playlist_order.contains(&detached.manifest.id));
+            assert!(!disk.playlist_order.contains(&received.manifest.id));
+            assert!(requests(&paths, source.id, false).unwrap().is_empty());
+            assert!(incoming_move_status_requests(&paths, destination.id).unwrap().is_empty());
+            assert!(!unfinished_import(&paths, destination.id, received.manifest.id, None).unwrap());
+            assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
+            assert_eq!(
+                PlaylistStore::new(&paths, source.id, loaded.manifest.id).load().unwrap().manifest,
+                loaded.manifest
+            );
+            assert_eq!(
+                PlaylistStore::new(&paths, destination.id, detached.manifest.id).load().unwrap().manifest,
+                detached.manifest
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,21 @@
 //! Durable, immutable copy requests. Only the collection owner imports them.
-use super::storage::{PlaylistStore, create_dir_all_durable, rename_durable, sync_directory, sync_existing_receipt, write_atomic};
+use super::storage::{
+    PlaylistStore, create_dir_all_durable, rename_durable, sync_directory, sync_existing_receipt, write_atomic,
+};
 use super::{CollectionId, CollectionManifest, CollectionPaths, PlaylistManifest};
 use std::{fs, io};
+
+// Keep the terminal evidence durable before discarding a repeated request.
+// A failed sync must leave the request available for a later retry.
+fn discard_repeated_request(
+    request: &std::path::Path,
+    receipt: &std::path::Path,
+    sync: impl FnOnce(&std::path::Path) -> io::Result<()>,
+) -> io::Result<()> {
+    sync(receipt)?;
+    fs::remove_file(request)?;
+    sync_directory(request.parent().unwrap())
+}
 
 pub(crate) fn enqueue(paths: &CollectionPaths, target: CollectionId, manifest: &PlaylistManifest) -> io::Result<()> {
     manifest.validate().map_err(io::Error::other)?;
@@ -11,6 +25,61 @@ pub(crate) fn enqueue(paths: &CollectionPaths, target: CollectionId, manifest: &
     create_dir_all_durable(&inbox)?;
     sync_directory(&root)?;
     write_atomic(&inbox.join(format!("{}.json", manifest.id)), &serde_json::to_vec(manifest)?)
+}
+
+/// Terminal incoming copies only; direct copies have no equivalent request log.
+pub(super) fn copy_history(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+) -> io::Result<Vec<super::transaction_history::HistoryRow>> {
+    use super::transaction_history::{HistoryRow, records, terminal_time};
+    let mut rows = Vec::new();
+    for path in records(paths, collection, "inbox", &["done", "copy-cancelled", "items-done", "items-cancelled"])? {
+        let ext = path.extension().and_then(|v| v.to_str()).unwrap();
+        let Some(id) = path.file_stem().and_then(|v| v.to_str()).and_then(|v| uuid::Uuid::parse_str(v).ok()) else {
+            continue;
+        };
+        let items = ext.starts_with("items-");
+        let cancelled = ext.ends_with("cancelled");
+        let request = path.with_extension(if items { "items" } else { "json" });
+        if request.try_exists()?
+            || path
+                .with_extension(if items {
+                    if cancelled { "items-done" } else { "items-cancelled" }
+                } else if cancelled {
+                    "done"
+                } else {
+                    "copy-cancelled"
+                })
+                .try_exists()?
+        {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let label = if items {
+            let request: ItemRequest = serde_json::from_slice(&bytes)?;
+            if request.version != 1 || request.entries.is_empty() {
+                continue;
+            }
+            format!("Copy {} items into playlist {}", request.entries.len(), request.target)
+        } else {
+            let manifest: PlaylistManifest = serde_json::from_slice(&bytes)?;
+            if manifest.id.to_string() != id.to_string() || manifest.validate().is_err() {
+                continue;
+            }
+            format!("Copy playlist '{}'", manifest.name)
+        };
+        if cancelled && path.with_extension(if items { "items-result" } else { "copy-result" }).try_exists()? {
+            continue;
+        }
+        rows.push(HistoryRow {
+            key: format!("copy-{ext}-{id}"),
+            label,
+            terminal_at: terminal_time(&[&path]),
+            status: if cancelled { "Cancelled" } else { "Committed" },
+        });
+    }
+    Ok(rows)
 }
 
 /// Result of a whole-playlist copy, separate from the immutable request receipt.
@@ -113,7 +182,7 @@ pub(crate) fn cancel_pending_copy(
         if fs::read(&cancelled)? != bytes {
             return Err(io::Error::other("Copy request conflicts with cancellation receipt"));
         }
-        fs::remove_file(&request)?;
+        discard_repeated_request(&request, &cancelled, sync_existing_receipt)?;
     } else {
         rename_durable(&request, &cancelled)?;
     }
@@ -171,8 +240,7 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
                 return Err(io::Error::other("Copy request conflicts with cancellation receipt"));
             }
             // A replay of an already cancelled request must not create a copy.
-            fs::remove_file(&path)?;
-            sync_directory(&inbox)?;
+            discard_repeated_request(&path, &cancelled, sync_existing_receipt)?;
             continue;
         }
         let receipt = path.with_extension("done");
@@ -181,8 +249,7 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
             if fs::read(&receipt)? != fs::read(&path)? {
                 return Err(io::Error::other("Import request conflicts with its receipt"));
             }
-            fs::remove_file(&path)?;
-            sync_directory(&inbox)?;
+            discard_repeated_request(&path, &receipt, sync_existing_receipt)?;
             continue;
         }
         // The result is published only after the playlist and membership commit.
@@ -371,7 +438,7 @@ pub(crate) fn cancel_item_copy(
         if fs::read(&cancelled)? != bytes {
             return Err(io::Error::other("Item cancellation conflicts with request"));
         }
-        fs::remove_file(&path)?;
+        discard_repeated_request(&path, &cancelled, sync_existing_receipt)?;
     } else {
         rename_durable(&path, &cancelled)?;
     }
@@ -446,8 +513,7 @@ pub(crate) fn import_items(
             {
                 return Err(io::Error::other("Item request conflicts with cancellation"));
             }
-            fs::remove_file(&path)?;
-            sync_directory(&inbox)?;
+            discard_repeated_request(&path, &cancelled, sync_existing_receipt)?;
             continue;
         }
         let receipt = path.with_extension("items-done");
@@ -455,8 +521,7 @@ pub(crate) fn import_items(
             if fs::read(&receipt)? != bytes {
                 return Err(io::Error::other("Item request conflicts with receipt"));
             }
-            fs::remove_file(&path)?;
-            sync_directory(&inbox)?;
+            discard_repeated_request(&path, &receipt, sync_existing_receipt)?;
             continue;
         }
         let Ok(request) = serde_json::from_slice::<ItemRequest>(&bytes) else { continue };
@@ -636,6 +701,105 @@ pub(super) fn protect_cache_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_copy_cleanup_retains_terminal_evidence() {
+        let root = std::env::temp_dir().join(format!("mav-copy-cleanup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        for (request_ext, receipt_ext) in
+            [("json", "done"), ("json", "copy-cancelled"), ("items", "items-done"), ("items", "items-cancelled")]
+        {
+            let request = root.join(format!("request.{request_ext}"));
+            let receipt = request.with_extension(receipt_ext);
+            fs::write(&request, b"original request").unwrap();
+            fs::write(&receipt, b"original request").unwrap();
+            assert!(
+                discard_repeated_request(&request, &receipt, |path| {
+                    assert_eq!(path, receipt.as_path());
+                    Err(io::Error::other("simulated receipt sync failure"))
+                })
+                .is_err()
+            );
+            assert_eq!(fs::read(&request).unwrap(), b"original request");
+            assert_eq!(fs::read(&receipt).unwrap(), b"original request");
+            discard_repeated_request(&request, &receipt, sync_existing_receipt).unwrap();
+            assert!(!request.exists());
+            assert_eq!(fs::read(&receipt).unwrap(), b"original request");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transaction_history_retention_preserves_copy_evidence() {
+        use super::super::transaction_history::{expire_history, retention_days, set_retention_days, visible};
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("mavplayer-history-expiry-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut collection = CollectionManifest::new("Destination".into());
+        let committed = PlaylistManifest::new("Committed".into());
+        let pending = PlaylistManifest::new("Pending".into());
+        enqueue(&paths, collection.id, &committed).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        enqueue(&paths, collection.id, &pending).unwrap();
+        assert_eq!(retention_days(&paths, collection.id).unwrap(), 30);
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(31 * 86_400);
+        assert_eq!(expire_history(&paths, collection.id, now).unwrap(), 0);
+        set_retention_days(&paths, collection.id, 0).unwrap();
+        assert_eq!(expire_history(&paths, collection.id, later).unwrap(), 0);
+        assert_eq!(visible(&paths, collection.id).unwrap().len(), 1);
+        set_retention_days(&paths, collection.id, 30).unwrap();
+        assert_eq!(expire_history(&paths, collection.id, later).unwrap(), 1);
+        assert_eq!(expire_history(&paths, collection.id, later).unwrap(), 0);
+        assert!(visible(&paths, collection.id).unwrap().is_empty());
+        let inbox = paths.collection_dir(collection.id).join("inbox");
+        assert!(inbox.join(format!("{}.done", committed.id)).is_file());
+        assert!(inbox.join(format!("{}.copy-result", committed.id)).is_file());
+        assert!(inbox.join(format!("{}.json", pending.id)).is_file());
+        enqueue(&paths, collection.id, &committed).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        assert_eq!(collection.playlist_order.len(), 2);
+        assert!(collection.playlist_order.contains(&committed.id));
+        assert!(collection.playlist_order.contains(&pending.id));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transfer_history_dismiss_preserves_copy_evidence() {
+        use super::super::transaction_history::{dismiss, visible};
+        let root = std::env::temp_dir().join(format!("mavplayer-transfer-history-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut collection = CollectionManifest::new("Destination".into());
+        let committed = PlaylistManifest::new("Committed".into());
+        enqueue(&paths, collection.id, &committed).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        let cancelled = PlaylistManifest::new("Cancelled".into());
+        enqueue(&paths, collection.id, &cancelled).unwrap();
+        assert_eq!(cancel_pending_copy(&paths, &collection, cancelled.id).unwrap(), CopyCancellation::Cancelled);
+        let pending = PlaylistManifest::new("Pending".into());
+        enqueue(&paths, collection.id, &pending).unwrap();
+        let rows = visible(&paths, collection.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        let key = rows.iter().find(|row| row.status == "Committed").unwrap().key.clone();
+        assert_eq!(dismiss(&paths, collection.id, Some(&key)).unwrap(), 1);
+        assert_eq!(visible(&paths, collection.id).unwrap().len(), 1);
+        assert_eq!(dismiss(&paths, collection.id, None).unwrap(), 1);
+        assert!(visible(&paths, collection.id).unwrap().is_empty());
+        assert_eq!(dismiss(&paths, collection.id, None).unwrap(), 0);
+        let inbox = paths.collection_dir(collection.id).join("inbox");
+        assert!(inbox.join(format!("{}.done", committed.id)).is_file());
+        assert!(inbox.join(format!("{}.copy-result", committed.id)).is_file());
+        assert!(inbox.join(format!("{}.copy-cancelled", cancelled.id)).is_file());
+        assert!(inbox.join(format!("{}.json", pending.id)).is_file());
+        enqueue(&paths, collection.id, &committed).unwrap();
+        enqueue(&paths, collection.id, &cancelled).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        assert_eq!(collection.playlist_order.len(), 2);
+        assert!(collection.playlist_order.contains(&committed.id));
+        assert!(collection.playlist_order.contains(&pending.id));
+        assert_eq!(visible(&paths, collection.id).unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn queued_copy_cancellation_prevents_reimport() {

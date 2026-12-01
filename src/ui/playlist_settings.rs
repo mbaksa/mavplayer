@@ -158,7 +158,7 @@ fn mode_tooltip(mode: P) -> SharedString {
 fn action_tooltip(label: &str) -> SharedString {
     let description = match label {
         "Queue playlist copy…" => {
-            "Copy this playlist to another collection when it can process the request, without removing the original. Check progress in Management > Transactions."
+            "Copy this playlist to another collection when it can process the request, without removing the original. Check progress in Manage > Transactions."
         }
         "Save current playlist state" => "Save the current contents and state of the playlist for later use.",
         "Import playlist from file…" => "Import entries from an M3U, M3U8 or PLS file into the current playlist.",

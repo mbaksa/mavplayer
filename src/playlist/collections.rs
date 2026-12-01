@@ -11,6 +11,7 @@ pub(crate) mod storage;
 #[allow(dead_code)]
 pub(crate) mod summary;
 pub(crate) mod thumbnail_cache;
+pub(crate) mod transaction_history;
 pub(crate) mod transfer;
 // Storage API is wired into deletion and restoration in the next subphase.
 #[allow(dead_code)]

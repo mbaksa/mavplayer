@@ -2,7 +2,10 @@
 //! committed: callers must reconcile it with the authoritative live manifest.
 //! All mutation and recovery must hold the original collection's owner lock.
 
-use super::storage::{PlaylistStore, create_dir_all_durable, rename_durable, render_m3u, sync_directory, sync_existing_receipt, write_atomic};
+use super::storage::{
+    PlaylistStore, create_dir_all_durable, rename_durable, render_m3u, sync_directory, sync_existing_receipt,
+    write_atomic,
+};
 use super::{CollectionId, CollectionPaths, PlaylistId, PlaylistItemId, PlaylistManifest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1190,6 +1193,47 @@ pub(crate) fn pending_queued_requests(
     }
     pending.sort_by_key(|request| request.operation);
     Ok(pending)
+}
+
+pub(super) fn restore_history(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+) -> io::Result<Vec<super::transaction_history::HistoryRow>> {
+    use super::transaction_history::{HistoryRow, records, terminal_time};
+    let mut rows = Vec::new();
+    for path in records(paths, collection, "outbox", &["restore-ack", "restore-rejected"])? {
+        let bytes = fs::read(&path)?;
+        let request = if path.extension().is_some_and(|ext| ext == "restore-ack") {
+            let receipt: QueuedRestoreReceipt = serde_json::from_slice(&bytes)?;
+            receipt.validate()?;
+            if !receipt.committed || queued_ack_path(paths, &receipt.request) != path {
+                continue;
+            }
+            receipt.request
+        } else {
+            let rejection: QueuedRestoreRejection = serde_json::from_slice(&bytes)?;
+            if rejection.request.rejection_path(paths) != path {
+                continue;
+            }
+            rejection.request
+        };
+        if request.record.collection != collection {
+            continue;
+        }
+        let status = match queued_restore_outcome(paths, &request)? {
+            QueuedRestoreOutcome::Completed { .. } => "Committed",
+            QueuedRestoreOutcome::Cancelled => "Cancelled",
+            QueuedRestoreOutcome::Rejected => "Rejected",
+            QueuedRestoreOutcome::Pending => continue,
+        };
+        rows.push(HistoryRow {
+            terminal_at: terminal_time(&[&path]),
+            key: format!("restore-{}", request.operation),
+            label: format!("Restore from '{}' to {}", request.record.playlist().name, request.destination),
+            status,
+        });
+    }
+    Ok(rows)
 }
 
 /// A read-only view of a request and its durable decision, for Recycle Bin.
@@ -3220,11 +3264,9 @@ mod tests {
             let id = original.id;
             let original = PlaylistStore::new(&paths, source.id, id).create(original).unwrap().manifest;
             write_atomic(&paths.collection_manifest(source.id), &serde_json::to_vec(&source).unwrap()).unwrap();
-            let record = TrashRecord::new(
-                source.id,
-                TrashContent::Playlist { before: original.clone(), original_index: 0 },
-            )
-            .unwrap();
+            let record =
+                TrashRecord::new(source.id, TrashContent::Playlist { before: original.clone(), original_index: 0 })
+                    .unwrap();
             let trash = TrashStore::new(&paths, source.id);
             let keep = PlaylistManifest::new("Keep".into());
             let keep_id = keep.id;
@@ -3255,8 +3297,7 @@ mod tests {
                 intent.reinstate_trash(&paths).unwrap();
             }
             if (2..=4).contains(&boundary) {
-                write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&after).unwrap())
-                    .unwrap();
+                write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&after).unwrap()).unwrap();
             }
             if boundary >= 3 && boundary <= 4 {
                 fs::remove_file(&json).unwrap();

@@ -35,7 +35,8 @@ impl PlayerView {
     /// Every menu offers the same chronological history as the keyboard.
     pub(super) fn history_menu_items(&self, cx: &App) -> Vec<M> {
         let collection = self.playlist_library.collection_id();
-        [false, true]
+        let pending = self.pending_history_notice();
+        let mut items: Vec<M> = [false, true]
             .into_iter()
             .map(|redo| {
                 let sequence = self.global_history_sequence(redo);
@@ -54,7 +55,11 @@ impl PlayerView {
                 .enabled(self.global_history_availability(redo, cx).is_ok());
                 if redo { item.shortcut_of(&PlaylistRedoReorder) } else { item.shortcut_of(&PlaylistUndoReorder) }
             })
-            .collect()
+            .collect();
+        if let Some(notice) = pending {
+            items.insert(0, M::Header(notice.into()));
+        }
+        items
     }
 
     pub fn menubar_menu(&self, i: usize, cx: &mut Context<Self>) -> Vec<M> {
@@ -286,7 +291,7 @@ impl PlayerView {
 
     fn menu_management(&self, cx: &App) -> Vec<M> {
         let mut items = self.history_menu_items(cx);
-        items.extend([M::Separator, self.recycle_bin_menu_item(), self.transfers_menu_item()]);
+        items.extend([M::Separator, self.transfers_menu_item(), M::Separator, self.recycle_bin_menu_item()]);
         items
     }
 
