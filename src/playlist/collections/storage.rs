@@ -498,6 +498,34 @@ fn playlist_move_lock(paths: &CollectionPaths) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Must be called while holding the shared playlist transfer lock.
+/// A journal is evidence even if it is empty, malformed or unreadable.
+pub(crate) fn ensure_global_transfer_idle(paths: &CollectionPaths) -> io::Result<()> {
+    if global_transfer_journal_count(paths)? != 0 {
+        return Err(conflict("A previous transfer requires recovery"));
+    }
+    Ok(())
+}
+
+fn global_transfer_journal_count(paths: &CollectionPaths) -> io::Result<usize> {
+    let mut count = 0;
+    for name in ["playlist-move.pending.json", "item-move.pending.json", "restore-compensation.pending.json"] {
+        if paths.index().with_file_name(name).try_exists()? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Do not choose an arbitrary recovery order for overlapping global intents.
+/// The caller must hold the shared playlist transfer lock.
+pub(crate) fn ensure_global_transfer_recovery_unambiguous(paths: &CollectionPaths) -> io::Result<()> {
+    if global_transfer_journal_count(paths)? > 1 {
+        return Err(conflict("Multiple unfinished transfers require recovery"));
+    }
+    Ok(())
+}
+
 fn finish_playlist_move(paths: &CollectionPaths, intent: &PlaylistMoveIntent) -> io::Result<()> {
     let source = intent.source_before.id;
     let destination = intent.destination_before.id;
@@ -603,6 +631,7 @@ pub(crate) fn recover_playlist_move(
     read_only: bool,
 ) -> io::Result<()> {
     let _guard = playlist_move_lock(paths)?;
+    ensure_global_transfer_recovery_unambiguous(paths)?;
     let Some(bytes) = read_optional(&playlist_move_path(paths))? else { return Ok(()) };
     let intent: PlaylistMoveIntent = serde_json::from_slice(&bytes)?;
     let other = if collection == intent.source_before.id {
@@ -636,9 +665,7 @@ pub(crate) fn move_playlist_transaction(
 ) -> io::Result<(super::CollectionManifest, super::CollectionManifest, LoadedPlaylist, Uuid)> {
     let _guard = playlist_move_lock(paths)?;
     let path = playlist_move_path(paths);
-    if read_optional(&path)?.is_some() || read_optional(&cross_item_move_path(paths))?.is_some() {
-        return Err(conflict("Previous playlist transfer requires recovery"));
-    }
+    ensure_global_transfer_idle(paths)?;
     let id = loaded.manifest.id;
     let src = PlaylistStore::new(paths, source.id, id);
     let dst = PlaylistStore::new(paths, destination.id, id);
@@ -795,6 +822,7 @@ pub(crate) fn recover_cross_item_move(
     read_only: bool,
 ) -> io::Result<()> {
     let _guard = playlist_move_lock(paths)?;
+    ensure_global_transfer_recovery_unambiguous(paths)?;
     let Some(bytes) = read_optional(&cross_item_move_path(paths))? else { return Ok(()) };
     let intent: CrossItemMoveIntent = serde_json::from_slice(&bytes)?;
     let Some(index) = intent.collections.iter().position(|id| *id == collection) else { return Ok(()) };
@@ -826,9 +854,7 @@ pub(crate) fn cross_item_move_transaction(
 ) -> io::Result<Uuid> {
     let _guard = playlist_move_lock(paths)?;
     let path = cross_item_move_path(paths);
-    if read_optional(&path)?.is_some() || read_optional(&playlist_move_path(paths))?.is_some() {
-        return Err(conflict("Previous transfer requires recovery"));
-    }
+    ensure_global_transfer_idle(paths)?;
     fn pair(
         paths: &CollectionPaths,
         collection: CollectionId,
@@ -908,6 +934,53 @@ mod tests {
             after_json: serde_json::to_vec_pretty(&next).unwrap(),
             after_m3u: render_m3u(&next).unwrap(),
         }
+    }
+
+    #[test]
+    fn global_transfer_journals_exclude_new_moves_and_overlapping_recovery() {
+        let f = Fixture::new();
+        let paths = CollectionPaths::new(&f.root);
+        let source = super::super::CollectionManifest::new("Source".into());
+        let destination = super::super::CollectionManifest::new("Destination".into());
+        let loaded = f.store.create(f.manifest.clone()).unwrap();
+        let restore = paths.index().with_file_name("restore-compensation.pending.json");
+        write_atomic(&restore, b"unfinished restore").unwrap();
+        let err = move_playlist_transaction(&paths, &source, &destination, &loaded, "Moved".into(), 0)
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "A previous transfer requires recovery");
+        let err = cross_item_move_transaction(
+            &paths,
+            destination.id,
+            source.id,
+            &loaded,
+            &loaded,
+            loaded.manifest.clone(),
+            loaded.manifest.clone(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), "A previous transfer requires recovery");
+        assert!(!playlist_move_path(&paths).exists());
+        assert!(!cross_item_move_path(&paths).exists());
+        assert_eq!(fs::read(&restore).unwrap(), b"unfinished restore");
+        for other in [playlist_move_path(&paths), cross_item_move_path(&paths)] {
+            write_atomic(&other, b"unfinished move").unwrap();
+            for result in [
+                recover_playlist_move(&paths, source.id, false),
+                recover_cross_item_move(&paths, source.id, false),
+                super::super::trash::recover_restore_compensation(&paths, source.id, false),
+            ] {
+                assert_eq!(result.unwrap_err().to_string(), "Multiple unfinished transfers require recovery");
+            }
+            assert_eq!(fs::read(&other).unwrap(), b"unfinished move");
+            assert_eq!(fs::read(&restore).unwrap(), b"unfinished restore");
+            fs::remove_file(other).unwrap();
+        }
+        fs::remove_file(restore).unwrap();
+        let _guard = playlist_move_lock(&paths).unwrap();
+        ensure_global_transfer_idle(&paths).unwrap();
+        ensure_global_transfer_recovery_unambiguous(&paths).unwrap();
     }
 
     #[test]

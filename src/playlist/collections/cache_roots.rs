@@ -40,7 +40,9 @@ pub(crate) fn collect_persistent_roots(config: &Path, cancel: &AtomicBool) -> io
         (config.join("sessions"), CollectionPaths::sessions(config), HashSet::new()),
     ] {
         check_cancel(cancel)?;
-        reject_journal(&paths.index().with_file_name("playlist-move.pending.json"))?;
+        for name in ["playlist-move.pending.json", "item-move.pending.json", "restore-compensation.pending.json"] {
+            reject_journal(&paths.index().with_file_name(name))?;
+        }
         let mut found = HashSet::new();
         match fs::read_dir(root) {
             Ok(entries) => {
@@ -154,6 +156,17 @@ fn collect_transfer_roots(
 ) -> io::Result<()> {
     let root = paths.collection_dir(collection);
     reject_journal(&root.join("move.pending.json"))?;
+    // Pending replay payloads can refer to records outside the current manifests.
+    // Until both owners have durable matching receipts, do not infer cache roots
+    // from a potentially intermediate transaction state.
+    for inbound in [false, true] {
+        for request in super::replay::requests(paths, collection, inbound)? {
+            check_cancel(cancel)?;
+            if request.outcome(paths)?.is_none() {
+                return Err(io::Error::other(format!("Unresolved cache protection history replay: {}", request.attempt)));
+            }
+        }
+    }
     for (directory, inbound) in [("inbox", true), ("outbox", false), ("trash-v1", false), ("", false)] {
         let entries = match fs::read_dir(root.join(directory)) {
             Ok(entries) => entries,
@@ -194,6 +207,60 @@ mod tests {
     use super::*;
     use crate::engine::MediaSource;
     use crate::playlist::collections::{PlaylistEntry, trash::TrashRecord};
+
+    #[test]
+    fn persistent_cache_roots_global_journals() {
+        let root = std::env::temp_dir().join(format!("mav-cache-global-journals-{}", Uuid::new_v4()));
+        let cancel = AtomicBool::new(false);
+        for paths in [CollectionPaths::new(&root), CollectionPaths::sessions(&root)] {
+            fs::create_dir_all(paths.index().parent().unwrap()).unwrap();
+            for name in ["playlist-move.pending.json", "item-move.pending.json", "restore-compensation.pending.json"] {
+                let journal = paths.index().with_file_name(name);
+                fs::write(&journal, b"unfinished").unwrap();
+                let error = collect_persistent_roots(&root, &cancel).err().unwrap();
+                assert!(error.to_string().contains(name));
+                fs::remove_file(journal).unwrap();
+                assert!(collect_persistent_roots(&root, &cancel).is_ok());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistent_cache_roots_pending_replay() {
+        use super::super::replay::{ReplayKind, ReplayOutcome, ReplayRequest};
+
+        let root = std::env::temp_dir().join(format!("mav-cache-replay-roots-{}", Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let source = CollectionManifest::new("Source".into());
+        let destination = CollectionManifest::new("Destination".into());
+        for collection in [&source, &destination] {
+            fs::create_dir_all(paths.collection_dir(collection.id)).unwrap();
+            fs::write(paths.collection_manifest(collection.id), serde_json::to_vec(collection).unwrap()).unwrap();
+        }
+        let request = ReplayRequest::new(
+            Uuid::new_v4(),
+            42,
+            false,
+            source.id,
+            destination.id,
+            PlaylistId::new(),
+            ReplayKind::PlaylistCopy,
+            vec![1],
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(collect_persistent_roots(&root, &cancel).is_ok());
+        request.publish(&paths).unwrap();
+        assert!(collect_persistent_roots(&root, &cancel).is_err());
+        request.claim_execution(&paths).unwrap();
+        assert!(collect_persistent_roots(&root, &cancel).is_err());
+        request.persist_outcome(&paths, ReplayOutcome::Committed(vec![2])).unwrap();
+        assert!(collect_persistent_roots(&root, &cancel).is_err());
+        request.notify_source(&paths).unwrap();
+        assert!(collect_persistent_roots(&root, &cancel).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn persistent_cache_roots_pending_transfers() {

@@ -1738,11 +1738,7 @@ pub(crate) fn compensate_item_restore(
 ) -> io::Result<()> {
     let _guard = restore_compensation_lock(paths)?;
     let path = RestoreCompensationIntent::path(paths);
-    for name in ["restore-compensation.pending.json", "playlist-move.pending.json", "item-move.pending.json"] {
-        if paths.index().with_file_name(name).try_exists()? {
-            return Err(io::Error::other("A previous transfer requires recovery"));
-        }
-    }
+    super::storage::ensure_global_transfer_idle(paths)?;
     let intent = RestoreCompensationIntent {
         original: original.clone(),
         selected: selected.to_vec(),
@@ -1772,11 +1768,7 @@ pub(crate) fn compensate_playlist_restore(
     live: &PlaylistManifest,
 ) -> io::Result<()> {
     let _guard = restore_compensation_lock(paths)?;
-    for name in ["restore-compensation.pending.json", "playlist-move.pending.json", "item-move.pending.json"] {
-        if paths.index().with_file_name(name).try_exists()? {
-            return Err(io::Error::other("A previous transfer requires recovery"));
-        }
-    }
+    super::storage::ensure_global_transfer_idle(paths)?;
     let before: super::CollectionManifest = serde_json::from_slice(&fs::read(paths.collection_manifest(destination))?)?;
     let after = restore_membership_after(&before, live.id)?;
     let intent = RestoreCompensationIntent {
@@ -1813,6 +1805,7 @@ pub(crate) fn recover_restore_compensation(
     read_only: bool,
 ) -> io::Result<()> {
     let _guard = restore_compensation_lock(paths)?;
+    super::storage::ensure_global_transfer_recovery_unambiguous(paths)?;
     let path = RestoreCompensationIntent::path(paths);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -3137,6 +3130,177 @@ mod tests {
     use super::*;
     use crate::engine::MediaSource;
     use crate::playlist::collections::{PlaylistEntry, ThumbnailSelection};
+
+    #[test]
+    fn trash_item_compensation_recovers_write_boundaries() {
+        for boundary in 0..4 {
+            let root = std::env::temp_dir().join(format!("mav-restore-compensation-{}", Uuid::new_v4()));
+            let paths = CollectionPaths::new(&root);
+            let source = CollectionId::new();
+            let mut destination = super::super::CollectionManifest::new("Destination".into());
+            let mut original = PlaylistManifest::new("Deleted items".into());
+            for name in ["a.mp4", "b.mp4"] {
+                original.entries.push(PlaylistEntry::new(MediaSource::File(root.join(name))));
+            }
+            let removed: Vec<_> = original.entries.iter().map(|entry| entry.id).collect();
+            let selected = vec![removed[0]];
+            let record = TrashRecord::new(source, TrashContent::Items { before: original, removed }).unwrap();
+            let trash = TrashStore::new(&paths, source);
+            let remaining = record.remaining_after_restore(&selected).unwrap().unwrap();
+            trash.prepare(&remaining).unwrap();
+            trash.commit(remaining.id).unwrap();
+            let mut target = PlaylistManifest::new("Target".into());
+            target.entries.push(PlaylistEntry::new(MediaSource::File(root.join("keep.mp4"))));
+            target.current = Some(target.entries[0].id);
+            target.position = Some(3.0);
+            target.entries.push(record.playlist().entries[0].clone());
+            destination.playlist_order.push(target.id);
+            destination.active_playlist = Some(target.id);
+            let store = PlaylistStore::new(&paths, destination.id, target.id);
+            let mut loaded = store.create(target).unwrap();
+            write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&destination).unwrap())
+                .unwrap();
+            let before = loaded.manifest.clone();
+            let mut after = before.clone();
+            after.entries.pop();
+            after.revision += 1;
+            let intent = RestoreCompensationIntent {
+                original: record.clone(),
+                selected,
+                destination: destination.id,
+                before,
+                after: after.clone(),
+                membership: None,
+            };
+            intent.validate().unwrap();
+            let journal = RestoreCompensationIntent::path(&paths);
+            write_atomic(&journal, &serde_json::to_vec(&intent).unwrap()).unwrap();
+            if boundary >= 1 {
+                intent.reinstate_trash(&paths).unwrap();
+            }
+            if boundary == 2 {
+                loaded.manifest = after.clone();
+                store.save(&mut loaded).unwrap();
+            }
+            if boundary == 3 {
+                loaded.manifest.name = "Changed after preparation".into();
+                store.save(&mut loaded).unwrap();
+                assert!(recover_restore_compensation(&paths, source, false).is_err());
+                assert!(journal.exists());
+                assert_eq!(store.load().unwrap().manifest, loaded.manifest);
+                assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+            } else {
+                assert!(recover_restore_compensation(&paths, source, true).is_err());
+                assert!(journal.exists());
+                recover_restore_compensation(&paths, source, false).unwrap();
+                recover_restore_compensation(&paths, destination.id, false).unwrap();
+                assert!(!journal.exists());
+                assert_eq!(store.load().unwrap().manifest, after);
+                assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+                let live: super::super::CollectionManifest =
+                    serde_json::from_slice(&fs::read(paths.collection_manifest(destination.id)).unwrap()).unwrap();
+                assert_eq!(live, destination);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn trash_playlist_compensation_recovers_write_boundaries() {
+        for boundary in 0..7 {
+            let root = std::env::temp_dir().join(format!("mav-playlist-compensation-{}", Uuid::new_v4()));
+            let paths = CollectionPaths::new(&root);
+            let source = super::super::CollectionManifest::new("Source".into());
+            let mut destination = super::super::CollectionManifest::new("Destination".into());
+            let mut original = PlaylistManifest::new("Deleted playlist".into());
+            let media = root.join("video.mp4");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&media, b"original media").unwrap();
+            original.entries.push(PlaylistEntry::new(MediaSource::File(media.clone())));
+            let id = original.id;
+            let original = PlaylistStore::new(&paths, source.id, id).create(original).unwrap().manifest;
+            write_atomic(&paths.collection_manifest(source.id), &serde_json::to_vec(&source).unwrap()).unwrap();
+            let record = TrashRecord::new(
+                source.id,
+                TrashContent::Playlist { before: original.clone(), original_index: 0 },
+            )
+            .unwrap();
+            let trash = TrashStore::new(&paths, source.id);
+            let keep = PlaylistManifest::new("Keep".into());
+            let keep_id = keep.id;
+            let keep = PlaylistStore::new(&paths, destination.id, keep_id).create(keep).unwrap().manifest;
+            let mut restored = original.clone();
+            restored.name = "Restored playlist".into();
+            let target = PlaylistStore::new(&paths, destination.id, id);
+            let mut live = target.create(restored).unwrap();
+            destination.playlist_order = vec![id, keep_id];
+            destination.active_playlist = Some(id);
+            write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&destination).unwrap())
+                .unwrap();
+            let after = restore_membership_after(&destination, id).unwrap();
+            let intent = RestoreCompensationIntent {
+                original: record.clone(),
+                selected: Vec::new(),
+                destination: destination.id,
+                before: live.manifest.clone(),
+                after: live.manifest.clone(),
+                membership: Some((destination.clone(), after.clone())),
+            };
+            intent.validate().unwrap();
+            let journal = RestoreCompensationIntent::path(&paths);
+            write_atomic(&journal, &serde_json::to_vec(&intent).unwrap()).unwrap();
+            let json = paths.playlist_manifest(destination.id, id);
+            let m3u = paths.playlist_m3u8(destination.id, id);
+            if (1..=4).contains(&boundary) {
+                intent.reinstate_trash(&paths).unwrap();
+            }
+            if (2..=4).contains(&boundary) {
+                write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&after).unwrap())
+                    .unwrap();
+            }
+            if boundary >= 3 && boundary <= 4 {
+                fs::remove_file(&json).unwrap();
+            }
+            if boundary == 4 {
+                fs::remove_file(&m3u).unwrap();
+            }
+            if boundary == 5 {
+                live.manifest.name = "Edited after preparation".into();
+                target.save(&mut live).unwrap();
+            }
+            if boundary == 6 {
+                destination.active_playlist = Some(keep_id);
+                write_atomic(&paths.collection_manifest(destination.id), &serde_json::to_vec(&destination).unwrap())
+                    .unwrap();
+            }
+            let owner = if boundary % 2 == 0 { source.id } else { destination.id };
+            assert!(recover_restore_compensation(&paths, owner, true).is_err());
+            assert!(journal.exists());
+            if boundary >= 5 {
+                assert!(recover_restore_compensation(&paths, owner, false).is_err());
+                assert!(journal.exists());
+                assert_eq!(target.load().unwrap().manifest, live.manifest);
+                assert!(!trash.path(record.id, TrashState::Committed).exists());
+            } else {
+                recover_restore_compensation(&paths, owner, false).unwrap();
+                recover_restore_compensation(&paths, source.id, false).unwrap();
+                recover_restore_compensation(&paths, destination.id, false).unwrap();
+                assert!(!journal.exists());
+                assert!(!json.exists());
+                assert!(!m3u.exists());
+                assert_eq!(trash.read(record.id, TrashState::Committed).unwrap(), record);
+                destination = after;
+                assert_eq!(destination.active_playlist, Some(keep_id));
+            }
+            let actual: super::super::CollectionManifest =
+                serde_json::from_slice(&fs::read(paths.collection_manifest(destination.id)).unwrap()).unwrap();
+            assert_eq!(actual, destination);
+            assert_eq!(PlaylistStore::new(&paths, destination.id, keep_id).load().unwrap().manifest, keep);
+            assert_eq!(PlaylistStore::new(&paths, source.id, id).load().unwrap().manifest, original);
+            assert_eq!(fs::read(media).unwrap(), b"original media");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn trash_purge_selected_preserves_other_items_and_media() {

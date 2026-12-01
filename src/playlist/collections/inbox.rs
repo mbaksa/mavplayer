@@ -185,6 +185,26 @@ pub(crate) fn import_pending(paths: &CollectionPaths, collection: &mut Collectio
             sync_directory(&inbox)?;
             continue;
         }
+        // The result is published only after the playlist and membership commit.
+        // A missing final acknowledgment does not authorize another mutation.
+        if path.with_extension("copy-result").try_exists()? {
+            let result = read_copy_result(paths, collection.id, manifest.id)?;
+            let resolved_name = &result.manifest.name;
+            let valid_name = resolved_name == &manifest.name
+                || resolved_name
+                    .strip_prefix(manifest.name.as_str())
+                    .and_then(|suffix| suffix.strip_prefix(' '))
+                    .and_then(|suffix| suffix.parse::<u64>().ok().map(|number| (suffix, number)))
+                    .is_some_and(|(suffix, number)| number >= 2 && suffix == number.to_string());
+            manifest.name = resolved_name.clone();
+            manifest.revision = 1;
+            if !valid_name || result.manifest != manifest {
+                return Err(io::Error::other("Copy result conflicts with request"));
+            }
+            fs::rename(&path, &receipt)?;
+            sync_directory(&inbox)?;
+            continue;
+        }
         let store = PlaylistStore::new(paths, collection.id, manifest.id);
         store.recover()?;
         let already_linked = collection.playlist_order.contains(&manifest.id);
@@ -419,7 +439,10 @@ pub(crate) fn import_items(
         let bytes = fs::read(&path)?;
         let cancelled = path.with_extension("items-cancelled");
         if cancelled.try_exists()? {
-            if fs::read(&cancelled)? != bytes {
+            if fs::read(&cancelled)? != bytes
+                || path.with_extension("items-result").try_exists()?
+                || path.with_extension("items-done").try_exists()?
+            {
                 return Err(io::Error::other("Item request conflicts with cancellation"));
             }
             fs::remove_file(&path)?;
@@ -448,6 +471,22 @@ pub(crate) fn import_items(
             || check.validate().is_err()
             || super::storage::render_m3u(&check).is_err()
         {
+            continue;
+        }
+        if path.with_extension("items-result").try_exists()? {
+            let result = read_item_copy_result(paths, collection.id, request.target, request_id)?;
+            if !result.entries.iter().map(|(_, entry)| entry).eq(request.entries.iter())
+                || result.entries.iter().map(|(index, _)| index).collect::<std::collections::HashSet<_>>().len()
+                    != result.entries.len()
+            {
+                return Err(io::Error::other("Item copy result conflicts with request"));
+            }
+            // Do not consult or modify the current playlist, which may have
+            // changed or been deleted since the original successful import.
+            fs::rename(&path, &receipt)?;
+            sync_directory(&inbox)?;
+            // A recovered request is completed even without a new playlist mutation.
+            count += 1;
             continue;
         }
         if !collection.playlist_order.contains(&request.target) {
@@ -620,6 +659,98 @@ mod tests {
         import_pending(&paths, &mut collection).unwrap();
         assert_eq!(cancel_pending_copy(&paths, &collection, other.id).unwrap(), CopyCancellation::ImportStarted);
         assert_eq!(collection.playlist_order, vec![other.id]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_result_retry_does_not_recreate_deleted_playlist() {
+        let root = std::env::temp_dir().join(format!("mavplayer-copy-retry-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut collection = CollectionManifest::new("Destination".into());
+        let existing = PlaylistManifest::new("Music".into());
+        enqueue(&paths, collection.id, &existing).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        let manifest = PlaylistManifest::new("Music".into());
+        enqueue(&paths, collection.id, &manifest).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        let inbox = paths.collection_dir(collection.id).join("inbox");
+        let request = inbox.join(format!("{}.json", manifest.id));
+        let receipt = request.with_extension("done");
+        let result_path = request.with_extension("copy-result");
+        let original_result = fs::read(&result_path).unwrap();
+        assert_eq!(read_copy_result(&paths, collection.id, manifest.id).unwrap().manifest.name, "Music 2");
+        fs::rename(&receipt, &request).unwrap();
+        let store = PlaylistStore::new(&paths, collection.id, manifest.id);
+        let mut loaded = store.load().unwrap();
+        loaded.manifest.name = "Renamed".into();
+        store.save(&mut loaded).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        assert_eq!(store.load().unwrap().manifest.name, "Renamed");
+        fs::rename(&receipt, &request).unwrap();
+        collection.playlist_order.retain(|id| *id != manifest.id);
+        write_atomic(&paths.collection_manifest(collection.id), &serde_json::to_vec_pretty(&collection).unwrap())
+            .unwrap();
+        fs::remove_file(paths.playlist_manifest(collection.id, manifest.id)).unwrap();
+        fs::remove_file(paths.playlist_m3u8(collection.id, manifest.id)).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        assert_eq!(collection.playlist_order, vec![existing.id]);
+        assert!(!paths.playlist_manifest(collection.id, manifest.id).exists());
+        assert!(receipt.exists());
+        assert_eq!(fs::read(&result_path).unwrap(), original_result);
+        // A mismatching result must retain the request and not recreate the playlist.
+        fs::rename(&receipt, &request).unwrap();
+        let mut invalid = read_copy_result(&paths, collection.id, manifest.id).unwrap();
+        invalid.manifest.autosave = !invalid.manifest.autosave;
+        write_atomic(&result_path, &serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(import_pending(&paths, &mut collection).is_err());
+        assert!(request.exists());
+        assert!(!receipt.exists());
+        assert!(!paths.playlist_manifest(collection.id, manifest.id).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn item_copy_result_retry_does_not_restore_removed_entries() {
+        let root = std::env::temp_dir().join(format!("mavplayer-item-copy-retry-{}", uuid::Uuid::new_v4()));
+        let paths = CollectionPaths::new(&root);
+        let mut collection = CollectionManifest::new("Destination".into());
+        let manifest = PlaylistManifest::new("Music".into());
+        enqueue(&paths, collection.id, &manifest).unwrap();
+        import_pending(&paths, &mut collection).unwrap();
+        let entry = super::super::PlaylistEntry::new(crate::engine::MediaSource::File(root.join("clip.mp4")));
+        let id = enqueue_items(&paths, collection.id, manifest.id, vec![entry]).unwrap();
+        assert_eq!(import_items(&paths, &collection, |_| true, |_| {}).unwrap(), 1);
+        let request = paths.collection_dir(collection.id).join("inbox").join(format!("{id}.items"));
+        let receipt = request.with_extension("items-done");
+        let result_path = request.with_extension("items-result");
+        let original_result = fs::read(&result_path).unwrap();
+        fs::rename(&receipt, &request).unwrap();
+        let store = PlaylistStore::new(&paths, collection.id, manifest.id);
+        let mut loaded = store.load().unwrap();
+        loaded.manifest.entries.clear();
+        store.save(&mut loaded).unwrap();
+        let revision = loaded.manifest.revision;
+        assert_eq!(
+            import_items(&paths, &collection, |_| panic!("No eligibility check"), |_| panic!("No mutation")).unwrap(),
+            1
+        );
+        assert_eq!(
+            import_items(&paths, &collection, |_| panic!("No eligibility check"), |_| panic!("No mutation")).unwrap(),
+            0
+        );
+        let loaded = store.load().unwrap();
+        assert!(loaded.manifest.entries.is_empty());
+        assert_eq!(loaded.manifest.revision, revision);
+        assert!(receipt.exists());
+        assert_eq!(fs::read(&result_path).unwrap(), original_result);
+        fs::rename(&receipt, &request).unwrap();
+        let mut invalid = read_item_copy_result(&paths, collection.id, manifest.id, id).unwrap();
+        invalid.entries[0].1.custom_title = Some("Conflicting title".into());
+        write_atomic(&result_path, &serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(import_items(&paths, &collection, |_| true, |_| {}).is_err());
+        assert!(request.exists());
+        assert!(!receipt.exists());
+        assert!(store.load().unwrap().manifest.entries.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
