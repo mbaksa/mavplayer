@@ -713,6 +713,16 @@ pub(crate) fn transfer_mapped_entries(
     transfer_entries(directory, source, destination, &entries)
 }
 
+// Windows byte-range locks also affect reads through independently opened handles.
+// Treat contention as retryable, without hiding other I/O failures.
+fn pack_io_error(err: io::Error) -> io::Error {
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(33) {
+        return io::Error::new(io::ErrorKind::WouldBlock, err);
+    }
+    err
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid playlist JPEG pack")
 }
@@ -733,7 +743,7 @@ impl Pack {
             fs::TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "Playlist cache is being written")
             }
-            fs::TryLockError::Error(err) => err,
+            fs::TryLockError::Error(err) => pack_io_error(err),
         })?;
         let mut len = file.metadata()?.len();
         if len < 8 {
@@ -830,7 +840,7 @@ impl Pack {
     ) -> io::Result<Self> {
         file.seek(SeekFrom::Start(0))?;
         let mut magic = [0; 8];
-        file.read_exact(&mut magic)?;
+        file.read_exact(&mut magic).map_err(pack_io_error)?;
         if &magic != MAGIC {
             return Err(invalid());
         }
@@ -848,7 +858,7 @@ impl Pack {
             }
             pack.file.seek(SeekFrom::Start(pack.end))?;
             let mut sizes = [0; 8];
-            pack.file.read_exact(&mut sizes)?;
+            pack.file.read_exact(&mut sizes).map_err(pack_io_error)?;
             let meta = u32::from_le_bytes(sizes[..4].try_into().unwrap()) as usize;
             let size = u32::from_le_bytes(sizes[4..].try_into().unwrap()) as usize;
             if meta == 0 || meta > MAX_META || size > MAX_JPEG {
@@ -860,7 +870,7 @@ impl Pack {
                 break;
             }
             let mut bytes = vec![0; meta];
-            pack.file.read_exact(&mut bytes)?;
+            pack.file.read_exact(&mut bytes).map_err(pack_io_error)?;
             let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
                 break;
             };
@@ -927,13 +937,13 @@ impl Pack {
         }
         self.file.seek(SeekFrom::Start(entry.offset))?;
         let mut bytes = [0; 4];
-        self.file.read_exact(&mut bytes)?;
+        self.file.read_exact(&mut bytes).map_err(pack_io_error)?;
         let n = u32::from_le_bytes(bytes) as usize;
         if n == 0 || n != entry.size - 4 - 4096 * 4 {
             return Err(invalid());
         }
         let mut png = vec![0; n];
-        self.file.read_exact(&mut png)?;
+        self.file.read_exact(&mut png).map_err(pack_io_error)?;
         Ok(Some(png))
     }
 
@@ -1008,7 +1018,7 @@ impl Pack {
         };
         self.file.seek(SeekFrom::Start(entry.offset))?;
         let mut jpeg = vec![0; entry.size];
-        self.file.read_exact(&mut jpeg)?;
+        self.file.read_exact(&mut jpeg).map_err(pack_io_error)?;
         Ok(Some((entry.record.time, jpeg)))
     }
 
@@ -1160,6 +1170,7 @@ mod tests {
             let mut reader = Pack::open(&root, source)?;
             reader.append(video, video_selection.clone(), 4.0, b"jpeg")?;
             reader.append_waveform(audio, audio_selection.clone(), b"png", &peaks)?;
+            drop(reader);
             let entries = [
                 TransferEntry { source: video, destination: copied_video, selection: video_selection.clone() },
                 TransferEntry { source: audio, destination: copied_audio, selection: audio_selection.clone() },
@@ -1179,6 +1190,7 @@ mod tests {
             assert_eq!(transfer_entries(&root, source, destination, &entries)?, 0);
             let mut writer = Pack::open(&root, destination)?;
             assert_eq!(writer.read(copied_video, &video_selection)?, Some((5.0, b"newer".to_vec())));
+            let mut reader = Pack::open_for_browse(&root, source, &AtomicBool::new(false))?;
             assert_eq!(reader.read(video, &video_selection)?, Some((4.0, b"jpeg".to_vec())));
             Ok(())
         })();
@@ -1199,6 +1211,12 @@ mod tests {
             assert!(!root.exists());
             let mut reader = Pack::open(&root, source)?;
             reader.append(item, selection.clone(), 4.0, b"jpeg")?;
+            #[cfg(windows)]
+            assert_eq!(
+                transfer_entries(&root, source, destination, &entries).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            drop(reader);
             let mut writer = Pack::open(&root, destination)?;
             assert_eq!(
                 transfer_entries(&root, source, destination, &entries).unwrap_err().kind(),
@@ -1207,6 +1225,7 @@ mod tests {
             assert!(writer.read(item, &selection)?.is_none());
             drop(writer);
             assert_eq!(transfer_entries(&root, source, destination, &entries)?, 1);
+            let mut reader = Pack::open_for_browse(&root, source, &AtomicBool::new(false))?;
             assert_eq!(reader.read(item, &selection)?, Some((4.0, b"jpeg".to_vec())));
             Ok(())
         })();

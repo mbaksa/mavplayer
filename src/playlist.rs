@@ -2860,7 +2860,9 @@ mod tests {
 
     #[test]
     fn playlist_history_lifecycle_converts_exact_draft_delete() {
-        let mut p = pl(&["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"]);
+        let paths = ["a.mp4", "b.mp4", "c.mp4"].map(|name| std::env::temp_dir().join(name));
+        let mut p = Playlist::new(RepeatMode::Off, false);
+        p.add(paths.into_iter().map(MediaSource::File).collect());
         let mut before = collections::PlaylistManifest::new("Test".into());
         before.entries = p
             .items
@@ -2889,7 +2891,9 @@ mod tests {
 
     #[test]
     fn playlist_history_lifecycle_multiple_draft_deletes() {
-        let mut p = pl(&["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"]);
+        let paths = ["a.mp4", "b.mp4", "c.mp4"].map(|name| std::env::temp_dir().join(name));
+        let mut p = Playlist::new(RepeatMode::Off, false);
+        p.add(paths.into_iter().map(MediaSource::File).collect());
         let mut before = collections::PlaylistManifest::new("Test".into());
         before.entries = p
             .items
@@ -3526,7 +3530,10 @@ mod tests {
             MediaSource::Cd { device, track } => (device, track),
             other => panic!("{other:?}"),
         };
+        #[cfg(unix)]
         assert_eq!(cd("cdda://3/dev/sr1"), ("/dev/sr1".into(), 3));
+        #[cfg(windows)]
+        assert_eq!(cd("cdda://3/D:"), ("D:".into(), 3));
         assert_eq!(cd("cdda:///dev/sr1"), ("/dev/sr1".into(), 0));
         assert_eq!(cd("cdda://sr0/"), ("/dev/sr0".into(), 0));
         assert_eq!(cd("cdda://sr0/Track%207.wav"), ("/dev/sr0".into(), 7));
@@ -3582,13 +3589,15 @@ mod tests {
 
     #[test]
     fn m3u_export_keeps_one_entry_per_line() {
-        let mut p = pl(&["/m/a.mkv"]);
+        let media = std::env::temp_dir().join("a.mkv");
+        let mut p = Playlist::new(RepeatMode::Off, false);
+        p.add(vec![MediaSource::File(media.clone())]);
         p.items[0].title = Some("evil\n/etc/passwd".into());
         let f = std::env::temp_dir().join(format!("mavplayer-test-{}.m3u", std::process::id()));
         p.save_m3u(&f).unwrap();
         let back = parse_playlist_file(&f);
         let _ = std::fs::remove_file(&f);
-        assert_eq!(back, vec![MediaSource::File("/m/a.mkv".into())]);
+        assert_eq!(back, vec![MediaSource::File(media)]);
     }
 
     #[cfg(unix)]
