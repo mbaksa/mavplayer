@@ -3419,9 +3419,10 @@ impl PlayerView {
                             State::Committed => {}
                         }
                         if matches!(state, State::Committed | State::Rejected) {
+                            record.insert(0, M::Header(label.into()));
                             let attempt = row.attempt;
                             record.push(
-                                M::action("Remove from history", move |this, _, cx| {
+                                M::action("Remove", move |this, _, cx| {
                                     if this.playlist_library.collection_id() != collection {
                                         return;
                                     }
@@ -3455,7 +3456,6 @@ impl PlayerView {
                     let mut options = Vec::new();
                     for &days in crate::playlist::collections::transaction_history::RETENTION_DAYS {
                         let label = if days == 0 { "Forever".to_owned() } else { format!("{days} days") };
-                        let label = if current == days { format!("{label} (current)") } else { label };
                         options.push(
                             M::action(label, move |this, _, cx| {
                                 if this.playlist_library.collection_id() != collection {
@@ -3465,7 +3465,10 @@ impl PlayerView {
                                     Ok(()) => this.osd("Transaction history retention updated.", cx),
                                     Err(err) => this.osd(format!("Could not change history retention - {err}"), cx),
                                 }
+                                this.refresh_transaction_rows();
+                                cx.notify();
                             })
+                            .selected(current == days)
                             .enabled(writable && current != days),
                         );
                     }
@@ -3497,7 +3500,7 @@ impl PlayerView {
                             row.label,
                             vec![
                                 M::Header(row.status.into()),
-                                M::action("Remove from history", move |this, _, cx| {
+                                M::action("Remove", move |this, _, cx| {
                                     if this.playlist_library.collection_id() != collection {
                                         return;
                                     }

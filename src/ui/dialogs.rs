@@ -2379,21 +2379,69 @@ impl PlayerView {
                 *index += 1;
                 if *enabled {
                     let run = run.clone();
-                    self.text_button(
-                        SharedString::from(format!("transaction-action-{}", *index)),
-                        label.clone(),
-                        false,
-                        move |this, _, w, cx| {
-                            run(this, w, cx);
-                            this.refresh_transaction_rows();
-                            cx.notify();
-                        },
-                        cx,
-                    )
-                    .into_any_element()
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            self.text_button(
+                                SharedString::from(format!("transaction-action-{}", *index)),
+                                label.clone(),
+                                false,
+                                move |this, _, w, cx| {
+                                    run(this, w, cx);
+                                    this.refresh_transaction_rows();
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                            .h(px(26.))
+                            .px_2(),
+                        )
+                        .into_any_element()
                 } else {
                     div().text_color(t.text_disabled).text_size(px(13.)).child(label.clone()).into_any_element()
                 }
+            }
+            M::Submenu { label, items, .. } if label.as_ref() == "Automatically remove history after" => {
+                let selected = items
+                    .iter()
+                    .find_map(|item| match item {
+                        M::Action { label, checked: Some(true), .. } => Some(label.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Unknown".into());
+                let enabled = items.iter().any(|item| matches!(item, M::Action { enabled: true, .. }));
+                let options = items.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().text_size(px(13.)).child(label.clone()))
+                    .child(
+                        div()
+                            .id("transaction-retention-dropdown")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(120.))
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(t.surface_alt)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(div().flex_1().child(selected))
+                            .child(icon(Icon::DropDown, px(12.), t.text_dim))
+                            .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.hover)))
+                            .when(!enabled, |d| d.text_color(t.text_disabled))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if enabled {
+                                    this.open_menu(options.clone(), ev.position(), None, cx);
+                                    cx.stop_propagation();
+                                }
+                            })),
+                    )
+                    .into_any_element()
             }
             M::Submenu { label, items, .. } => {
                 let mut group = div()
@@ -2404,8 +2452,28 @@ impl PlayerView {
                 if depth > 0 {
                     group = group.p_2().rounded(px(6.)).border_1().border_color(t.border);
                 }
-                for item in items {
-                    group = group.child(self.transaction_row(item, depth + 1, index, cx));
+                // Leaf records: show the first status and all direct actions on
+                // one line; keep longer diagnostic details below it.
+                let inline = depth > 0
+                    && matches!(items.first(), Some(M::Header(_)))
+                    && items.iter().any(|item| matches!(item, M::Action { .. }))
+                    && !items.iter().any(|item| matches!(item, M::Submenu { .. }));
+                if inline {
+                    let mut line =
+                        div().flex().items_center().gap_2().flex_wrap().child(
+                            div().flex_1().min_w_0().child(self.transaction_row(&items[0], depth + 1, index, cx)),
+                        );
+                    for item in items.iter().filter(|item| matches!(item, M::Action { .. })) {
+                        line = line.child(self.transaction_row(item, depth + 1, index, cx));
+                    }
+                    group = group.child(line);
+                    for item in items.iter().skip(1).filter(|item| !matches!(item, M::Action { .. })) {
+                        group = group.child(self.transaction_row(item, depth + 1, index, cx));
+                    }
+                } else {
+                    for item in items {
+                        group = group.child(self.transaction_row(item, depth + 1, index, cx));
+                    }
                 }
                 group.into_any_element()
             }
@@ -2414,7 +2482,7 @@ impl PlayerView {
 
     fn transactions_dialog(&self, show_history: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let mut list = div().p_4().flex().flex_col().gap_3();
+        let mut list = div().p_3().flex().flex_col().gap_2();
         let mut index = 0;
         for row in &self.transaction_rows {
             list = list.child(self.transaction_row(row, 0, &mut index, cx));

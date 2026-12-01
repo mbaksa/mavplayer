@@ -7837,7 +7837,7 @@ impl Library {
                 request.id == attempt
                     && request.target == MoveTarget::Collection
                     && !request.has_history_placement()
-                    && request.has_receipt(&storage.paths).unwrap_or(false)
+                    && request.resolution_has_receipt(&storage.paths).unwrap_or(false)
                     && self.playlist_index(request.snapshot.id).is_some_and(|index| index != self.active)
             })
         })
@@ -7861,7 +7861,7 @@ impl Library {
             .ok_or_else(|| io::Error::other("The received move is no longer pending"))?;
         if request.target != MoveTarget::Collection
             || request.has_history_placement()
-            || !request.has_receipt(&paths)?
+            || !request.resolution_has_receipt(&paths)?
         {
             return Err(io::Error::other("Only received whole-playlist moves can be resolved here"));
         }
@@ -7898,8 +7898,6 @@ impl Library {
             }
         };
         let result = if source_lock.is_some() {
-            request.verify_source_intent(&paths)?;
-            request.check_keep_both_playlists(&paths)?;
             request.commit_keep_both_destination(&paths)
         } else {
             request.keep_destination_with_missing_source(&paths)
@@ -7952,7 +7950,7 @@ impl Library {
         };
         request.target == MoveTarget::Collection
             && !request.has_history_placement()
-            && (request.has_receipt(&storage.paths).unwrap_or(false)
+            && (request.resolution_has_receipt(&storage.paths).unwrap_or(false)
                 || matches!(fs::symlink_metadata(storage.paths.collection_dir(request.destination)),
                     Err(err) if err.kind() == io::ErrorKind::NotFound))
     }
@@ -7966,7 +7964,7 @@ impl Library {
         let requests = if inbound {
             transfer::incoming_move_status_requests(paths, storage.collection.id)?
         } else {
-            transfer::requests(paths, storage.collection.id, false)?
+            transfer::outgoing_move_status_requests(paths, storage.collection.id)?
         };
         for request in requests {
             let other = if inbound { request.source } else { request.destination };
@@ -7983,6 +7981,15 @@ impl Library {
                     request.snapshot.name
                 ),
             };
+            if request.manual_cleanup_pending(paths)? {
+                rows.push((
+                    label,
+                    "Move resolved manually, but old playlist files still need cleanup. Close the destination collection and resolve the move again.".into(),
+                    request.id,
+                    false,
+                ));
+                continue;
+            }
             if request.source_retained(paths)? {
                 rows.push((
                     label,
@@ -12089,7 +12096,19 @@ mod tests {
         assert!(source.move_pending_summary(false).unwrap().is_empty());
         assert!(source.check_move_source(id, None).is_ok());
         assert!(!source.has_collection_history(false));
+        // Simulate interruption before the final cleanup acknowledgement.
+        let paths = source.storage.as_ref().unwrap().paths.clone();
+        let cleaned = paths.collection_dir(source_id).join("outbox").join(format!("{attempt}.move-detach-cleaned"));
+        fs::remove_file(cleaned).unwrap();
+        let pending = source.move_pending_summary(false).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2, attempt);
+        assert!(!pending[0].3);
+        assert!(pending[0].1.contains("still need cleanup"));
+        assert!(source.can_offer_source_move_resolution(attempt));
+        assert!(super::super::collections::transfer::requests(&paths, source_id, false).unwrap().is_empty());
         source.resolve_keep_both_closed_destination(attempt, &original).unwrap();
+        assert!(source.move_pending_summary(false).unwrap().is_empty());
         let target = Library::open_selected(&root, Some(destination), false).unwrap();
         assert_eq!(target.slots.len(), 2);
         let detached = &target.slots[1];

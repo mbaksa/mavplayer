@@ -377,6 +377,11 @@ impl MoveRequest {
     /// Validate the authoritative destination receipt, not just its existence.
     pub(crate) fn has_receipt(&self, paths: &CollectionPaths) -> io::Result<bool> {
         self.ensure_not_manually_resolving(paths)?;
+        self.resolution_has_receipt(paths)
+    }
+
+    /// Evidence only: does not authorize ordinary move execution.
+    pub(crate) fn resolution_has_receipt(&self, paths: &CollectionPaths) -> io::Result<bool> {
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
         match fs::read(self.inbox(paths).with_extension("move-done")) {
@@ -1253,6 +1258,9 @@ impl MoveRequest {
             Err(err) => return Err(err),
         }
         self.check_keep_both_playlists(paths)?;
+        if self.source_retained(paths)? {
+            sync_existing_receipt(&self.outbox(paths).with_extension("move-source-retained"))?;
+        }
         persist(paths.collection_dir(self.source), path, &bytes)
     }
 
@@ -1325,6 +1333,12 @@ impl MoveRequest {
         store.create(detached)
     }
 
+    /// A committed resolution may still need its old destination pair cleaned.
+    pub(crate) fn manual_cleanup_pending(&self, paths: &CollectionPaths) -> io::Result<bool> {
+        Ok(self.manually_resolved(paths)?
+            && !self.marker_matches(self.resolution_record(paths, "move-detach-cleaned")?)?)
+    }
+
     /// Manual resolution is distinct from successful source removal.
     pub(crate) fn manually_resolved(&self, paths: &CollectionPaths) -> io::Result<bool> {
         let done = self.resolution_record(paths, "move-resolved")?;
@@ -1352,6 +1366,17 @@ impl MoveRequest {
             return self.cleanup_keep_both_destination(paths);
         }
         super::storage::ensure_global_transfer_idle(paths)?;
+        if !self.resolution_has_receipt(paths)? {
+            return Err(conflict("Received move has no unambiguous confirmation"));
+        }
+        if !self.destination_resolution_started(paths)? {
+            if !self.marker_matches(self.outbox(paths))? {
+                return Err(conflict("Original move request is missing"));
+            }
+            if self.source_completed(paths)? || self.outbox(paths).with_extension("source-cleanup").try_exists()? {
+                return Err(conflict("Removal of the original playlist has already started"));
+            }
+        }
         let detached = self.prepare_keep_both_destination(paths)?;
         if !self.destination_resolution_started(paths)? {
             let source: super::CollectionManifest =
@@ -1478,7 +1503,10 @@ impl MoveRequest {
             return Err(conflict("Only ordinary whole-playlist moves are supported"));
         }
         super::storage::ensure_global_transfer_idle(paths)?;
-        if self.state(paths)? != MoveState::Received {
+        if !self.marker_matches(self.outbox(paths))?
+            || !self.resolution_has_receipt(paths)?
+            || self.source_completed(paths)?
+        {
             return Err(conflict("The move is not awaiting source removal"));
         }
         if self.outbox(paths).with_extension("source-cleanup").try_exists()? {
@@ -1651,6 +1679,23 @@ pub(crate) fn requests(
     collection: CollectionId,
     inbound: bool,
 ) -> io::Result<Vec<MoveRequest>> {
+    read_move_requests(paths, collection, inbound, false)
+}
+
+/// Include committed resolutions with unfinished cleanup for diagnostics only.
+pub(crate) fn outgoing_move_status_requests(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+) -> io::Result<Vec<MoveRequest>> {
+    read_move_requests(paths, collection, false, true)
+}
+
+fn read_move_requests(
+    paths: &CollectionPaths,
+    collection: CollectionId,
+    inbound: bool,
+    include_cleanup: bool,
+) -> io::Result<Vec<MoveRequest>> {
     let root = paths.collection_dir(collection).join(if inbound { "inbox" } else { "outbox" });
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -1685,6 +1730,10 @@ pub(crate) fn requests(
             || serde_json::to_vec(&request)? != bytes
         {
             log::warn!("Invalid transfer request retained: {}", path.display());
+            continue;
+        }
+        if include_cleanup && request.manual_cleanup_pending(paths)? {
+            result.push(request);
             continue;
         }
         if request.manually_resolved(paths)?
@@ -1930,7 +1979,13 @@ mod tests {
         assert!(request.publish(&paths).is_err());
         assert!(request.cleanup_source_playlist(&paths, &mut source).is_err());
         assert!(unfinished_import(&paths, destination.id, loaded.manifest.id, None).unwrap());
-        assert_eq!(incoming_move_status_requests(&paths, destination.id).unwrap(), vec![request]);
+        assert_eq!(incoming_move_status_requests(&paths, destination.id).unwrap(), vec![request.clone()]);
+        assert!(request.resolution_has_receipt(&paths).unwrap());
+        assert!(request.has_receipt(&paths).is_err());
+        request.commit_keep_both_destination(&paths).unwrap();
+        assert!(request.manually_resolved(&paths).unwrap());
+        assert!(incoming_move_status_requests(&paths, destination.id).unwrap().is_empty());
+        assert_eq!(store.load().unwrap().manifest, loaded.manifest);
     }
 
     #[test]

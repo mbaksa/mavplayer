@@ -1,0 +1,104 @@
+# Development validation only. Release packaging stays in build.yml.
+name: Validation
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (x86_64, system FFmpeg)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 90
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust clang pkgconf ffmpeg libdvdnav \
+            alsa-lib libpipewire libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader fontconfig
+      - uses: actions/checkout@v7
+        timeout-minutes: 15
+        with: { submodules: true }
+      - run: cargo fmt --check
+      - run: cargo check --locked --release --tests
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Check without DVD menus
+        run: MAVPLAYER_NO_DVDNAV=1 cargo check --locked --release --tests
+
+  windows:
+    name: Windows (x86_64, shared FFmpeg)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 15
+        with: { submodules: true }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare FFmpeg and LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'ffmpeg-n9.0-latest-win64-gpl-shared-9.0'
+          $root = Join-Path $PWD 'ffmpeg-build'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $archive = Join-Path $root "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath $root -Force
+          $ffmpeg = (Resolve-Path (Join-Path $root $name)).Path
+          "FFMPEG_DIR=$ffmpeg" >> $env:GITHUB_ENV
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
+          (Join-Path $ffmpeg 'bin') >> $env:GITHUB_PATH
+      - run: cargo fmt --check
+      - run: cargo check --locked --release --tests
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+
+  macos:
+    name: macOS (${{ matrix.arch }}, static FFmpeg)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-26 }
+          - { arch: x86_64, runner: macos-26-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 15
+        with: { submodules: true }
+      - name: Install build tools
+        run: brew install nasm meson ninja pkg-config autoconf automake libtool
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v6
+        with:
+          path: ffmpeg-build/prefix
+          key: ffmpeg-macos-${{ matrix.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh
+      - name: Set FFmpeg pkg-config path
+        run: echo "PKG_CONFIG_PATH=$PWD/ffmpeg-build/prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - run: cargo fmt --check
+      - run: cargo check --locked --release --tests --features static-ffmpeg
+      - run: cargo test --locked --release --features static-ffmpeg
+      - run: cargo build --locked --release --features static-ffmpeg
