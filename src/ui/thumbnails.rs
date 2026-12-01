@@ -9,7 +9,7 @@ use crate::engine::thumbnails::{
     cache::{GenerationControl, HoverCache, Policy, Stats, generate_compressed, maintain, with_compatible_cache},
 };
 use crate::engine::{MediaSource, PlaybackState, Player, Status, TrackId};
-use crate::settings::{Settings, TimelineVisualization};
+use crate::settings::{Settings, ThumbnailDisplaySettings, TimelineVisualization};
 use gpui::{
     AnyElement, Bounds, ContentMask, Corners, Hsla, ImageId, RenderImage, canvas, div, point, prelude::*, px, relative,
     size,
@@ -1656,16 +1656,26 @@ pub(super) fn filmstrip_height(
     min + (max - min) * ((ratio - 0.25) / 0.5).clamp(0.0, 1.0)
 }
 
+// The preview ends four pixels above the seek bar, with four pixels of
+// frame padding and a single 24-pixel caption below the image.
+pub(super) fn hover_preview_dimensions(
+    settings: ThumbnailDisplaySettings,
+    image: (u32, u32),
+    available: (f32, f32),
+) -> Option<(f32, f32)> {
+    settings.fitted_dimensions(image, (available.0 - 4.0, available.1 - 32.0))
+}
+
 pub(super) fn hover_preview(
     fraction: f32,
     preview: &Preview,
+    dimensions: (f32, f32),
     background: Hsla,
     extra: f32,
     label: String,
 ) -> AnyElement {
     let image = preview.image.clone();
-    let w = preview.width as f32;
-    let h = preview.height as f32;
+    let (w, h) = dimensions;
     div()
         .absolute()
         .bottom(px(22. + extra))
@@ -1688,13 +1698,35 @@ pub(super) fn hover_preview(
             .w(px(w))
             .h(px(h)),
         )
-        .child(div().w_full().px_1().py(px(3.)).text_center().text_size(px(12.)).text_color(gpui::white()).child(label))
+        .child(
+            div()
+                .w_full()
+                .h(px(24.))
+                .px_1()
+                .py(px(3.))
+                .truncate()
+                .text_center()
+                .text_size(px(12.))
+                .text_color(gpui::white())
+                .child(label),
+        )
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_hover_display_fits_image_and_caption() {
+        let settings = ThumbnailDisplaySettings::default();
+        for image in [(160, 90), (640, 360)] {
+            assert_eq!(hover_preview_dimensions(settings, image, (800.0, 500.0)), Some((240.0, 135.0)));
+        }
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (164.0, 500.0)), Some((160.0, 90.0)));
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 122.0)), Some((160.0, 90.0)));
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 32.0)), None);
+    }
 
     #[test]
     fn barcode_display_retires_only_after_idle_renders() {

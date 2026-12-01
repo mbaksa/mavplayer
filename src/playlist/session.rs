@@ -2,12 +2,12 @@
 //! explicitly saved (or autosaved) snapshot of each workspace.
 
 use super::collections::artwork::PlaylistArtwork;
-use super::collections::thumbnail_quality::ThumbnailOverrides;
 use super::collections::import_rules::ImportOverrides;
 use super::collections::storage::{
     LoadedPlaylist, PlaylistStore, move_items_transaction, move_playlist_transaction, recover_cross_item_move,
     recover_move, recover_playlist_move, sync_directory, write_atomic,
 };
+use super::collections::thumbnail_quality::ThumbnailOverrides;
 use super::collections::{
     CollectionId, CollectionIndex, CollectionManifest, CollectionPaths, PlaylistEntry, PlaylistId, PlaylistItemId,
     PlaylistManifest, ThumbnailSelection,
@@ -122,7 +122,12 @@ impl Snapshot {
     fn remove_entries(&mut self, ids: &[PlaylistItemId]) {
         let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
         let current = self.current.and_then(|i| self.ids.get(i)).copied();
-        let mut next = Self { artwork: self.artwork.clone(), thumbnail_quality: self.thumbnail_quality, import_rules: self.import_rules, ..Self::default() };
+        let mut next = Self {
+            artwork: self.artwork.clone(),
+            thumbnail_quality: self.thumbnail_quality,
+            import_rules: self.import_rules,
+            ..Self::default()
+        };
         for (i, (source, id)) in self.sources.iter().zip(&self.ids).enumerate() {
             if removed.contains(id) {
                 continue;
@@ -172,7 +177,12 @@ impl Snapshot {
             let at = previous.map(|i| i + 1).or(following).unwrap_or(index.min(entries.len()));
             entries.insert(at, saved.entry_at(index));
         }
-        let mut next = Self { artwork: self.artwork.clone(), thumbnail_quality: self.thumbnail_quality, import_rules: self.import_rules, ..Self::default() };
+        let mut next = Self {
+            artwork: self.artwork.clone(),
+            thumbnail_quality: self.thumbnail_quality,
+            import_rules: self.import_rules,
+            ..Self::default()
+        };
         next.append_entries(&entries);
         next.current = current.and_then(|id| next.ids.iter().position(|candidate| *candidate == id));
         next.position = next.current.and(self.position);
@@ -3256,11 +3266,7 @@ impl Library {
 
     /// Structural drafts only: playback cursor changes alone do not prevent switching.
     pub(crate) fn unsaved_playlist_ids(&self) -> Vec<PlaylistId> {
-        self.slots
-            .iter()
-            .filter(|slot| !slot.snapshot().same_contents(&slot.saved))
-            .map(|slot| slot.id)
-            .collect()
+        self.slots.iter().filter(|slot| !slot.snapshot().same_contents(&slot.saved)).map(|slot| slot.id).collect()
     }
 
     /// Save one pending workspace without changing Autosave or the active slot.
@@ -4913,7 +4919,11 @@ impl Library {
 
     /// Set thumbnail quality for a playlist without activating it or committing
     /// unrelated manual drafts. Saved and working quality stay in sync.
-    pub(crate) fn set_playlist_thumbnail_overrides(&mut self, id: PlaylistId, quality: ThumbnailOverrides) -> io::Result<()> {
+    pub(crate) fn set_playlist_thumbnail_overrides(
+        &mut self,
+        id: PlaylistId,
+        quality: ThumbnailOverrides,
+    ) -> io::Result<()> {
         self.check_pending_history_edit()?;
         if !self.writable || self.storage.is_none() {
             return Err(io::Error::other("This playlist is open for viewing only"));
@@ -8462,9 +8472,7 @@ impl Library {
 
     // Used by the import rules properties UI.
     #[allow(dead_code)]
-    pub(crate) fn collection_import_overrides(
-        &self,
-    ) -> io::Result<super::collections::import_rules::ImportOverrides> {
+    pub(crate) fn collection_import_overrides(&self) -> io::Result<super::collections::import_rules::ImportOverrides> {
         if let Some(storage) = self.storage.as_ref().filter(|_| !self.temporary) {
             return super::collections::import_rules::load(&storage.paths, storage.collection.id);
         }
@@ -11378,8 +11386,8 @@ mod tests {
 
     #[test]
     fn collection_thumbnail_quality_persists_without_changing_membership() {
-        use crate::playlist::collections::thumbnail_quality::ThumbnailOverrides;
         use crate::engine::thumbnails::ThumbnailFrequency;
+        use crate::playlist::collections::thumbnail_quality::ThumbnailOverrides;
         let root = std::env::temp_dir().join(format!("mavplayer-quality-{}", uuid::Uuid::new_v4()));
         let mut library = Library::open(&root).unwrap();
         let id = library.collection_id().unwrap();
@@ -14694,25 +14702,29 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mavplayer-move-playlist-{}", uuid::Uuid::new_v4()));
         let mut source = Library::open(&root).unwrap();
         let source_id = source.collection_id().unwrap();
-        source.set_collection_thumbnail_overrides(ThumbnailOverrides {
-            frequency: Some(F::High),
-            ..Default::default()
-        }).unwrap();
+        source
+            .set_collection_thumbnail_overrides(ThumbnailOverrides { frequency: Some(F::High), ..Default::default() })
+            .unwrap();
         source.create("Transfer".into());
         let mut original = snapshot("transfer.mp4", 12.5);
         original.artwork = Some(sample_artwork());
         original.thumbnail_quality.resolution = Some(crate::engine::thumbnails::ThumbnailResolution::Ultra);
         source.capture(original.clone(), true, true);
         source.flush().unwrap();
-        let source_policy = source.snapshot().thumbnail_quality.resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
+        let source_policy = source
+            .snapshot()
+            .thumbnail_quality
+            .resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
         assert_eq!(source_policy, ThumbnailPolicy { frequency: F::High, resolution: R::Ultra });
         let playlist_id = source.slots[source.active].id;
         let target_id = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(target_id), false).unwrap();
-        target.set_collection_thumbnail_overrides(ThumbnailOverrides {
-            frequency: Some(F::Low),
-            resolution: Some(R::High),
-        }).unwrap();
+        target
+            .set_collection_thumbnail_overrides(ThumbnailOverrides {
+                frequency: Some(F::Low),
+                resolution: Some(R::High),
+            })
+            .unwrap();
         let receipt = source.move_playlist_with_result(&mut target, &original).unwrap();
         assert_eq!(receipt.source, source_id);
         assert_eq!(receipt.destination, target_id);
@@ -14733,12 +14745,18 @@ mod tests {
         assert!(target.switch(1));
         assert_eq!(target.slots[1].id, playlist_id);
         assert_eq!(target.snapshot(), &original);
-        let target_policy = target.snapshot().thumbnail_quality.resolve(target.collection_thumbnail_overrides().unwrap().resolve(global));
+        let target_policy = target
+            .snapshot()
+            .thumbnail_quality
+            .resolve(target.collection_thumbnail_overrides().unwrap().resolve(global));
         assert_eq!(target_policy, ThumbnailPolicy { frequency: F::Low, resolution: R::Ultra });
         assert_eq!(target.move_playlist_with_result(&mut source, &original).unwrap().after.name, "Transfer");
         assert_eq!(source.slots[1].id, playlist_id);
         assert_eq!(source.slots[1].snapshot(), &original);
-        let returned_policy = source.slots[1].snapshot().thumbnail_quality.resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
+        let returned_policy = source.slots[1]
+            .snapshot()
+            .thumbnail_quality
+            .resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
         assert_eq!(returned_policy, source_policy);
         drop(source);
         drop(target);

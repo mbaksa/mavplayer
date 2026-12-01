@@ -823,6 +823,128 @@ impl PlayerView {
         self.option_row(label, Some(desc), control, false, enabled, false)
     }
 
+    fn thumbnail_display_mut(
+        &mut self,
+        timeline: bool,
+        fullscreen: bool,
+    ) -> &mut crate::settings::ThumbnailDisplaySettings {
+        if timeline {
+            self.settings.timeline_hover_display_mut(fullscreen)
+        } else {
+            &mut self.settings.playlist_side_display
+        }
+    }
+
+    fn thumbnail_display_rows(&self, timeline: bool, fullscreen: bool, cx: &mut Context<Self>) -> AnyElement {
+        use crate::settings::{ThumbnailDisplayMode, ThumbnailDisplaySize};
+        let current = if timeline {
+            self.settings.timeline_hover_display_settings(fullscreen)
+        } else {
+            self.settings.playlist_side_display
+        };
+        let prefix = if timeline && fullscreen {
+            "timeline-fullscreen-hover-display"
+        } else if timeline {
+            "timeline-hover-display"
+        } else {
+            "playlist-side-display"
+        };
+        let mut rows = div().flex().flex_col();
+        if timeline && fullscreen {
+            let inherit = self.settings.timeline_fullscreen_hover_display.is_none();
+            rows = rows.child(self.row(
+                "Preview size settings",
+                Some("Use the windowed display mode, size and scale, or configure fullscreen separately."),
+                self.choice_impl(
+                    "timeline-fullscreen-hover-display-inherit",
+                    vec![("Same as in a window".into(), true), ("Independent".into(), false)],
+                    inherit,
+                    |t, v, cx| {
+                        t.settings.set_timeline_hover_display_inherit(v);
+                        t.settings.save();
+                        cx.notify();
+                    },
+                    false,
+                    cx,
+                ),
+            ));
+            if inherit {
+                return rows.into_any_element();
+            }
+        }
+        let fixed = current.mode == ThumbnailDisplayMode::Fixed;
+        let sizes = vec![
+            ("Small (160 x 90)".into(), ThumbnailDisplaySize::Small),
+            ("Medium (240 x 135)".into(), ThumbnailDisplaySize::Medium),
+            ("Large (320 x 180)".into(), ThumbnailDisplaySize::Large),
+            ("Extra large (480 x 270)".into(), ThumbnailDisplaySize::ExtraLarge),
+        ];
+        let mut scales: Vec<u32> = (50..=200).step_by(25).collect();
+        if !scales.contains(&current.scale_percent()) {
+            scales.push(current.scale_percent());
+            scales.sort_unstable();
+        }
+        let scale_options = scales.into_iter().map(|n| (format!("{n}%"), n)).collect();
+        let size_control = if fixed {
+            self.choice_impl(
+                &format!("{prefix}-size"),
+                sizes,
+                current.size,
+                move |t, v, cx| {
+                    t.thumbnail_display_mut(timeline, fullscreen).size = v;
+                    t.settings.save();
+                    cx.notify();
+                },
+                false,
+                cx,
+            )
+        } else {
+            let (w, h) = current.size.dimensions();
+            div().text_size(px(13.)).child(format!("{w:.0} x {h:.0}")).into_any_element()
+        };
+        rows.child(self.row(
+            "Display mode",
+            Some("Fixed uses the selected display size. Native uses the cached image dimensions."),
+            self.choice_impl(
+                &format!("{prefix}-mode"),
+                vec![("Fixed".into(), ThumbnailDisplayMode::Fixed), ("Native".into(), ThumbnailDisplayMode::Native)],
+                current.mode,
+                move |t, v, cx| {
+                    t.thumbnail_display_mut(timeline, fullscreen).mode = v;
+                    t.settings.save();
+                    cx.notify();
+                },
+                false,
+                cx,
+            ),
+        ))
+        .child(self.option_row(
+            "Display size",
+            Some("Bounding box in logical pixels, before scaling. The image keeps its aspect ratio."),
+            size_control,
+            false,
+            fixed,
+            false,
+        ))
+        .child(self.row(
+            "Display scale",
+            Some("Scale the preview in either mode. The preview fits the available space."),
+            self.choice_impl(
+                &format!("{prefix}-scale"),
+                scale_options,
+                current.scale_percent(),
+                move |t, v, cx| {
+                    t.thumbnail_display_mut(timeline, fullscreen).scale_percent = v;
+                    t.settings.save();
+                    cx.notify();
+                },
+                false,
+                cx,
+            ),
+        ))
+        .into_any_element()
+    }
+
     fn timeline_visualization_row(&self, fullscreen: bool, cx: &mut Context<Self>) -> AnyElement {
         use super::timeline_settings::{BARCODES, MAIN};
         let s = &self.settings;
@@ -4569,6 +4691,7 @@ impl PlayerView {
                         s.timeline_hover_enabled(false), video, false,
                         |t, _| t.settings.set_timeline_hover(false, !t.settings.timeline_hover_enabled(false)), cx,
                     ))
+                    .child(self.thumbnail_display_rows(true, false, cx))
                     .child(self.timeline_visualization_row(false, cx))
                     .child(self.visualization_number_row(false, false, cx))
                     .child(self.thumbnail_height_row(false, cx))
@@ -4582,6 +4705,7 @@ impl PlayerView {
                     .child(self.option_choice("thumb-fullscreen-hover", "Preview on hover", "Show the nearest video thumbnail above the timeline while hovering over it.",
                         vec![("Same as in a window".into(), None), ("On".into(), Some(true)), ("Off".into(), Some(false))],
                         s.timeline_fullscreen_hover, video, |t, v, _| t.settings.timeline_fullscreen_hover = v, cx))
+                    .child(self.thumbnail_display_rows(true, true, cx))
                     .child(self.timeline_visualization_row(true, cx))
                     .child(self.visualization_number_row(true, false, cx))
                     .child(self.visualization_number_row(true, true, cx))
@@ -4777,7 +4901,9 @@ impl PlayerView {
                     ))
                     .child(self.section("Thumbnail display"))
                     .child(self.playlist_mode_cards(PlaylistThumbnails::ALL.len(), cx))
-                    .child(div().text_size(px(12.)).text_color(self.theme.text_dim).child(playlist_desc));
+                    .child(div().text_size(px(12.)).text_color(self.theme.text_dim).child(playlist_desc))
+                    .child(self.section("Side preview size"))
+                    .child(self.thumbnail_display_rows(false, false, cx));
             }
             3 => {
                 c = c

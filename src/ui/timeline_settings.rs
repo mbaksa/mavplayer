@@ -257,6 +257,95 @@ impl PlayerView {
         list
     }
 
+    fn timeline_preview_size_controls(&self, fs: bool, cx: &mut Context<Self>) -> Div {
+        use crate::settings::{ThumbnailDisplayMode as Mode, ThumbnailDisplaySize as Size};
+        let current = self.settings.timeline_hover_display_settings(fs);
+        let enabled = self.settings.timeline_thumbnails;
+        let mut body = div().flex().flex_col().gap_1().child(heading("PREVIEW SIZE", self.theme));
+        if fs {
+            let inherit = self.settings.timeline_fullscreen_hover_display.is_none();
+            body = body.child(self.timeline_panel_toggle(
+                "timeline-preview-size-inherit",
+                "Use windowed preview size settings",
+                inherit,
+                enabled,
+                "Use the windowed display mode, size and scale.",
+                move |this, _, _, cx| {
+                    this.settings.set_timeline_hover_display_inherit(!inherit);
+                    this.settings.save();
+                    cx.notify();
+                },
+                cx,
+            ));
+            if inherit {
+                return body;
+            }
+        }
+        let mut modes = div().flex().gap_1().flex_wrap();
+        for (label, mode) in [("Fixed", Mode::Fixed), ("Native", Mode::Native)] {
+            modes = modes.child(self.timeline_panel_button(
+                SharedString::from(format!("timeline-preview-mode-{mode:?}")),
+                label,
+                current.mode == mode,
+                enabled,
+                "Fixed uses a display preset; Native uses cached image dimensions.",
+                move |this, _, _, cx| {
+                    this.settings.timeline_hover_display_mut(fs).mode = mode;
+                    this.settings.save();
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        body = body.child(modes);
+        if current.mode == Mode::Fixed {
+            let mut sizes = div().flex().gap_1().flex_wrap();
+            for (label, size) in [
+                ("Small", Size::Small),
+                ("Medium", Size::Medium),
+                ("Large", Size::Large),
+                ("Extra large", Size::ExtraLarge),
+            ] {
+                sizes = sizes.child(self.timeline_panel_button(
+                    SharedString::from(format!("timeline-preview-size-{size:?}")),
+                    label,
+                    current.size == size,
+                    enabled,
+                    "Set the display bounding box without changing cached thumbnails.",
+                    move |this, _, _, cx| {
+                        this.settings.timeline_hover_display_mut(fs).size = size;
+                        this.settings.save();
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            body = body.child(sizes);
+        }
+        let mut scales = div().flex().gap_1().flex_wrap();
+        let mut values: Vec<u32> = (50..=200).step_by(25).collect();
+        if !values.contains(&current.scale_percent()) {
+            values.push(current.scale_percent());
+            values.sort_unstable();
+        }
+        for scale in values {
+            scales = scales.child(self.timeline_panel_button(
+                SharedString::from(format!("timeline-preview-scale-{scale}")),
+                format!("{scale}%"),
+                current.scale_percent() == scale,
+                enabled,
+                "Scale the displayed thumbnail in either mode.",
+                move |this, _, _, cx| {
+                    this.settings.timeline_hover_display_mut(fs).scale_percent = scale;
+                    this.settings.save();
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        body.child(heading("DISPLAY SCALE", self.theme)).child(scales)
+    }
+
     pub(super) fn timeline_settings_panel(
         &self,
         menu: &OpenMenu,
@@ -460,6 +549,7 @@ impl PlayerView {
                 },
                 cx,
             ))
+            .child(self.timeline_preview_size_controls(fs, cx))
             .child(heading("GENERATION", t));
         let video = self.player.with_state(|st| self.thumbnails.can_regenerate(st, s));
         let audio = self.player.with_state(|st| self.thumbnails.waveform.can_regenerate(st, s));

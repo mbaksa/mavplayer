@@ -217,3 +217,17 @@ fn read_metadata(source: &MediaSource, cfg: &EngineConfig) -> Option<Metadata> {
         camera_reader_version: 0,
     })
 }
+
+/// Inspect a benchmark fixture without touching the persistent metadata cache.
+#[cfg(test)]
+pub(crate) fn benchmark_media_info(
+    path: &Path,
+    cfg: &EngineConfig,
+) -> anyhow::Result<(MediaInfo, Option<usize>, Option<usize>)> {
+    let source = MediaSource::File(path.to_owned());
+    let ic = demux::open_input(&source, cfg, None)?;
+    let info = demux::build_media_info(&ic, &source);
+    anyhow::ensure!(info.seekable, "benchmark fixture must be seekable");
+    let selected = demux::choose_tracks(&ic, &info, cfg);
+    Ok((info, demux::stream_index(selected.video), demux::stream_index(selected.audio)))
+}

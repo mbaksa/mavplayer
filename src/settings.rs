@@ -560,6 +560,74 @@ fn de_bar_controls<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BarCont
     Ok(out)
 }
 
+/// Display sizing is independent of the thumbnail generation/cache policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThumbnailDisplayMode {
+    #[default]
+    Fixed,
+    Native,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThumbnailDisplaySize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl ThumbnailDisplaySize {
+    pub fn dimensions(self) -> (f32, f32) {
+        match self {
+            Self::Small => (160.0, 90.0),
+            Self::Medium => (240.0, 135.0),
+            Self::Large => (320.0, 180.0),
+            Self::ExtraLarge => (480.0, 270.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThumbnailDisplaySettings {
+    pub mode: ThumbnailDisplayMode,
+    pub size: ThumbnailDisplaySize,
+    pub scale_percent: u32,
+}
+
+impl Default for ThumbnailDisplaySettings {
+    fn default() -> Self {
+        Self { mode: ThumbnailDisplayMode::Fixed, size: ThumbnailDisplaySize::Medium, scale_percent: 100 }
+    }
+}
+
+impl ThumbnailDisplaySettings {
+    pub fn scale_percent(self) -> u32 {
+        self.scale_percent.clamp(50, 200)
+    }
+
+    /// Logical UI pixels, preserving the image aspect ratio. Fixed presets are
+    /// bounding boxes; Native uses the actual cached image dimensions.
+    /// Available space excludes any surrounding padding and labels.
+    pub fn fitted_dimensions(self, image: (u32, u32), available: (f32, f32)) -> Option<(f32, f32)> {
+        let (w, h) = (image.0 as f32, image.1 as f32);
+        let (aw, ah) = available;
+        if w == 0.0 || h == 0.0 || !aw.is_finite() || !ah.is_finite() || aw <= 0.0 || ah <= 0.0 {
+            return None;
+        }
+        let base = match self.mode {
+            ThumbnailDisplayMode::Fixed => {
+                let (bw, bh) = self.size.dimensions();
+                (bw / w).min(bh / h)
+            }
+            ThumbnailDisplayMode::Native => 1.0,
+        };
+        let factor = (base * self.scale_percent() as f32 / 100.0).min(aw / w).min(ah / h);
+        Some((w * factor, h * factor))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -659,6 +727,9 @@ pub struct Settings {
     pub thumbnail_decoded_ram_mb: u32,
     pub thumbnail_frequency: ThumbnailFrequency,
     pub thumbnail_resolution: ThumbnailResolution,
+    pub timeline_hover_display: ThumbnailDisplaySettings,
+    pub timeline_fullscreen_hover_display: Option<ThumbnailDisplaySettings>,
+    pub playlist_side_display: ThumbnailDisplaySettings,
     #[serde(skip)]
     pub(crate) collection_thumbnail_overrides: crate::playlist::collections::thumbnail_quality::ThumbnailOverrides,
     #[serde(skip)]
@@ -802,6 +873,9 @@ impl Default for Settings {
             thumbnail_decoded_ram_mb: 256,
             thumbnail_frequency: ThumbnailFrequency::default(),
             thumbnail_resolution: ThumbnailResolution::default(),
+            timeline_hover_display: Default::default(),
+            timeline_fullscreen_hover_display: None,
+            playlist_side_display: Default::default(),
             collection_thumbnail_overrides: Default::default(),
             playlist_thumbnail_overrides: Default::default(),
             hwdec: HwDecode::Always,
@@ -1003,6 +1077,31 @@ impl Settings {
             self.timeline_fullscreen_hover = Some(enabled);
         } else {
             self.timeline_hover = enabled;
+        }
+    }
+
+    /// Fullscreen inherits the windowed preview sizing until explicitly overridden.
+    pub fn timeline_hover_display_settings(&self, fullscreen: bool) -> ThumbnailDisplaySettings {
+        if fullscreen {
+            self.timeline_fullscreen_hover_display.unwrap_or(self.timeline_hover_display)
+        } else {
+            self.timeline_hover_display
+        }
+    }
+
+    pub fn timeline_hover_display_mut(&mut self, fullscreen: bool) -> &mut ThumbnailDisplaySettings {
+        if fullscreen {
+            self.timeline_fullscreen_hover_display.get_or_insert(self.timeline_hover_display)
+        } else {
+            &mut self.timeline_hover_display
+        }
+    }
+
+    pub fn set_timeline_hover_display_inherit(&mut self, inherit: bool) {
+        if inherit {
+            self.timeline_fullscreen_hover_display = None;
+        } else {
+            self.timeline_hover_display_mut(true);
         }
     }
 
@@ -1438,6 +1537,91 @@ mod tests {
         let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.thumbnail_policy().frequency, ThumbnailFrequency::Standard);
         assert_eq!(restored.thumbnail_policy().resolution, ThumbnailResolution::Low);
+    }
+
+    #[test]
+    fn thumbnail_display_preferences_roundtrip() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        let defaults = ThumbnailDisplaySettings::default();
+        assert_eq!(settings.timeline_hover_display, defaults);
+        assert_eq!(settings.playlist_side_display, defaults);
+        let policy = settings.thumbnail_policy_context();
+        settings.timeline_hover_display.mode = ThumbnailDisplayMode::Native;
+        settings.timeline_hover_display.scale_percent = 150;
+        settings.playlist_side_display.size = ThumbnailDisplaySize::Large;
+        settings.playlist_side_display.scale_percent = 75;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.timeline_hover_display, settings.timeline_hover_display);
+        assert_eq!(restored.playlist_side_display, settings.playlist_side_display);
+        assert_eq!(restored.thumbnail_policy_context(), policy);
+    }
+
+    #[test]
+    fn thumbnail_display_fullscreen_inheritance_roundtrip() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"timeline_hover_display":{"scale_percent":150}}"#).unwrap();
+        assert_eq!(settings.timeline_fullscreen_hover_display, None);
+        assert_eq!(settings.timeline_hover_display_settings(true).scale_percent(), 150);
+        settings.set_timeline_hover_display_inherit(false);
+        assert_eq!(settings.timeline_hover_display_settings(true), settings.timeline_hover_display);
+        settings.timeline_hover_display_mut(true).mode = ThumbnailDisplayMode::Native;
+        settings.timeline_hover_display_mut(false).scale_percent = 75;
+        assert_eq!(settings.timeline_hover_display_settings(true).scale_percent(), 150);
+        assert_eq!(settings.timeline_hover_display_settings(false).mode, ThumbnailDisplayMode::Fixed);
+        let mut restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.timeline_fullscreen_hover_display, settings.timeline_fullscreen_hover_display);
+        restored.set_timeline_hover_display_inherit(true);
+        assert_eq!(restored.timeline_hover_display_settings(true), restored.timeline_hover_display);
+        assert_eq!(restored.timeline_hover_display_settings(true).scale_percent(), 75);
+        assert_eq!(restored.playlist_side_display, ThumbnailDisplaySettings::default());
+    }
+
+    #[test]
+    fn thumbnail_display_partial_settings_default() {
+        let settings: Settings = serde_json::from_str(r#"{"timeline_hover_display":{"scale_percent":150}}"#).unwrap();
+        assert_eq!(settings.timeline_hover_display.scale_percent(), 150);
+        assert_eq!(settings.timeline_hover_display.mode, ThumbnailDisplayMode::Fixed);
+        assert_eq!(settings.timeline_hover_display.size, ThumbnailDisplaySize::Medium);
+        assert_eq!(settings.playlist_side_display, ThumbnailDisplaySettings::default());
+    }
+
+    #[test]
+    fn thumbnail_display_fixed_is_independent_of_resolution() {
+        let settings = ThumbnailDisplaySettings::default();
+        for image in [(160, 90), (240, 135), (320, 180), (480, 270), (640, 360)] {
+            let (w, h) = settings.fitted_dimensions(image, (1000.0, 1000.0)).unwrap();
+            assert!((w - 240.0).abs() < 0.001);
+            assert!((h - 135.0).abs() < 0.001);
+        }
+        for (size, expected) in [
+            (ThumbnailDisplaySize::Small, (160.0, 90.0)),
+            (ThumbnailDisplaySize::Medium, (240.0, 135.0)),
+            (ThumbnailDisplaySize::Large, (320.0, 180.0)),
+            (ThumbnailDisplaySize::ExtraLarge, (480.0, 270.0)),
+        ] {
+            assert_eq!(size.dimensions(), expected);
+        }
+        let portrait = settings.fitted_dimensions((90, 160), (1000.0, 1000.0)).unwrap();
+        assert!((portrait.0 - 75.9375).abs() < 0.001);
+        assert!((portrait.1 - 135.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn thumbnail_display_native_scale_and_space_limits() {
+        let mut settings =
+            ThumbnailDisplaySettings { mode: ThumbnailDisplayMode::Native, scale_percent: 150, ..Default::default() };
+        assert_eq!(settings.fitted_dimensions((320, 180), (1000.0, 1000.0)), Some((480.0, 270.0)));
+        assert_eq!(settings.fitted_dimensions((320, 180), (160.0, 100.0)), Some((160.0, 90.0)));
+        assert_eq!(settings.fitted_dimensions((320, 180), (500.0, 45.0)), Some((80.0, 45.0)));
+        settings.scale_percent = 0;
+        assert_eq!(settings.scale_percent(), 50);
+        settings.scale_percent = u32::MAX;
+        assert_eq!(settings.scale_percent(), 200);
+        assert_eq!(settings.fitted_dimensions((0, 180), (1000.0, 1000.0)), None);
+        assert_eq!(settings.fitted_dimensions((320, 180), (0.0, 100.0)), None);
+        assert_eq!(settings.fitted_dimensions((320, 180), (100.0, f32::NAN)), None);
+        settings.mode = ThumbnailDisplayMode::Fixed;
+        assert_eq!(settings.fitted_dimensions((240, 135), (1000.0, 1000.0)), Some((480.0, 270.0)));
     }
 
     #[test]

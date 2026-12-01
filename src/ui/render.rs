@@ -170,9 +170,60 @@ pub(super) fn audio_zoom_preview(
     .into_any_element()
 }
 
+/// Fit the side preview including its padding and time caption. Waveforms
+/// have no native image resolution, so use the medium reference dimensions.
+fn playlist_side_display_dimensions(
+    settings: crate::settings::ThumbnailDisplaySettings,
+    image: Option<(u32, u32)>,
+    available: (f32, f32),
+) -> Option<(f32, f32)> {
+    settings.fitted_dimensions(image.unwrap_or((240, 135)), (available.0 - 6.0, available.1 - 24.0))
+}
+
 #[cfg(test)]
 mod audio_preview_tests {
     use super::*;
+
+    fn assert_preview_dimensions(actual: Option<(f32, f32)>, expected: (f32, f32)) {
+        let (width, height) = actual.expect("expected a visible preview");
+        const EPSILON: f32 = 0.001;
+        assert!(
+            (width - expected.0).abs() <= EPSILON && (height - expected.1).abs() <= EPSILON,
+            "expected {expected:?}, got ({width}, {height})"
+        );
+    }
+
+    #[test]
+    fn playlist_side_display_fixed_and_native_fit() {
+        use crate::settings::{ThumbnailDisplayMode, ThumbnailDisplaySettings, ThumbnailDisplaySize};
+
+        let mut settings = ThumbnailDisplaySettings::default();
+        for image in [Some((160, 90)), Some((640, 360)), None] {
+            assert_preview_dimensions(
+                playlist_side_display_dimensions(settings, image, (800.0, 500.0)),
+                (240.0, 135.0),
+            );
+        }
+        settings.size = ThumbnailDisplaySize::Large;
+        assert_preview_dimensions(playlist_side_display_dimensions(settings, None, (800.0, 500.0)), (320.0, 180.0));
+        settings.mode = ThumbnailDisplayMode::Native;
+        settings.scale_percent = 50;
+        assert_preview_dimensions(
+            playlist_side_display_dimensions(settings, Some((640, 360)), (800.0, 500.0)),
+            (320.0, 180.0),
+        );
+        assert_preview_dimensions(playlist_side_display_dimensions(settings, None, (800.0, 500.0)), (120.0, 67.5));
+    }
+
+    #[test]
+    fn playlist_side_display_reserves_caption_and_padding() {
+        let settings = crate::settings::ThumbnailDisplaySettings::default();
+        let image = Some((640, 360));
+        assert_preview_dimensions(playlist_side_display_dimensions(settings, image, (166.0, 500.0)), (160.0, 90.0));
+        assert_preview_dimensions(playlist_side_display_dimensions(settings, image, (800.0, 114.0)), (160.0, 90.0));
+        assert_eq!(playlist_side_display_dimensions(settings, image, (800.0, 24.0)), None);
+        assert_eq!(playlist_side_display_dimensions(settings, image, (6.0, 500.0)), None);
+    }
 
     #[test]
     fn audio_preview_columns_preserve_extrema_and_leave_edges_empty() {
@@ -1364,6 +1415,7 @@ impl PlayerView {
         let cache = if dur > 0.0 { (read / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let (b1, b2, b3, b4) = (bounds.clone(), bounds.clone(), bounds.clone(), bounds.clone());
+        let preview_bounds = self.seek_preview_bounds.clone();
         let chapters: Vec<f32> = st
             .media
             .as_ref()
@@ -1411,15 +1463,28 @@ impl PlayerView {
             )
         });
         let hover_preview = self.seek_hover.filter(|_| seekable).and_then(|f| {
-            self.thumbnails
-                .nearest(&st, &self.settings, f64::from(f) * dur, window.is_fullscreen())
-                .map(|preview| (f, preview))
+            self.thumbnails.nearest(&st, &self.settings, f64::from(f) * dur, window.is_fullscreen()).and_then(
+                |preview| {
+                    let bounds = preview_bounds.get();
+                    let viewport = window.viewport_size();
+                    let available = (
+                        f32::from(bounds.size.width.min(viewport.width)),
+                        f32::from(bounds.top().min(viewport.height)),
+                    );
+                    let dimensions = super::thumbnails::hover_preview_dimensions(
+                        self.settings.timeline_hover_display_settings(window.is_fullscreen()),
+                        (preview.width, preview.height),
+                        available,
+                    )?;
+                    Some((f, preview, dimensions))
+                },
+            )
         });
         let mode = self.thumbnails.available_visualization(&st, &self.settings, window.is_fullscreen());
         let filmstrip = seekable && mode != TimelineVisualization::None;
         let preview_fraction =
             self.seek_hover.filter(|_| filmstrip && self.settings.timeline_hover_playhead && dur > 0.0).and_then(|f| {
-                if let Some((_, preview)) = hover_preview.as_ref() {
+                if let Some((_, preview, _)) = hover_preview.as_ref() {
                     return Some((preview.time / dur).clamp(0.0, 1.0) as f32);
                 }
                 if !mode.uses_video() {
@@ -1444,7 +1509,17 @@ impl PlayerView {
             .flex()
             .items_center()
             .when(seekable, |d| d.cursor_pointer())
-            .child(canvas(move |b, _, _| b1.set(b), |_, _, _, _| {}).absolute().size_full())
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        b1.set(b);
+                        preview_bounds.set(b);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .when(filmstrip, |d| {
                 d.child(self.thumbnails.visualization(
                     mode,
@@ -1482,10 +1557,11 @@ impl PlayerView {
                         .group_hover("seek", |s| s.opacity(1.0)),
                 ),
             )
-            .when_some(hover_preview.as_ref(), |d, (f, preview)| {
+            .when_some(hover_preview.as_ref(), |d, (f, preview, dimensions)| {
                 d.child(super::thumbnails::hover_preview(
                     *f,
                     preview,
+                    *dimensions,
                     Hsla { a: 1.0, ..t.osd_bg },
                     extra,
                     match st.media.as_ref().and_then(|m| m.chapters.iter().rev().find(|c| c.start <= preview.time)) {
@@ -4529,6 +4605,7 @@ impl PlayerView {
                 Some((Some(preview.clone()), None, format_time(preview.time), h.bounds.top()))
             });
             if let Some((preview, audio, label, row_top)) = side {
+                let display = self.settings.playlist_side_display;
                 let video_bounds = self.video_bounds.clone();
                 let control_bounds = self.control_bounds.clone();
                 let fullscreen_controls = fullscreen && self.controls_visible();
@@ -4552,17 +4629,22 @@ impl PlayerView {
                             move |area, window, cx| {
                                 let video = video_bounds.get();
                                 let bottom =
-                                    if fullscreen_controls { control_bounds.get().top() } else { video.bottom() };
+                                    (if fullscreen_controls { control_bounds.get().top() } else { video.bottom() })
+                                        .min(area.bottom());
                                 let top = video.top().max(area.top()) + px(4.);
-                                let right = video.right() - playlist_overlay_width - px(6.);
-                                let width = px(246.).min(right - area.left() - px(4.));
-                                let height = px(159.).min(bottom - top - px(4.));
+                                let right = (video.right() - playlist_overlay_width).min(area.right()) - px(6.);
+                                let left = video.left().max(area.left()) + px(4.);
+                                let (content_width, content_height) = playlist_side_display_dimensions(
+                                    display,
+                                    preview.as_ref().map(|p| (p.width, p.height)),
+                                    (f32::from(right - left), f32::from(bottom - top - px(4.))),
+                                )?;
+                                let width = px(content_width + 6.);
+                                let height = px(content_height + 24.);
                                 if width < px(60.) || height < px(40.) {
                                     return None;
                                 }
-                                let y = row_top.clamp(top, bottom - height - px(4.));
-                                let content_width = f32::from(width - px(6.));
-                                let content_height = f32::from(height - px(24.));
+                                let y = row_top.clamp(top, (bottom - height - px(4.)).max(top));
                                 let content = if let Some((peaks, duration, fraction)) = &audio {
                                     audio_zoom_preview(
                                         peaks.clone(),
@@ -4588,6 +4670,8 @@ impl PlayerView {
                                     .child(
                                         div()
                                             .h(px(18.))
+                                            .flex_none()
+                                            .truncate()
                                             .text_center()
                                             .text_size(px(12.))
                                             .text_color(t.text)

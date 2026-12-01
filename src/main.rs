@@ -2,6 +2,8 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod benchmarks;
 mod engine;
 #[cfg(target_os = "linux")]
 mod font_prefetch;
