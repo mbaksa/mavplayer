@@ -785,6 +785,28 @@ impl PlatformWindow for WindowsWindow {
         unsafe { ShowWindowAsync(self.0.hwnd, cmd).ok().log_err() };
     }
 
+    // MavPlayer patch: client-area dragging must enter the native move loop
+    // only after the current GPUI input callback has returned.
+    fn start_window_move(&self) {
+        if !self.0.is_movable || self.is_fullscreen() {
+            return;
+        }
+        let hwnd = self.0.hwnd;
+        // Native title-bar presses already go through DefWindowProcW.
+        if unsafe { GetCapture() } != hwnd {
+            return;
+        }
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_GPUI_START_WINDOW_MOVE,
+                WPARAM::default(),
+                LPARAM::default(),
+            )
+            .log_err();
+        }
+    }
+
     fn zoom(&self) {
         unsafe {
             if IsWindowVisible(self.0.hwnd).as_bool() {

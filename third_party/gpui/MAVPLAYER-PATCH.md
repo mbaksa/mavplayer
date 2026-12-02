@@ -51,5 +51,10 @@ times a second (or more on faster displays). Now (`platform/linux/wayland/window
   before hiding may never come), so showing it can start the loop again.
 
 Besides that, two float literals in `src/taffy.rs` are typed `f32` (a
-future-incompatibility warning that path dependencies show). Nothing else is
-changed.
+future-incompatibility warning that path dependencies show).
+
+Windows also implements `PlatformWindow::start_window_move` for client-area
+mouse drags. A private posted message defers the native caption move until
+the input callback returns. It finishes the GPUI mouse press and releases
+capture before entering the Win32 move loop. Native title-bar dragging is
+left to the existing non-client handling.

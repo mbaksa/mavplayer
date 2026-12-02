@@ -26,6 +26,7 @@ pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
 pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+pub(crate) const WM_GPUI_START_WINDOW_MOVE: u32 = WM_USER + 8;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
@@ -108,6 +109,7 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_START_WINDOW_MOVE => self.handle_start_window_move(handle),
             _ => None,
         };
         if let Some(n) = handled {
@@ -276,6 +278,47 @@ impl WindowsWindowInner {
                 LPARAM(handle.0 as isize),
             )
             .log_err();
+        }
+        Some(0)
+    }
+
+    // MavPlayer patch: hand the client-area gesture to the OS without
+    // dispatching another mouse-down into GPUI or reentering its input callback.
+    fn handle_start_window_move(&self, handle: HWND) -> Option<isize> {
+        if !self.is_movable || self.state.borrow().is_fullscreen() {
+            return Some(0);
+        }
+        let primary_button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if unsafe { GetCapture() } != handle
+            || unsafe { GetAsyncKeyState(primary_button.0 as i32) } >= 0
+        {
+            return Some(0);
+        }
+
+        let mut screen = POINT::default();
+        unsafe { GetCursorPos(&mut screen) }.log_err()?;
+        let mut client = screen;
+        unsafe { ScreenToClient(handle, &mut client) }.ok().log_err()?;
+        let packed = |p: POINT| {
+            LPARAM((u32::from(p.x as u16) | (u32::from(p.y as u16) << 16)) as isize)
+        };
+
+        // Finish the GPUI press and release its capture before entering the
+        // modal move loop, which may consume the real button-up. The player
+        // already suppresses the click after its drag threshold is crossed.
+        self.handle_mouse_up_msg(handle, MouseButton::Left, packed(client));
+        self.state.borrow_mut().click_state.current_count = 0;
+        unsafe {
+            DefWindowProcW(
+                handle,
+                WM_NCLBUTTONDOWN,
+                WPARAM(HTCAPTION as usize),
+                packed(screen),
+            );
         }
         Some(0)
     }
