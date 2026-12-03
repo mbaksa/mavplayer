@@ -1,0 +1,274 @@
+From 63fbf54fbc46c04ef67bd4c609730e59a36b399c Mon Sep 17 00:00:00 2001
+From: MavPlayer patch inventory <patches@localhost>
+Date: Thu, 3 Dec 2026 12:03:20 +0100
+Subject: [PATCH] MavPlayer local crate changes
+
+---
+ LICENSE                | 21 +++++++++
+ MAVPLAYER-PATCH.md     | 31 +++++++++++++
+ src/lib.rs             |  3 ++
+ src/vulkan/init.rs     |  8 +++-
+ src/vulkan/mod.rs      |  6 ++-
+ src/vulkan/resource.rs | 98 ++++++++++++++++++++++++++++++++++--------
+ 6 files changed, 147 insertions(+), 20 deletions(-)
+ create mode 100644 LICENSE
+ create mode 100644 MAVPLAYER-PATCH.md
+
+diff --git a/LICENSE b/LICENSE
+new file mode 100644
+index 0000000..8d8caa9
+--- /dev/null
++++ b/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2022 Dzmitry Malyshau
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/MAVPLAYER-PATCH.md b/MAVPLAYER-PATCH.md
+new file mode 100644
+index 0000000..57636f4
+--- /dev/null
++++ b/MAVPLAYER-PATCH.md
+@@ -0,0 +1,31 @@
++# blade-graphics 0.7.1, patched for MavPlayer
++
++This is the crates.io release of [blade-graphics](https://github.com/kvark/blade)
++0.7.1 (MIT), GPUI's renderer on Linux, applied through `[patch.crates-io]` in
++MavPlayer's `Cargo.toml`.
++
++The patch:
++
++- `src/vulkan/init.rs`: ray tracing is never enabled. Upstream turns on
++  `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` whenever the GPU has
++  them. GPUI never uses ray tracing, and on NVIDIA enabling it loads and sets
++  up the driver's ray-tracing core. MavPlayer measured 50 MB of memory (PSS) for
++  that, in every process, including one waiting in the system tray.
++- `src/vulkan/resource.rs` (`BIG_BLOCK`, `expire_spare`), `mod.rs`, `init.rs`:
++  device-local textures of 4 MB or more get a memory object of their own, of
++  exactly their size, and a freed one is kept for up to 2 s (at most 3) and
++  reused by the next texture of the same size. GPUI gives every image bigger
++  than its 1024² atlas a texture of its own, so a video frame (8 MB at 1080p)
++  used to take a 16 MB buddy-allocator block, rounded up to a power of two,
++  and each frame allocated and freed one: two kernel calls on the UI thread,
++  60 times a second.
++- `src/vulkan/resource.rs` (`BIG_UPLOAD`): upload buffers of 1 MB or more
++  (GPUI's staging chunks for video frames) get exact-size memory as well, so a
++  33 MB 4K frame no longer takes a 64 MB block. They aren't kept as spares:
++  the patched blade-util belt reuses them itself.
++- `src/lib.rs`: allows the `deprecated` and `mismatched_lifetime_syntaxes`
++  warnings that current compilers raise in this release.
++
++Nothing else is changed. The `etc/` folder (docs and pictures for the README)
++is left out. `LICENSE` is the upstream repository's, which the crates.io
++package doesn't include.
+diff --git a/src/lib.rs b/src/lib.rs
+index d1e2ef7..dd67714 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,7 @@
+ #![allow(
++    // MavPlayer: newer compilers warn about these in this release.
++    deprecated,
++    mismatched_lifetime_syntaxes,
+     // We don't use syntax sugar where it's not necessary.
+     clippy::match_like_matches_macro,
+     // Redundant matching is more explicit.
+diff --git a/src/vulkan/init.rs b/src/vulkan/init.rs
+index 0930a39..baec06f 100644
+--- a/src/vulkan/init.rs
++++ b/src/vulkan/init.rs
+@@ -215,7 +215,12 @@ unsafe fn inspect_adapter(
+         true
+     };
+ 
+-    let ray_tracing = if !supported_extensions.contains(&vk::KHR_ACCELERATION_STRUCTURE_NAME)
++    // MavPlayer patch: GPUI never uses ray tracing, and enabling it makes
++    // NVIDIA's driver load and set up its ray-tracing core (tens of MB).
++    let ray_tracing = if true {
++        log::info!("Ray tracing left off");
++        None
++    } else if !supported_extensions.contains(&vk::KHR_ACCELERATION_STRUCTURE_NAME)
+         || !supported_extensions.contains(&vk::KHR_RAY_QUERY_NAME)
+     {
+         log::info!("No ray tracing extensions are supported");
+@@ -708,6 +713,7 @@ impl super::Context {
+             super::MemoryManager {
+                 allocator: gpu_alloc::GpuAllocator::new(config, properties),
+                 slab: slab::Slab::new(),
++                spare: Vec::new(),
+                 valid_ash_memory_types,
+             }
+         };
+diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
+index 65cb8b8..752b9f1 100644
+--- a/src/vulkan/mod.rs
++++ b/src/vulkan/mod.rs
+@@ -70,7 +70,11 @@ struct Device {
+ 
+ struct MemoryManager {
+     allocator: gpu_alloc::GpuAllocator<vk::DeviceMemory>,
+-    slab: slab::Slab<gpu_alloc::MemoryBlock<vk::DeviceMemory>>,
++    /// Each block, and whether it is a big device-local block of its own
++    /// (MavPlayer patch: see `resource.rs`, `BIG_BLOCK`).
++    slab: slab::Slab<(gpu_alloc::MemoryBlock<vk::DeviceMemory>, bool)>,
++    /// Big blocks freed recently, kept for the next texture of the same size.
++    spare: Vec<(gpu_alloc::MemoryBlock<vk::DeviceMemory>, std::time::Instant)>,
+     valid_ash_memory_types: u32,
+ }
+ 
+diff --git a/src/vulkan/resource.rs b/src/vulkan/resource.rs
+index 2b37aa6..5228c56 100644
+--- a/src/vulkan/resource.rs
++++ b/src/vulkan/resource.rs
+@@ -2,6 +2,22 @@ use ash::vk;
+ use gpu_alloc_ash::AshMemoryDevice;
+ use std::{mem, ptr};
+ 
++/// MavPlayer patch. Device-local requests this big get a memory object of
++/// their own, of exactly their size, instead of a buddy-allocator block
++/// rounded up to a power of two (a 1080p BGRA video frame is 8 MB, which took
++/// 16 MB). Freed ones are kept for a moment ([`SPARE_FOR`]) and reused by the
++/// next request of the same size: a video player creates a texture for every
++/// frame and frees an older one, and each `vkAllocateMemory`/`vkFreeMemory`
++/// pair is a kernel round trip.
++const BIG_BLOCK: u64 = 4 << 20;
++/// How long a freed big block waits for reuse, and how many wait.
++const SPARE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
++const SPARE_MAX: usize = 3;
++/// Upload buffers this big get an exact-size memory object as well: GPUI's
++/// staging chunks for video frames (2–33 MB), which `blade-util`'s belt keeps
++/// and reuses. They aren't kept as spares when freed.
++const BIG_UPLOAD: u64 = 1 << 20;
++
+ struct Allocation {
+     memory: vk::DeviceMemory,
+     offset: u64,
+@@ -38,6 +54,28 @@ impl super::Context {
+             }
+         };
+         let memory_types = requirements.memory_type_bits & manager.valid_ash_memory_types;
++        let big = matches!(memory, crate::Memory::Device) && requirements.size >= BIG_BLOCK;
++        let dedicated = big || matches!(memory, crate::Memory::Upload) && requirements.size >= BIG_UPLOAD;
++        if big {
++            let now = std::time::Instant::now();
++            let reuse = manager.spare.iter().position(|(b, _)| {
++                b.size() == requirements.size
++                    && b.offset() & (requirements.alignment - 1) == 0
++                    && memory_types & (1 << b.memory_type()) != 0
++            });
++            if let Some(i) = reuse {
++                let (block, _) = manager.spare.swap_remove(i);
++                Self::expire_spare(&self.device.core, &mut manager, now);
++                return Allocation {
++                    memory: *block.memory(),
++                    offset: block.offset(),
++                    data: ptr::null_mut(),
++                    handle: manager.slab.insert((block, true)),
++                    memory_type: memory,
++                };
++            }
++            Self::expire_spare(&self.device.core, &mut manager, now);
++        }
+         let mut block = match memory {
+             crate::Memory::External(e) => {
+                 let memory_properties = unsafe {
+@@ -111,18 +149,21 @@ impl super::Context {
+                 }
+             }
+             _ => unsafe {
+-                manager
+-                    .allocator
+-                    .alloc(
+-                        AshMemoryDevice::wrap(&self.device.core),
+-                        gpu_alloc::Request {
+-                            size: requirements.size,
+-                            align_mask: requirements.alignment - 1,
+-                            usage: alloc_usage,
+-                            memory_types,
+-                        },
+-                    )
+-                    .unwrap()
++                let request = gpu_alloc::Request {
++                    size: requirements.size,
++                    align_mask: requirements.alignment - 1,
++                    usage: alloc_usage,
++                    memory_types,
++                };
++                let device = AshMemoryDevice::wrap(&self.device.core);
++                if dedicated {
++                    manager
++                        .allocator
++                        .alloc_with_dedicated(device, request, gpu_alloc::Dedicated::Required)
++                        .unwrap()
++                } else {
++                    manager.allocator.alloc(device, request).unwrap()
++                }
+             },
+         };
+ 
+@@ -146,18 +187,39 @@ impl super::Context {
+             memory: *block.memory(),
+             offset: block.offset(),
+             data,
+-            handle: manager.slab.insert(block),
++            handle: manager.slab.insert((block, big)),
+             memory_type: memory,
+         }
+     }
+ 
+     fn free_memory(&self, handle: usize) {
+         let mut manager = self.memory.lock().unwrap();
+-        let block = manager.slab.remove(handle);
+-        unsafe {
+-            manager
+-                .allocator
+-                .dealloc(AshMemoryDevice::wrap(&self.device.core), block);
++        let (block, big) = manager.slab.remove(handle);
++        let now = std::time::Instant::now();
++        if big {
++            manager.spare.push((block, now));
++        } else {
++            unsafe {
++                manager
++                    .allocator
++                    .dealloc(AshMemoryDevice::wrap(&self.device.core), block);
++            }
++        }
++        Self::expire_spare(&self.device.core, &mut manager, now);
++    }
++
++    /// Frees the spare big blocks that waited too long, and the oldest
++    /// beyond [`SPARE_MAX`].
++    fn expire_spare(device: &ash::Device, manager: &mut super::MemoryManager, now: std::time::Instant) {
++        let mut i = 0;
++        while i < manager.spare.len() {
++            let old = now.duration_since(manager.spare[i].1) > SPARE_FOR;
++            if old || manager.spare.len() > SPARE_MAX {
++                let (block, _) = manager.spare.remove(i);
++                unsafe { manager.allocator.dealloc(AshMemoryDevice::wrap(device), block) };
++            } else {
++                i += 1;
++            }
+         }
+     }
+ 
+-- 
+2.56.1
+

@@ -459,6 +459,14 @@ before (hand-over or quit).
 
 ## Common changes
 
+### Patched third-party crates
+
+The six patched crates under `third_party/` can be reconstructed offline from
+their pinned published `.crate` archives. See
+[`third_party/patches/README.md`](third_party/patches/README.md) for the manifest,
+ordered patches, verification command and update policy. Reconstruction stages
+and verifies files; it does not replace the live vendored directories.
+
 **Add a keyboard shortcut / action**
 1. Add the action name to `actions!(…)` in `ui/actions.rs`.
 2. Add it to `COMMANDS` in `ui/keymap.rs` with a label, a group and its default

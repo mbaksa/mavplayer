@@ -1,0 +1,114 @@
+From 451439dddc947578829c4fe218442f7bad305a8c Mon Sep 17 00:00:00 2001
+From: MavPlayer patch inventory <patches@localhost>
+Date: Thu, 3 Dec 2026 12:03:20 +0100
+Subject: [PATCH] Implement native Windows window move
+
+---
+ src/platform/windows/events.rs | 43 ++++++++++++++++++++++++++++++++++
+ src/platform/windows/window.rs | 22 +++++++++++++++++
+ 2 files changed, 65 insertions(+)
+
+diff --git a/src/platform/windows/events.rs b/src/platform/windows/events.rs
+index 9c10dce..3caf3eb 100644
+--- a/src/platform/windows/events.rs
++++ b/src/platform/windows/events.rs
+@@ -26,6 +26,7 @@ pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
+ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
+ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
++pub(crate) const WM_GPUI_START_WINDOW_MOVE: u32 = WM_USER + 8;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
+@@ -108,6 +109,7 @@ impl WindowsWindowInner {
+             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
++            WM_GPUI_START_WINDOW_MOVE => self.handle_start_window_move(handle),
+             _ => None,
+         };
+         if let Some(n) = handled {
+@@ -280,6 +282,47 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
++    // MavPlayer patch: hand the client-area gesture to the OS without
++    // dispatching another mouse-down into GPUI or reentering its input callback.
++    fn handle_start_window_move(&self, handle: HWND) -> Option<isize> {
++        if !self.is_movable || self.state.borrow().is_fullscreen() {
++            return Some(0);
++        }
++        let primary_button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
++            VK_RBUTTON
++        } else {
++            VK_LBUTTON
++        };
++        if unsafe { GetCapture() } != handle
++            || unsafe { GetAsyncKeyState(primary_button.0 as i32) } >= 0
++        {
++            return Some(0);
++        }
++
++        let mut screen = POINT::default();
++        unsafe { GetCursorPos(&mut screen) }.log_err()?;
++        let mut client = screen;
++        unsafe { ScreenToClient(handle, &mut client) }.ok().log_err()?;
++        let packed = |p: POINT| {
++            LPARAM((u32::from(p.x as u16) | (u32::from(p.y as u16) << 16)) as isize)
++        };
++
++        // Finish the GPUI press and release its capture before entering the
++        // modal move loop, which may consume the real button-up. The player
++        // already suppresses the click after its drag threshold is crossed.
++        self.handle_mouse_up_msg(handle, MouseButton::Left, packed(client));
++        self.state.borrow_mut().click_state.current_count = 0;
++        unsafe {
++            DefWindowProcW(
++                handle,
++                WM_NCLBUTTONDOWN,
++                WPARAM(HTCAPTION as usize),
++                packed(screen),
++            );
++        }
++        Some(0)
++    }
++
+     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+         self.start_tracking_mouse(handle, TME_LEAVE);
+ 
+diff --git a/src/platform/windows/window.rs b/src/platform/windows/window.rs
+index 5dc4504..ff5a2ef 100644
+--- a/src/platform/windows/window.rs
++++ b/src/platform/windows/window.rs
+@@ -785,6 +785,28 @@ impl PlatformWindow for WindowsWindow {
+         unsafe { ShowWindowAsync(self.0.hwnd, cmd).ok().log_err() };
+     }
+ 
++    // MavPlayer patch: client-area dragging must enter the native move loop
++    // only after the current GPUI input callback has returned.
++    fn start_window_move(&self) {
++        if !self.0.is_movable || self.is_fullscreen() {
++            return;
++        }
++        let hwnd = self.0.hwnd;
++        // Native title-bar presses already go through DefWindowProcW.
++        if unsafe { GetCapture() } != hwnd {
++            return;
++        }
++        unsafe {
++            PostMessageW(
++                Some(hwnd),
++                WM_GPUI_START_WINDOW_MOVE,
++                WPARAM::default(),
++                LPARAM::default(),
++            )
++            .log_err();
++        }
++    }
++
+     fn zoom(&self) {
+         unsafe {
+             if IsWindowVisible(self.0.hwnd).as_bool() {
+-- 
+2.56.1
+

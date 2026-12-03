@@ -1,0 +1,10 @@
+# Vendored crates and reconstruction patches are pinned byte for byte.
+third_party/gpui/** -text
+third_party/blade-graphics/** -text
+third_party/blade-util/** -text
+third_party/ksni/** -text
+third_party/souvlaki/** -text
+third_party/xattr/** -text
+third_party/patches/** -text
+# Embedded Git-format patches contain diff markers that look like whitespace to the outer diff.
+third_party/patches/*/*.patch whitespace=-blank-at-eol,-blank-at-eof

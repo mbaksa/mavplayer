@@ -1,0 +1,208 @@
+From 476c3806fd14dab38485ce9ea325595e60d2839c Mon Sep 17 00:00:00 2001
+From: MavPlayer patch inventory <patches@localhost>
+Date: Thu, 3 Dec 2026 12:03:20 +0100
+Subject: [PATCH] MavPlayer local crate changes
+
+---
+ MAVPLAYER-PATCH.md | 18 ++++++++++++++++++
+ src/blocking.rs    | 19 ++++++++++++++++++-
+ src/lib.rs         | 20 ++++++++++++++++++--
+ src/service.rs     | 21 ++++++++++++++++++++-
+ 4 files changed, 74 insertions(+), 4 deletions(-)
+ create mode 100644 MAVPLAYER-PATCH.md
+
+diff --git a/MAVPLAYER-PATCH.md b/MAVPLAYER-PATCH.md
+new file mode 100644
+index 0000000..9135d82
+--- /dev/null
++++ b/MAVPLAYER-PATCH.md
+@@ -0,0 +1,18 @@
++# ksni 0.3.7, patched for MavPlayer
++
++This is the crates.io release of [ksni](https://github.com/iovxw/ksni) 0.3.7
++(Unlicense), applied through `[patch.crates-io]` in MavPlayer's `Cargo.toml`.
++
++The patch adds one builder option, `dbus_name(Option<String>)`, on both
++`TrayServiceBuilder`s (`src/lib.rs`, `src/blocking.rs`). With it set,
++`service::run` (`src/service.rs`) first requests that well-known name with
++`AllowReplacement | ReplaceExisting | DoNotQueue`, and falls back to the usual
++`org.kde.StatusNotifierItem-PID-N` name (or the unique name) if it can't have it.
++
++MavPlayer hands its tray icon from one process to the next when the window
++closes. With a fixed name, the new process takes the name straight from the old
++one, and Plasma's watcher (which drops an item only once its name has no owner)
++keeps the icon on screen throughout.
++
++Nothing else is changed. The upstream `.github`, `.config` and `Cargo.lock`
++files are left out.
+diff --git a/src/blocking.rs b/src/blocking.rs
+index 3e1f3ac..631a2f6 100644
+--- a/src/blocking.rs
++++ b/src/blocking.rs
+@@ -93,6 +93,7 @@ pub trait TrayMethods: Tray + private::Sealed {
+ pub struct TrayServiceBuilder<T: Tray> {
+     tray: T,
+     own_name: bool,
++    fixed_name: Option<String>,
+     assume_sni_available: bool,
+ }
+ 
+@@ -103,6 +104,7 @@ impl<T: Tray> TrayServiceBuilder<T> {
+         Self {
+             tray,
+             own_name: true,
++            fixed_name: None,
+             assume_sni_available: false,
+         }
+     }
+@@ -113,7 +115,7 @@ impl<T: Tray> TrayServiceBuilder<T> {
+     ///
+     /// [`disable_dbus_name`]: Self::disable_dbus_name
+     pub fn spawn(self) -> Result<Handle<T>, Error> {
+-        spawn_with_options(self.tray, self.own_name, self.assume_sni_available)
++        spawn_with_options(self.tray, self.own_name, self.fixed_name, self.assume_sni_available)
+     }
+ 
+     /// Disable owning a D-Bus well-known name (`StatusNotifierItem-PID-ID`) for the tray service
+@@ -149,6 +151,19 @@ impl<T: Tray> TrayServiceBuilder<T> {
+         }
+     }
+ 
++    /// Own this D-Bus well-known name if possible (MavPlayer patch)
++    ///
++    /// Requested with `AllowReplacement | ReplaceExisting`: a later process
++    /// asking for the same name takes it over, and hosts that track items by
++    /// name (KDE Plasma) keep showing the item without a gap. Falls back to
++    /// the usual name when the name can't be owned.
++    pub fn dbus_name(self, name: Option<String>) -> Self {
++        Self {
++            fixed_name: name,
++            ..self
++        }
++    }
++
+     /// Assume the system has a working [StatusNotifierItem] implementation
+     ///
+     /// When `true`, `Error::Watcher(ServiceUnknown("The name org.kde.StatusNotifierWatcher was not provided by any .service files"))`
+@@ -174,6 +189,7 @@ impl<T: Tray> TrayServiceBuilder<T> {
+ fn spawn_with_options<T: Tray>(
+     tray: T,
+     own_name: bool,
++    fixed_name: Option<String>,
+     assume_sni_available: bool,
+ ) -> Result<Handle<T>, Error> {
+     let (handle_tx, handle_rx) = mpsc::unbounded_channel();
+@@ -183,6 +199,7 @@ fn spawn_with_options<T: Tray>(
+         service,
+         handle_rx,
+         own_name,
++        fixed_name,
+         assume_sni_available,
+     ))?;
+     thread::spawn(move || {
+diff --git a/src/lib.rs b/src/lib.rs
+index 4108678..e6dd1c8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -441,6 +441,7 @@ mod private {
+ pub struct TrayServiceBuilder<T: Tray> {
+     tray: T,
+     own_name: bool,
++    fixed_name: Option<String>,
+     assume_sni_available: bool,
+ }
+ 
+@@ -451,6 +452,7 @@ impl<T: Tray> TrayServiceBuilder<T> {
+         Self {
+             tray,
+             own_name: true,
++            fixed_name: None,
+             assume_sni_available: false,
+         }
+     }
+@@ -461,7 +463,7 @@ impl<T: Tray> TrayServiceBuilder<T> {
+     ///
+     /// [`disable_dbus_name`]: Self::disable_dbus_name
+     pub async fn spawn(self) -> Result<Handle<T>, Error> {
+-        spawn_with_options(self.tray, self.own_name, self.assume_sni_available).await
++        spawn_with_options(self.tray, self.own_name, self.fixed_name, self.assume_sni_available).await
+     }
+ 
+     /// Disable owning a D-Bus well-known name (`StatusNotifierItem-PID-ID`) for the tray service
+@@ -498,6 +500,19 @@ impl<T: Tray> TrayServiceBuilder<T> {
+         }
+     }
+ 
++    /// Own this D-Bus well-known name if possible (MavPlayer patch)
++    ///
++    /// Requested with `AllowReplacement | ReplaceExisting`: a later process
++    /// asking for the same name takes it over, and hosts that track items by
++    /// name (KDE Plasma) keep showing the item without a gap. Falls back to
++    /// the usual name when the name can't be owned.
++    pub fn dbus_name(self, name: Option<String>) -> Self {
++        Self {
++            fixed_name: name,
++            ..self
++        }
++    }
++
+     /// Assume the system has a working [StatusNotifierItem] implementation
+     ///
+     /// When `true`, `Error::Watcher(ServiceUnknown("The name org.kde.StatusNotifierWatcher was not provided by any .service files"))`
+@@ -523,12 +538,13 @@ impl<T: Tray> TrayServiceBuilder<T> {
+ async fn spawn_with_options<T: Tray>(
+     tray: T,
+     own_name: bool,
++    fixed_name: Option<String>,
+     assume_sni_available: bool,
+ ) -> Result<Handle<T>, Error> {
+     let (handle_tx, handle_rx) = mpsc::unbounded_channel();
+     let service = service::Service::new(tray);
+     let weak_state = Arc::downgrade(&service.state);
+-    let service_task = service::run(service, handle_rx, own_name, assume_sni_available).await?;
++    let service_task = service::run(service, handle_rx, own_name, fixed_name, assume_sni_available).await?;
+     compat::spawn(service_task);
+     Ok(Handle {
+         state: weak_state,
+diff --git a/src/service.rs b/src/service.rs
+index e15bfc5..337fe0a 100644
+--- a/src/service.rs
++++ b/src/service.rs
+@@ -26,6 +26,7 @@ pub(crate) async fn run<T: Tray>(
+     service: Service<T>,
+     mut handle_rx: mpsc::UnboundedReceiver<HandleRequest>,
+     own_name: bool,
++    fixed_name: Option<String>,
+     assume_sni_available: bool,
+ ) -> Result<impl Future<Output = ()>, Error> {
+     let sni_obj = StatusNotifierItem::new(service.clone());
+@@ -55,7 +56,25 @@ pub(crate) async fn run<T: Tray>(
+         });
+     }
+ 
+-    let name = if own_name {
++    // MavPlayer patch: a fixed name that a later process takes over
++    // (`ReplaceExisting`), so a tray host keyed on the name never sees the
++    // item go away. Falls back to the usual name if it can't be had.
++    let fixed_name = match fixed_name {
++        Some(fixed) => {
++            use zbus::fdo::{RequestNameFlags, RequestNameReply};
++            let flags = RequestNameFlags::AllowReplacement
++                | RequestNameFlags::ReplaceExisting
++                | RequestNameFlags::DoNotQueue;
++            match conn.request_name_with_flags(&*fixed, flags).await {
++                Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(fixed),
++                _ => None,
++            }
++        }
++        None => None,
++    };
++    let name = if let Some(name) = fixed_name {
++        name
++    } else if own_name {
+         let name = format!(
+             "org.kde.StatusNotifierItem-{}-{}",
+             std::process::id(),
+-- 
+2.56.1
+

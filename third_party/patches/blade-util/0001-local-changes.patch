@@ -1,0 +1,151 @@
+From 858d8a067bdb729bd44f7f12aa3ab2537af86092 Mon Sep 17 00:00:00 2001
+From: MavPlayer patch inventory <patches@localhost>
+Date: Thu, 3 Dec 2026 12:03:20 +0100
+Subject: [PATCH] MavPlayer local crate changes
+
+---
+ LICENSE            | 21 +++++++++++++++++++++
+ MAVPLAYER-PATCH.md | 18 ++++++++++++++++++
+ src/belt.rs        | 42 +++++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 76 insertions(+), 5 deletions(-)
+ create mode 100644 LICENSE
+ create mode 100644 MAVPLAYER-PATCH.md
+
+diff --git a/LICENSE b/LICENSE
+new file mode 100644
+index 0000000..8d8caa9
+--- /dev/null
++++ b/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2022 Dzmitry Malyshau
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/MAVPLAYER-PATCH.md b/MAVPLAYER-PATCH.md
+new file mode 100644
+index 0000000..18578ea
+--- /dev/null
++++ b/MAVPLAYER-PATCH.md
+@@ -0,0 +1,18 @@
++# blade-util 0.3.0, patched for MavPlayer
++
++This is the crates.io release of [blade-util](https://github.com/kvark/blade)
++0.3.0 (MIT), whose `BufferBelt` GPUI uses to upload textures, applied through
++`[patch.crates-io]` in MavPlayer's `Cargo.toml`.
++
++The patch, all in `src/belt.rs`:
++
++- A chunk is reused by best fit (the smallest that is big enough), not the
++  first one that fits, so a small upload doesn't take a frame-sized chunk.
++- Chunks of 1 MB or more (`BIG_CHUNK`) unused for 2 s (`IDLE_FOR`) are
++  destroyed once the GPU is done with them (`expire`, run from `alloc`).
++  Upstream keeps every chunk for good, and GPUI uploads each video frame
++  through a chunk of its own size: every window size played at left its
++  frame-sized chunks behind (three 33 MB ones after a 4K window).
++
++Nothing else is changed. `LICENSE` is the upstream repository's, which the
++crates.io package doesn't include.
+diff --git a/src/belt.rs b/src/belt.rs
+index ae63492..b99c462 100644
+--- a/src/belt.rs
++++ b/src/belt.rs
+@@ -1,5 +1,14 @@
+ use blade_graphics as gpu;
+ use std::mem;
++use std::time::{Duration, Instant};
++
++/// MavPlayer patch: chunks this big that go unused for [`IDLE_FOR`] are
++/// freed. Upstream keeps every chunk for good, and GPUI uploads each video
++/// frame through a chunk of its own size: every window size played at left
++/// its frame-sized chunks behind (three 33 MB ones after a 4K window), in
++/// host memory the driver pins.
++const BIG_CHUNK: u64 = 1 << 20;
++const IDLE_FOR: Duration = Duration::from_secs(2);
+ 
+ struct ReusableBuffer {
+     raw: gpu::Buffer,
+@@ -18,7 +27,8 @@ pub struct BufferBeltDescriptor {
+ /// Could be useful for temporary data, such as texture staging areas.
+ pub struct BufferBelt {
+     desc: BufferBeltDescriptor,
+-    buffers: Vec<(ReusableBuffer, gpu::SyncPoint)>,
++    /// Free chunks, the GPU's last use of each, and when it was handed in.
++    buffers: Vec<(ReusableBuffer, gpu::SyncPoint, Instant)>,
+     active: Vec<(ReusableBuffer, u64)>,
+ }
+ 
+@@ -35,7 +45,7 @@ impl BufferBelt {
+ 
+     /// Destroy this belt.
+     pub fn destroy(&mut self, gpu: &gpu::Context) {
+-        for (buffer, _) in self.buffers.drain(..) {
++        for (buffer, _, _) in self.buffers.drain(..) {
+             gpu.destroy_buffer(buffer.raw);
+         }
+         for (buffer, _) in self.active.drain(..) {
+@@ -55,12 +65,18 @@ impl BufferBelt {
+             }
+         }
+ 
++        // MavPlayer patch: the smallest free chunk that fits (upstream took
++        // the first), so big chunks are left for big requests or to expire.
++        self.expire(gpu);
+         let index_maybe = self
+             .buffers
+             .iter()
+-            .position(|(rb, sp)| size <= rb.size && gpu.wait_for(sp, 0));
++            .enumerate()
++            .filter(|(_, (rb, sp, _))| size <= rb.size && gpu.wait_for(sp, 0))
++            .min_by_key(|(_, (rb, _, _))| rb.size)
++            .map(|(i, _)| i);
+         if let Some(index) = index_maybe {
+-            let (rb, _) = self.buffers.remove(index);
++            let (rb, _, _) = self.buffers.remove(index);
+             let piece = rb.raw.into();
+             self.active.push((rb, size));
+             return piece;
+@@ -121,7 +137,23 @@ impl BufferBelt {
+ 
+     /// Mark the actively used buffers as used by GPU with a given sync point.
+     pub fn flush(&mut self, sp: &gpu::SyncPoint) {
++        let now = Instant::now();
+         self.buffers
+-            .extend(self.active.drain(..).map(|(rb, _)| (rb, sp.clone())));
++            .extend(self.active.drain(..).map(|(rb, _)| (rb, sp.clone(), now)));
++    }
++
++    /// MavPlayer patch: frees the big chunks unused for [`IDLE_FOR`].
++    fn expire(&mut self, gpu: &gpu::Context) {
++        let now = Instant::now();
++        let mut i = 0;
++        while i < self.buffers.len() {
++            let (rb, sp, since) = &self.buffers[i];
++            if rb.size >= BIG_CHUNK && now.duration_since(*since) > IDLE_FOR && gpu.wait_for(sp, 0) {
++                let (rb, _, _) = self.buffers.swap_remove(i);
++                gpu.destroy_buffer(rb.raw);
++            } else {
++                i += 1;
++            }
++        }
+     }
+ }
+-- 
+2.56.1
+

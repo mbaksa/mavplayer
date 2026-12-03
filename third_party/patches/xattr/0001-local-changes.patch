@@ -1,0 +1,46 @@
+From 71f4690b25c22473f8a8fdee9c9b36b927e0ec81 Mon Sep 17 00:00:00 2001
+From: MavPlayer patch inventory <patches@localhost>
+Date: Thu, 3 Dec 2026 12:03:20 +0100
+Subject: [PATCH] MavPlayer local crate changes
+
+---
+ .cargo-ok      | 1 +
+ src/sys/mod.rs | 9 +++++++--
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+ create mode 100644 .cargo-ok
+
+diff --git a/.cargo-ok b/.cargo-ok
+new file mode 100644
+index 0000000..5f8b795
+--- /dev/null
++++ b/.cargo-ok
+@@ -0,0 +1 @@
++{"v":1}
+\ No newline at end of file
+diff --git a/src/sys/mod.rs b/src/sys/mod.rs
+index 4724826..a937810 100644
+--- a/src/sys/mod.rs
++++ b/src/sys/mod.rs
+@@ -8,8 +8,6 @@ macro_rules! platforms {
+             #[cfg(any($(target_os = $platform),*))]
+             pub use self::$module::*;
+ 
+-            #[cfg(any($(target_os = $platform),*))]
+-            pub const ENOATTR: ::libc::c_int = ::libc::ENOATTR;
+         )*
+ 
+         #[cfg(all(feature = "unsupported", not(any($($(target_os = $platform),*),*))))]
+@@ -38,3 +36,10 @@ platforms! {
+     "android"; "linux"; "macos" => linux_macos,
+     "freebsd"; "netbsd" => bsd
+ }
++
++// Patched for MavPlayer: newer libc releases dropped `ENOATTR` on Linux,
++// where it has always been an alias of `ENODATA`.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub const ENOATTR: ::libc::c_int = ::libc::ENODATA;
++#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
++pub const ENOATTR: ::libc::c_int = ::libc::ENOATTR;
+-- 
+2.56.1
+

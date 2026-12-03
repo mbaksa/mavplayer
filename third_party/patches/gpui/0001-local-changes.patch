@@ -1,0 +1,693 @@
+From 169b36ade64b1258923faab8ef4b563d1d26e70c Mon Sep 17 00:00:00 2001
+From: MavPlayer patch inventory <patches@localhost>
+Date: Thu, 3 Dec 2026 12:03:20 +0100
+Subject: [PATCH] MavPlayer local crate changes
+
+---
+ Cargo.toml                           | 120 --------------------
+ MAVPLAYER-PATCH.md                   |  60 ++++++++++
+ src/platform.rs                      |  16 +++
+ src/platform/linux/wayland/client.rs |   1 +
+ src/platform/linux/wayland/window.rs | 159 ++++++++++++++++++++++++++-
+ src/platform/linux/x11/window.rs     |  12 ++
+ src/platform/mac/window.rs           |  17 +++
+ src/platform/windows/window.rs       |   6 +
+ src/taffy.rs                         |   2 +-
+ src/window.rs                        |  43 +++++++-
+ 10 files changed, 311 insertions(+), 125 deletions(-)
+ create mode 100644 MAVPLAYER-PATCH.md
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 3843063..0c7c4a0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -104,126 +104,6 @@ name = "gpui"
+ path = "src/gpui.rs"
+ doctest = false
+ 
+-[[example]]
+-name = "animation"
+-path = "examples/animation.rs"
+-
+-[[example]]
+-name = "data_table"
+-path = "examples/data_table.rs"
+-
+-[[example]]
+-name = "drag_drop"
+-path = "examples/drag_drop.rs"
+-
+-[[example]]
+-name = "gif_viewer"
+-path = "examples/gif_viewer.rs"
+-
+-[[example]]
+-name = "gradient"
+-path = "examples/gradient.rs"
+-
+-[[example]]
+-name = "grid_layout"
+-path = "examples/grid_layout.rs"
+-
+-[[example]]
+-name = "hello_world"
+-path = "examples/hello_world.rs"
+-
+-[[example]]
+-name = "image"
+-path = "examples/image/image.rs"
+-
+-[[example]]
+-name = "image_gallery"
+-path = "examples/image_gallery.rs"
+-
+-[[example]]
+-name = "image_loading"
+-path = "examples/image_loading.rs"
+-
+-[[example]]
+-name = "input"
+-path = "examples/input.rs"
+-
+-[[example]]
+-name = "on_window_close_quit"
+-path = "examples/on_window_close_quit.rs"
+-
+-[[example]]
+-name = "opacity"
+-path = "examples/opacity.rs"
+-
+-[[example]]
+-name = "ownership_post"
+-path = "examples/ownership_post.rs"
+-
+-[[example]]
+-name = "painting"
+-path = "examples/painting.rs"
+-
+-[[example]]
+-name = "paths_bench"
+-path = "examples/paths_bench.rs"
+-
+-[[example]]
+-name = "pattern"
+-path = "examples/pattern.rs"
+-
+-[[example]]
+-name = "scrollable"
+-path = "examples/scrollable.rs"
+-
+-[[example]]
+-name = "set_menus"
+-path = "examples/set_menus.rs"
+-
+-[[example]]
+-name = "shadow"
+-path = "examples/shadow.rs"
+-
+-[[example]]
+-name = "svg"
+-path = "examples/svg/svg.rs"
+-
+-[[example]]
+-name = "tab_stop"
+-path = "examples/tab_stop.rs"
+-
+-[[example]]
+-name = "text"
+-path = "examples/text.rs"
+-
+-[[example]]
+-name = "text_layout"
+-path = "examples/text_layout.rs"
+-
+-[[example]]
+-name = "text_wrapper"
+-path = "examples/text_wrapper.rs"
+-
+-[[example]]
+-name = "tree"
+-path = "examples/tree.rs"
+-
+-[[example]]
+-name = "uniform_list"
+-path = "examples/uniform_list.rs"
+-
+-[[example]]
+-name = "window"
+-path = "examples/window.rs"
+-
+-[[example]]
+-name = "window_positioning"
+-path = "examples/window_positioning.rs"
+-
+-[[example]]
+-name = "window_shadow"
+-path = "examples/window_shadow.rs"
+-
+ [[test]]
+ name = "action_macros"
+ path = "tests/action_macros.rs"
+diff --git a/MAVPLAYER-PATCH.md b/MAVPLAYER-PATCH.md
+new file mode 100644
+index 0000000..4fa9e30
+--- /dev/null
++++ b/MAVPLAYER-PATCH.md
+@@ -0,0 +1,60 @@
++# gpui 0.2.2, patched for MavPlayer
++
++This is the crates.io release of [gpui](https://github.com/zed-industries/zed)
++0.2.2 (Apache-2.0), applied through `[patch.crates-io]` in MavPlayer's
++`Cargo.toml`. The package's `examples/` folder (and its `[[example]]` entries
++in `Cargo.toml`) is left out.
++
++The patch adds `Window::set_window_visible(bool)` (`PlatformWindow::set_visible`,
++a no-op by default). "Play in the background" uses it to hide the player
++window to the tray while playback goes on, and to bring it back: GPUI ends its
++event loop when the last window *closes* on Linux and Windows, so the window
++must stay open, only unshown.
++
++- Wayland (`platform/linux/wayland/window.rs`): hiding attaches no buffer,
++  which unmaps the toplevel; `frame` then draws nothing (a buffer attached
++  while unmapped would map it without a configure). Showing sets the title,
++  app ID, minimum size and decoration mode again (an unmapped toplevel forgets
++  them), commits without a buffer and draws once the configure is
++  acknowledged, as for a new window. The state keeps the title and minimum
++  size for this.
++- X11: `UnmapWindow` / `MapWindow` (an unmapped window is withdrawn).
++- Windows: `ShowWindowAsync` with `SW_HIDE` / `SW_SHOW`.
++- macOS: `orderOut:` / `makeKeyAndOrderFront:`.
++
++It also adds `Window::activate_window_with_token(&str)`
++(`PlatformWindow::activate_with_token`, `activate` by default). A tray host
++hands its item an XDG activation token with each click; GPUI's own
++`activate_window` asks for one with the window's last input serial, which
++KWin refuses when the click was on the panel, so a window shown from the tray
++could come up behind others. On Wayland the token is used with
++`xdg_activation_v1.activate`; a window that is hidden or not yet configured
++keeps it and is activated right after its first frame once mapped.
++
++On Wayland, an idle window no longer wakes at the display's refresh rate.
++Upstream asks for a frame callback and commits on every frame, whether it drew
++anything or not, so a window with nothing to draw still ran its frame loop 60
++times a second (or more on faster displays). Now (`platform/linux/wayland/window.rs`,
++`FrameLoop`):
++
++- `completed_frame` asks for the next frame callback and commits only when the
++  frame drew (presented) a scene, so the loop stops once nothing changes.
++- `PlatformWindow::frame_waker` (`None` elsewhere: other platforms poll) gives
++  the window's `WindowInvalidator` a function it calls when the window becomes
++  dirty (`invalidate_view`, `set_dirty(true)`), and `Window::on_next_frame` calls
++  it too. If no frame callback is pending, it runs a frame from the event loop
++  (`insert_idle`), never from inside the caller.
++- A wake that comes while a frame is running keeps the loop going at the
++  compositor's pace for one more frame, even if this one draws nothing, so
++  next-frame callbacks that ask for another frame cannot spin.
++- Hiding or showing the window forgets a pending callback (one asked for
++  before hiding may never come), so showing it can start the loop again.
++
++Besides that, two float literals in `src/taffy.rs` are typed `f32` (a
++future-incompatibility warning that path dependencies show).
++
++Windows also implements `PlatformWindow::start_window_move` for client-area
++mouse drags. A private posted message defers the native caption move until
++the input callback returns. It finishes the GPUI mouse press and releases
++capture before entering the Win32 move loop. Native title-bar dragging is
++left to the existing non-client handling.
+diff --git a/src/platform.rs b/src/platform.rs
+index 047a005..59a09b0 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -484,6 +484,15 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn set_title(&mut self, title: &str);
+     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+     fn minimize(&self);
++    /// MavPlayer patch: hides the window from the desktop (it goes on
++    /// existing, without a taskbar entry) or shows it again.
++    fn set_visible(&self, _visible: bool) {}
++    /// MavPlayer patch: brings the window to the front with an activation
++    /// token another client (a tray host) handed us. Wayland only; elsewhere
++    /// it is `activate`.
++    fn activate_with_token(&self, _token: &str) {
++        self.activate()
++    }
+     fn zoom(&self);
+     fn toggle_fullscreen(&self);
+     fn is_fullscreen(&self) -> bool;
+@@ -499,6 +508,13 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+     fn draw(&self, scene: &Scene);
+     fn completed_frame(&self) {}
++    /// MavPlayer patch: a function that starts the window's frame loop again
++    /// after it stopped for want of anything to draw. Wayland only: there,
++    /// frames are paced by frame callbacks, which an idle window no longer
++    /// asks for. Platforms that poll for frames return `None`.
++    fn frame_waker(&self) -> Option<std::rc::Rc<dyn Fn()>> {
++        None
++    }
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+ 
+     // macOS specific methods
+diff --git a/src/platform/linux/wayland/client.rs b/src/platform/linux/wayland/client.rs
+index 1ebdda3..c525ec4 100644
+--- a/src/platform/linux/wayland/client.rs
++++ b/src/platform/linux/wayland/client.rs
+@@ -706,6 +706,7 @@ impl LinuxClient for WaylandClient {
+             state.common.appearance,
+             parent,
+         )?;
++        window.0.set_loop_handle(state.loop_handle.clone());
+         state.windows.insert(surface_id, window.0.clone());
+ 
+         Ok(Box::new(window))
+diff --git a/src/platform/linux/wayland/window.rs b/src/platform/linux/wayland/window.rs
+index aa3b714..b90d7f4 100644
+--- a/src/platform/linux/wayland/window.rs
++++ b/src/platform/linux/wayland/window.rs
+@@ -1,5 +1,5 @@
+ use std::{
+-    cell::{Ref, RefCell, RefMut},
++    cell::{Cell, Ref, RefCell, RefMut},
+     ffi::c_void,
+     ptr::NonNull,
+     rc::Rc,
+@@ -114,12 +114,41 @@ pub struct WaylandWindowState {
+     in_progress_window_controls: Option<WindowControls>,
+     window_controls: WindowControls,
+     client_inset: Option<Pixels>,
++    // MavPlayer patch: what an unmapped toplevel forgets, to set again when
++    // it is shown (`set_visible`).
++    title: Option<String>,
++    min_size: Option<Size<Pixels>>,
++    hidden: bool,
++    /// An activation token to use once the window is mapped again.
++    activation_token: Option<String>,
+ }
+ 
+ #[derive(Clone)]
+ pub struct WaylandWindowStatePtr {
+     state: Rc<RefCell<WaylandWindowState>>,
+     callbacks: Rc<RefCell<Callbacks>>,
++    frame_loop: Rc<FrameLoop>,
++}
++
++/// MavPlayer patch: upstream asks for a frame callback and commits on every
++/// frame, drawn or not, so an idle window still wakes at the display's refresh
++/// rate. Here a frame that draws nothing asks for no next one, and the loop
++/// stops; `wake` (GPUI calls it when the window needs drawing) starts it again.
++/// Kept outside `WaylandWindowState` so waking never needs that borrow.
++#[derive(Default)]
++struct FrameLoop {
++    /// A frame callback is requested and not yet done.
++    pending: Cell<bool>,
++    /// The current frame drew (and will present) a scene.
++    drew: Cell<bool>,
++    /// A frame is already scheduled to start the loop again.
++    wake_scheduled: Cell<bool>,
++    /// A frame is running (`run_frame`).
++    in_frame: Cell<bool>,
++    /// Something asked for a frame while one was running: keep the loop going
++    /// at the compositor's pace even if this one draws nothing.
++    wanted: Cell<bool>,
++    loop_handle: RefCell<Option<calloop::LoopHandle<'static, WaylandClientStatePtr>>>,
+ }
+ 
+ impl WaylandWindowState {
+@@ -189,6 +218,10 @@ impl WaylandWindowState {
+             in_progress_window_controls: None,
+             window_controls: WindowControls::default(),
+             client_inset: None,
++            title: None,
++            min_size: options.window_min_size,
++            hidden: false,
++            activation_token: None,
+         })
+     }
+ 
+@@ -327,6 +360,7 @@ impl WaylandWindow {
+                 params,
+             )?)),
+             callbacks: Rc::new(RefCell::new(Callbacks::default())),
++            frame_loop: Rc::default(),
+         });
+ 
+         // Kick things off
+@@ -353,16 +387,63 @@ impl WaylandWindowStatePtr {
+         Rc::ptr_eq(&self.state, &other.state)
+     }
+ 
++    /// A frame callback is done (or the first configure arrived).
+     pub fn frame(&self) {
++        self.frame_loop.pending.set(false);
++        self.run_frame();
++    }
++
++    fn run_frame(&self) {
+         let mut state = self.state.borrow_mut();
+-        state.surface.frame(&state.globals.qh, state.surface.id());
++        // MavPlayer patch: a hidden window draws nothing (a buffer attached
++        // now would map it without a configure). Showing it starts again.
++        if state.hidden {
++            return;
++        }
++        // MavPlayer patch: the next frame callback is asked for in
++        // `completed_frame`, and only if this frame draws (see `FrameLoop`).
+         state.resize_throttle = false;
+         drop(state);
++        self.frame_loop.drew.set(false);
++        self.frame_loop.wanted.set(false);
++        self.frame_loop.in_frame.set(true);
+ 
+         let mut cb = self.callbacks.borrow_mut();
+         if let Some(fun) = cb.request_frame.as_mut() {
+             fun(Default::default());
+         }
++        self.frame_loop.in_frame.set(false);
++    }
++
++    /// MavPlayer patch: starts the frame loop again if it stopped. Runs the
++    /// frame from the event loop, never from inside the caller (GPUI calls
++    /// this while updating views).
++    pub fn wake_frame_loop(&self) {
++        let frame_loop = &self.frame_loop;
++        if frame_loop.in_frame.get() {
++            // Paced by a frame callback, not run straight away: a next-frame
++            // callback that asks for another without drawing must not spin.
++            frame_loop.wanted.set(true);
++            return;
++        }
++        if frame_loop.pending.get() || frame_loop.wake_scheduled.get() {
++            return;
++        }
++        let Some(handle) = frame_loop.loop_handle.borrow().clone() else {
++            return;
++        };
++        frame_loop.wake_scheduled.set(true);
++        let this = self.clone();
++        handle.insert_idle(move |_| {
++            this.frame_loop.wake_scheduled.set(false);
++            if !this.frame_loop.pending.get() {
++                this.run_frame();
++            }
++        });
++    }
++
++    pub fn set_loop_handle(&self, handle: calloop::LoopHandle<'static, WaylandClientStatePtr>) {
++        *self.frame_loop.loop_handle.borrow_mut() = Some(handle);
+     }
+ 
+     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
+@@ -435,6 +516,16 @@ impl WaylandWindowStatePtr {
+                 state.acknowledged_first_configure = true;
+                 drop(state);
+                 self.frame();
++                // MavPlayer patch: mapped again (`set_visible`); now it can
++                // be activated with the token it was given meanwhile.
++                let state = self.state.borrow_mut();
++                if let (Some(token), Some(activation)) =
++                    (state.activation_token.clone(), state.globals.activation.as_ref())
++                {
++                    activation.activate(token, &state.surface);
++                }
++                drop(state);
++                self.state.borrow_mut().activation_token = None;
+             }
+         }
+     }
+@@ -928,6 +1019,17 @@ impl PlatformWindow for WaylandWindow {
+         }
+     }
+ 
++    fn activate_with_token(&self, token: &str) {
++        let mut state = self.borrow_mut();
++        if state.hidden || !state.acknowledged_first_configure {
++            state.activation_token = Some(token.to_owned());
++            return;
++        }
++        if let Some(activation) = &state.globals.activation {
++            activation.activate(token.to_owned(), &state.surface);
++        }
++    }
++
+     fn is_active(&self) -> bool {
+         self.borrow().active
+     }
+@@ -937,7 +1039,43 @@ impl PlatformWindow for WaylandWindow {
+     }
+ 
+     fn set_title(&mut self, title: &str) {
+-        self.borrow().toplevel.set_title(title.to_string());
++        let mut state = self.borrow_mut();
++        state.toplevel.set_title(title.to_string());
++        state.title = Some(title.to_string());
++    }
++
++    // MavPlayer patch. Attaching no buffer unmaps the toplevel, which then
++    // forgets its title, app ID and the like. To map it again: set those,
++    // commit without a buffer, and draw once the configure is acknowledged,
++    // as for a new window.
++    fn set_visible(&self, visible: bool) {
++        let mut state = self.borrow_mut();
++        if state.hidden != visible {
++            return;
++        }
++        state.hidden = !visible;
++        // MavPlayer patch: a callback asked for before hiding may never come;
++        // showing must be able to start the frame loop again.
++        self.0.frame_loop.pending.set(false);
++        if !visible {
++            state.surface.attach(None, 0, 0);
++            state.surface.commit();
++            return;
++        }
++        if let Some(title) = state.title.clone() {
++            state.toplevel.set_title(title);
++        }
++        if let Some(app_id) = state.app_id.clone() {
++            state.toplevel.set_app_id(app_id);
++        }
++        if let Some(size) = state.min_size {
++            state.toplevel.set_min_size(size.width.0 as i32, size.height.0 as i32);
++        }
++        if let Some(decoration) = state.decoration.as_ref() {
++            decoration.set_mode(state.decorations.to_xdg());
++        }
++        state.acknowledged_first_configure = false;
++        state.surface.commit();
+     }
+ 
+     fn set_app_id(&mut self, app_id: &str) {
+@@ -1020,13 +1158,28 @@ impl PlatformWindow for WaylandWindow {
+     fn draw(&self, scene: &Scene) {
+         let mut state = self.borrow_mut();
+         state.renderer.draw(scene);
++        self.0.frame_loop.drew.set(true);
+     }
+ 
+     fn completed_frame(&self) {
++        // MavPlayer patch: a frame that drew nothing commits nothing and asks
++        // for no next frame, so an idle window stops waking up (`FrameLoop`).
++        let frame_loop = &self.0.frame_loop;
++        if !frame_loop.drew.replace(false) && !frame_loop.wanted.replace(false) {
++            return;
++        }
+         let state = self.borrow();
++        if !frame_loop.pending.replace(true) {
++            state.surface.frame(&state.globals.qh, state.surface.id());
++        }
+         state.surface.commit();
+     }
+ 
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let this = self.0.clone();
++        Some(Rc::new(move || this.wake_frame_loop()))
++    }
++
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+         let state = self.borrow();
+         state.renderer.sprite_atlas().clone()
+diff --git a/src/platform/linux/x11/window.rs b/src/platform/linux/x11/window.rs
+index fe197a6..9378ef7 100644
+--- a/src/platform/linux/x11/window.rs
++++ b/src/platform/linux/x11/window.rs
+@@ -1405,6 +1405,18 @@ impl PlatformWindow for X11Window {
+         .log_err();
+     }
+ 
++    // MavPlayer patch: an unmapped window is withdrawn (no taskbar entry).
++    fn set_visible(&self, visible: bool) {
++        let xcb = &self.0.xcb;
++        let window = self.0.x_window;
++        if visible {
++            check_reply(|| "X11 MapWindow failed.", xcb.map_window(window)).log_err();
++        } else {
++            check_reply(|| "X11 UnmapWindow failed.", xcb.unmap_window(window)).log_err();
++        }
++        xcb_flush(xcb);
++    }
++
+     fn zoom(&self) {
+         let state = self.0.state.borrow();
+         self.set_wm_hints(
+diff --git a/src/platform/mac/window.rs b/src/platform/mac/window.rs
+index 95efffa..8f94564 100644
+--- a/src/platform/mac/window.rs
++++ b/src/platform/mac/window.rs
+@@ -1341,6 +1341,23 @@ impl PlatformWindow for MacWindow {
+         }
+     }
+ 
++    // MavPlayer patch.
++    fn set_visible(&self, visible: bool) {
++        let window = self.0.lock().native_window;
++        let executor = self.0.lock().executor.clone();
++        executor
++            .spawn(async move {
++                unsafe {
++                    if visible {
++                        let _: () = msg_send![window, makeKeyAndOrderFront: nil];
++                    } else {
++                        let _: () = msg_send![window, orderOut: nil];
++                    }
++                }
++            })
++            .detach();
++    }
++
+     fn zoom(&self) {
+         let this = self.0.lock();
+         let window = this.native_window;
+diff --git a/src/platform/windows/window.rs b/src/platform/windows/window.rs
+index e765fa1..5dc4504 100644
+--- a/src/platform/windows/window.rs
++++ b/src/platform/windows/window.rs
+@@ -779,6 +779,12 @@ impl PlatformWindow for WindowsWindow {
+         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
+     }
+ 
++    // MavPlayer patch.
++    fn set_visible(&self, visible: bool) {
++        let cmd = if visible { SW_SHOW } else { SW_HIDE };
++        unsafe { ShowWindowAsync(self.0.hwnd, cmd).ok().log_err() };
++    }
++
+     fn zoom(&self) {
+         unsafe {
+             if IsWindowVisible(self.0.hwnd).as_bool() {
+diff --git a/src/taffy.rs b/src/taffy.rs
+index 29b4ce6..edd7848 100644
+--- a/src/taffy.rs
++++ b/src/taffy.rs
+@@ -309,7 +309,7 @@ impl ToTaffy<taffy::style::Style> for Style {
+             unit: &Option<u16>,
+         ) -> Vec<taffy::GridTemplateComponent<T>> {
+             // grid-template-columns: repeat(<number>, minmax(0, 1fr));
+-            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0), fr(1.0))])])
++            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0_f32), fr(1.0_f32))])])
+                 .unwrap_or_default()
+         }
+ 
+diff --git a/src/window.rs b/src/window.rs
+index 6d74a0e..7def76c 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -95,6 +95,8 @@ struct WindowInvalidatorInner {
+     pub dirty: bool,
+     pub draw_phase: DrawPhase,
+     pub dirty_views: FxHashSet<EntityId>,
++    /// MavPlayer patch: see `PlatformWindow::frame_waker`.
++    pub waker: Option<Rc<dyn Fn()>>,
+ }
+ 
+ #[derive(Clone)]
+@@ -109,6 +111,7 @@ impl WindowInvalidator {
+                 dirty: true,
+                 draw_phase: DrawPhase::None,
+                 dirty_views: FxHashSet::default(),
++                waker: None,
+             })),
+         }
+     }
+@@ -118,6 +121,11 @@ impl WindowInvalidator {
+         inner.dirty_views.insert(entity);
+         if inner.draw_phase == DrawPhase::None {
+             inner.dirty = true;
++            let waker = inner.waker.clone();
++            drop(inner);
++            if let Some(wake) = waker {
++                wake();
++            }
+             cx.push_effect(Effect::Notify { emitter: entity });
+             true
+         } else {
+@@ -125,12 +133,27 @@ impl WindowInvalidator {
+         }
+     }
+ 
++    /// MavPlayer patch: starts the frame loop if it stopped (a frame is needed).
++    pub fn wake(&self) {
++        let waker = self.inner.borrow().waker.clone();
++        if let Some(wake) = waker {
++            wake();
++        }
++    }
++
++    pub fn set_waker(&self, waker: Option<Rc<dyn Fn()>>) {
++        self.inner.borrow_mut().waker = waker;
++    }
++
+     pub fn is_dirty(&self) -> bool {
+         self.inner.borrow().dirty
+     }
+ 
+     pub fn set_dirty(&self, dirty: bool) {
+-        self.inner.borrow_mut().dirty = dirty
++        self.inner.borrow_mut().dirty = dirty;
++        if dirty {
++            self.wake();
++        }
+     }
+ 
+     pub fn set_phase(&self, phase: DrawPhase) {
+@@ -987,6 +1010,7 @@ impl Window {
+         let appearance = platform_window.appearance();
+         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
+         let invalidator = WindowInvalidator::new();
++        invalidator.set_waker(platform_window.frame_waker());
+         let active = Rc::new(Cell::new(platform_window.is_active()));
+         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+         let needs_present = Rc::new(Cell::new(false));
+@@ -1643,6 +1667,7 @@ impl Window {
+     /// Schedule the given closure to be run directly after the current frame is rendered.
+     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
++        self.invalidator.wake();
+     }
+ 
+     /// Schedule a frame to be drawn on the next animation frame.
+@@ -4118,6 +4143,22 @@ impl Window {
+         self.platform_window.minimize();
+     }
+ 
++    /// MavPlayer patch: hides the window from the desktop, taskbar included,
++    /// or shows it again. It stays open meanwhile: its views, tasks and
++    /// state carry on (Linux, Windows and macOS; elsewhere it does nothing).
++    pub fn set_window_visible(&self, visible: bool) {
++        self.platform_window.set_visible(visible);
++    }
++
++    /// MavPlayer patch: like `activate_window`, with an XDG activation token
++    /// from another client (a tray host passes one with a click). Wayland
++    /// compositors refuse to focus a window on a request of its own when
++    /// the user's click was elsewhere. A window being shown again is
++    /// activated once it is mapped.
++    pub fn activate_window_with_token(&self, token: &str) {
++        self.platform_window.activate_with_token(token);
++    }
++
+     /// Toggle full screen status on the current window at the platform level.
+     pub fn toggle_fullscreen(&self) {
+         self.platform_window.toggle_fullscreen();
+-- 
+2.56.1
+
