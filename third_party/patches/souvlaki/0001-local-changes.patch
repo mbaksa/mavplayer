@@ -1,14 +1,26 @@
-From 1bfdeb75a277bdfdd4e483d504f6a33a75a664ce Mon Sep 17 00:00:00 2001
+From 3c51d94485225334f03480b23177630c1bf93b32 Mon Sep 17 00:00:00 2001
 From: MavPlayer patch inventory <patches@localhost>
-Date: Thu, 3 Dec 2026 12:03:20 +0100
+Date: Thu, 3 Dec 2026 12:30:37 +0100
 Subject: [PATCH] MavPlayer local crate changes
 
 ---
+ .gitattributes             |  3 +++
  MAVPLAYER-PATCH.md         | 16 ++++++++++++
  src/platform/mpris/zbus.rs | 53 ++++++++++++++++++++------------------
- 2 files changed, 44 insertions(+), 25 deletions(-)
+ 3 files changed, 47 insertions(+), 25 deletions(-)
  create mode 100644 MAVPLAYER-PATCH.md
 
+diff --git a/.gitattributes b/.gitattributes
+index ac5fd74..c9db560 100644
+--- a/.gitattributes
++++ b/.gitattributes
+@@ -7,3 +7,6 @@
+ 
+ *.png binary
+ *.jpg binary
++
++# Keep the published crate snapshot byte-exact on Windows checkouts.
++* -text
 diff --git a/MAVPLAYER-PATCH.md b/MAVPLAYER-PATCH.md
 new file mode 100644
 index 0000000..d530b14

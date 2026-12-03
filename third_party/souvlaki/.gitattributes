@@ -7,3 +7,6 @@
 
 *.png binary
 *.jpg binary
+
+# Keep the published crate snapshot byte-exact on Windows checkouts.
+* -text

@@ -599,7 +599,7 @@
         "docs/architecture.excalidraw.svg"
       ],
       "files_sha256": {
-        ".gitattributes": "3a55cc948b9558bfc1b11281c989f7bd5dd430fcc0b8093294a4e83d5367da85",
+        ".gitattributes": "8e5d7c86350045f37f1121ed47ab6da002dde095bfe6d80e3ef9e65d9f5269cb",
         ".gitignore": "2ebe6cb6f5289849dce5a8a6cdd77e06b1385302c862982f8e181c4782d19214",
         "CHANGELOG.md": "313b4f17fdaae7daf4fea0b36382bac53dc72d9615edff0dd7bcf484954ff333",
         "Cargo.toml": "884b71d8e2490537ad773c69b4a05832d6a985116bf9570632bbab5092c7713e",
@@ -629,7 +629,7 @@
         "tests/playerctl_script.sh"
       ],
       "patches_sha256": {
-        "0001-local-changes.patch": "abcd5d42a8e2514966c7680ee70054c643e63d4a35465aaf224c6ad8ec377a74"
+        "0001-local-changes.patch": "f63f32fafe9a32ddb761d55696db55735169f1272ca635e19a279cef49b9ace1"
       },
       "file_modes": {
         ".gitattributes": "0644",
