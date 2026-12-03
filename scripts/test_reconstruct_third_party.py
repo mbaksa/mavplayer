@@ -71,8 +71,11 @@ class ReconstructionTests(unittest.TestCase):
             sys.argv.extend(["--archives", str(self.archive_dir)])
         sys.argv.extend(map(str, args))
         try:
-            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-                return MODULE.main()
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                result = MODULE.main()
+            self.last_stdout, self.last_stderr = stdout.getvalue(), stderr.getvalue()
+            return result
         finally:
             sys.argv = previous
 
@@ -81,7 +84,7 @@ class ReconstructionTests(unittest.TestCase):
         original = MODULE.urlopen
         MODULE.urlopen = lambda *args, **kwargs: self.fail("offline mode attempted a download")
         try:
-            self.assertEqual(self.run_cli("--stage", stage), 0)
+            self.assertEqual(self.run_cli("--stage", stage), 0, self.last_stderr)
         finally:
             MODULE.urlopen = original
         self.assertEqual((stage / "sample" / "source.txt").read_bytes(), b"upstream\n")
@@ -245,7 +248,7 @@ class ReconstructionTests(unittest.TestCase):
         self.entry["patches"] = [patch.name]
         self.entry["patches_sha256"] = {patch.name: MODULE.sha256(patch)}
         self.entry["files_sha256"]["source.txt"] = hashlib.sha256(b"patched\n").hexdigest()
-        self.assertEqual(self.run_cli("--stage", self.root / "stage-ok"), 0)
+        self.assertEqual(self.run_cli("--stage", self.root / "stage-ok"), 0, self.last_stderr)
         patch.unlink()
         (self.patch_root / "sample" / "series").write_text("")
         self.entry["patches"] = []

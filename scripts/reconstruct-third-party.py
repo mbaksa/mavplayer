@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -250,6 +251,14 @@ def git(cwd, *args):
         raise ReconstructionError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
 
 
+def remove_git_metadata(directory):
+    def clear_readonly_and_retry(operation, path, error):
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        operation(path)
+
+    shutil.rmtree(directory / ".git", onerror=clear_readonly_and_retry)
+
+
 def verify_tree(directory, entry):
     if directory.is_symlink() or not directory.is_dir():
         raise ReconstructionError(f"missing or unsafe crate directory: {directory}")
@@ -288,7 +297,7 @@ def reconstruct(entry, archive_dir, destination):
         if not target.is_file() or target.is_symlink():
             raise ReconstructionError(f"listed removal is absent or not a file: {relative}")
         target.unlink()
-    shutil.rmtree(destination / ".git")
+    remove_git_metadata(destination)
     verify_tree(destination, entry)
 
 

@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 
@@ -84,7 +83,7 @@ def stage_upgrade(entry, archive, expected_sha, output):
             if not target.is_file() or target.is_symlink():
                 raise RECON.ReconstructionError(f"{name}: listed removal is absent or not a file: {relative}")
             target.unlink()
-        shutil.rmtree(candidate / ".git")
+        RECON.remove_git_metadata(candidate)
         hashes, modes = inventory(candidate)
         prior = entry["files_sha256"]
         prior_modes = entry["file_modes"]
