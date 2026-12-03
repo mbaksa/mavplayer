@@ -245,7 +245,8 @@ def extract_archive(archive, destination, entry):
 
 
 def git(cwd, *args):
-    result = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.safecrlf=true", *args], cwd=cwd,
+    result = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+                             "-c", "core.safecrlf=true", *args], cwd=cwd,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode:
         raise ReconstructionError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
