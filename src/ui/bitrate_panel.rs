@@ -12,7 +12,26 @@ use std::sync::{
 
 const COLUMNS: usize = 512;
 
-pub(super) fn plot_columns(bins: impl Iterator<Item = (f64, f64, f64)>, start: f64, span: f64) -> Arc<[f64]> {
+pub(super) type PlaybackBin = (f64, f64, f64);
+
+pub(super) fn rate_at(bins: &[PlaybackBin], time: f64) -> Option<f64> {
+    let &(first, _, _) = bins.first()?;
+    if !time.is_finite() || time < first {
+        return None;
+    }
+    let &(start, _, rate) = bins.get(bins.partition_point(|&(_, end, _)| end <= time))?;
+    Some(if start <= time { rate } else { 0.0 })
+}
+
+pub(super) fn format_bitrate(rate: Option<f64>) -> String {
+    match rate {
+        Some(rate) if rate < 1_000_000.0 => format!("{:.1} kb/s", rate / 1_000.0),
+        Some(rate) => format!("{:.2} Mb/s", rate / 1_000_000.0),
+        None => "—".into(),
+    }
+}
+
+pub(super) fn plot_columns(bins: impl Iterator<Item = PlaybackBin>, start: f64, span: f64) -> Arc<[f64]> {
     let end = start + span;
     let mut columns = vec![0.0_f64; COLUMNS];
     let fraction = |time: f64| ((time - start) / span).clamp(0.0, 1.0) * COLUMNS as f64;

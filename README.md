@@ -65,6 +65,29 @@ one click away.
   colour barcode of the video (average colour, luma, saturation, dominant
   colours and more), with a thumbnail preview above the cursor while hovering.
   Set them apart for the window and fullscreen: right-click the seek bar.
+* In **Preferences ▸ Thumbnails**, set **Sample between keyframes** to **On**
+  to decode to each target when generating thumbnails and video barcodes.
+  **Auto** starts with fast sampling and tries intervening frames if it gets
+  fewer than half the requested sample times. It keeps the result with more
+  distinct samples. The setting starts at **Off**. Each mode has its own
+  cache entries, and samples are deduplicated by frame time.
+* **Regenerate visualizations…** in Timeline Settings or the playlist's
+  Generate menu rebuilds the selected filmstrip, waveforms, stream bitrate,
+  and source barcodes. Choose multiple barcode types in one request to share
+  video decoding. The jobs appear in **Background Tasks**.
+* In Timeline Settings, **Use bars for single-row barcodes** switches average
+  colour, brightness, saturation, visual complexity and frame difference
+  between strips and bars using the same cached data. The bars scale to the
+  clip's peak. Average colour bars retain their colour and use brightness for
+  height. Switch with Ctrl+Alt+Shift+B on Windows and Linux or
+  Cmd+Option+Shift+B on macOS.
+* **View ▸ Barcode Statistics** shows the analyzed frame count for the
+  selected timeline barcode and minimum, maximum, mean and median for
+  single-row barcodes. Open it with Ctrl+Alt+S on Windows and Linux or
+  Cmd+Option+S on macOS. New cache entries retain sample times and
+  single-row measurements, including RGB for average colour. Filmstrip
+  barcodes can recover statistics from cached thumbnails. Use
+  **Generate from source** to update older source barcodes.
 * Playlist entries can show thumbnails or waveforms, previewed by scrubbing
   across them; the playlist can be filtered, and several items selected and
   dragged together. Chapters can show thumbnails too.

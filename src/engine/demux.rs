@@ -18,6 +18,8 @@ const MIN_FRAMES: usize = 25;
 /// Read-ahead for files and discs, in seconds (streams use the network cache setting).
 const LOCAL_READ_AHEAD_SECS: f64 = 3.0;
 const SUBTITLE_SEEK_PREROLL_SECS: f64 = 10.0;
+const MAX_SUBTITLE_SEEK_PACKETS: usize = 8192;
+const MAX_SUBTITLE_SEEK_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) unsafe extern "C" fn interrupt_cb(opaque: *mut c_void) -> c_int {
     let ctx = unsafe { &*(opaque as *const SessionCtx) };
@@ -693,7 +695,16 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                 && sub_c.is_some()
                 && matches!(source, MediaSource::File(_))
                 && seek_from > 0.0;
-            let r = subtitle_preroll
+            let seek_normally = || {
+                let result = unsafe { ff::avformat_seek_file(ic.0, -1, min_ts, ts, max_ts, 0) };
+                if result >= 0 {
+                    return result;
+                }
+                // Old demuxers may only implement av_seek_frame.
+                let flags = if !req.precise && req.direction > 0 { 0 } else { ff::AVSEEK_FLAG_BACKWARD as c_int };
+                unsafe { ff::av_seek_frame(ic.0, -1, ts, flags) }
+            };
+            let mut r = subtitle_preroll
                 .then(|| ((start + (seek_from - SUBTITLE_SEEK_PREROLL_SECS).max(0.0)) * ff::AV_TIME_BASE as f64) as i64)
                 .map(|preroll| unsafe { ff::avformat_seek_file(ic.0, -1, i64::MIN, preroll, preroll, 0) })
                 .filter(|&result| result >= 0)
@@ -704,15 +715,21 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                         })
                         .filter(|&result| result >= 0)
                 })
-                .unwrap_or_else(|| unsafe { ff::avformat_seek_file(ic.0, -1, min_ts, ts, max_ts, 0) });
-            let r = if r < 0 {
-                // Old demuxers may not support avformat_seek_file. Preserve
-                // direction in the fallback instead of always seeking backward.
-                let flags = if !req.precise && req.direction > 0 { 0 } else { ff::AVSEEK_FLAG_BACKWARD as c_int };
-                unsafe { ff::av_seek_frame(ic.0, -1, ts, flags) }
-            } else {
-                r
-            };
+                .unwrap_or_else(seek_normally);
+            let mut subtitle_lead_in = Vec::new();
+            if r >= 0
+                && !req.precise
+                && info.seekable
+                && matches!(source, MediaSource::File(_))
+                && let Some(sub) = &sub_c
+                && let Some(media) =
+                    video_c.as_ref().filter(|_| !ctx.cover_art.load(Ordering::Acquire)).or(audio_c.as_ref())
+            {
+                // Recover the cue at the actual keyframe chosen by the
+                // demuxer, then restore that seek for the audio and video.
+                subtitle_lead_in = read_subtitle_seek_lead_in(&ctx, &ic, start, media.stream, sub.stream);
+                r = seek_normally();
+            }
             if r < 0 {
                 log::warn!("seek failed: {}", av::err_str(r));
                 let was_backstep = ctx.backstep_target.lock().take().is_some();
@@ -725,6 +742,9 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                 ctx.aq.flush();
                 ctx.sq.flush();
                 ctx.subs.reset_embedded_decoder();
+                for packet in subtitle_lead_in {
+                    ctx.sq.put(packet);
+                }
                 ctx.abuf.flush(ctx.aq.serial());
                 let serial = ctx.vq.serial().max(ctx.aq.serial());
                 *ctx.seek_target.lock() = if req.precise { Some((start + target, serial)) } else { None };
@@ -900,6 +920,66 @@ unsafe fn has_video(ic: *mut ff::AVFormatContext) -> bool {
                 && (*st).disposition & ff::AV_DISPOSITION_ATTACHED_PIC as c_int == 0
         })
     }
+}
+
+fn read_subtitle_seek_lead_in(
+    ctx: &SessionCtx,
+    ic: &FormatCtx,
+    start: f64,
+    media_stream: usize,
+    subtitle_stream: usize,
+) -> Vec<Packet> {
+    let active = || ctx.alive() && ctx.seek_req.lock().is_none();
+    let packet = |pkt: &Packet| {
+        let tb = unsafe { (*ic.stream(pkt.stream_index() as usize)).time_base };
+        let pts = av::ts_to_secs(pkt.pts(), tb);
+        if pts.is_finite() { pts } else { av::ts_to_secs(pkt.dts(), tb) }
+    };
+    let mut pkt = Packet::new();
+    let mut landing = None;
+    for _ in 0..MAX_SUBTITLE_SEEK_PACKETS {
+        if !active() || unsafe { ff::av_read_frame(ic.0, pkt.0) } < 0 {
+            break;
+        }
+        if pkt.stream_index() as usize == media_stream {
+            let time = packet(&pkt);
+            if time.is_finite() {
+                landing = Some(time);
+                break;
+            }
+        }
+        pkt.unref();
+    }
+    let Some(landing) = landing.filter(|time| *time > start) else { return Vec::new() };
+    let preroll = ((landing - SUBTITLE_SEEK_PREROLL_SECS).max(start) * ff::AV_TIME_BASE as f64) as i64;
+    if !active() || unsafe { ff::avformat_seek_file(ic.0, -1, i64::MIN, preroll, preroll, 0) } < 0 {
+        return Vec::new();
+    }
+    pkt.unref();
+    let mut packets = Vec::new();
+    let mut bytes = 0usize;
+    for _ in 0..MAX_SUBTITLE_SEEK_PACKETS {
+        if !active() || unsafe { ff::av_read_frame(ic.0, pkt.0) } < 0 {
+            break;
+        }
+        let stream = pkt.stream_index() as usize;
+        if stream == media_stream {
+            let tb = unsafe { (*ic.stream(stream)).time_base };
+            let dts = av::ts_to_secs(pkt.dts(), tb);
+            let time = if dts.is_finite() { dts } else { packet(&pkt) };
+            if time > landing {
+                break;
+            }
+        } else if stream == subtitle_stream && packet(&pkt) < landing {
+            bytes = bytes.saturating_add(pkt.size());
+            if bytes > MAX_SUBTITLE_SEEK_BYTES {
+                break;
+            }
+            packets.push(pkt.take());
+        }
+        pkt.unref();
+    }
+    packets
 }
 
 fn cache_ahead(ctx: &SessionCtx, ic: &FormatCtx, a: &Option<Component>, v: &Option<Component>) -> f64 {

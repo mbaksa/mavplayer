@@ -1,6 +1,10 @@
 //! Cached stream bitrate for the playlist scrub preview.
 
-use super::{bitrate_panel::plot_columns, theme::Theme, widgets::format_time};
+use super::{
+    bitrate_panel::{PlaybackBin, format_bitrate, plot_columns, rate_at},
+    theme::Theme,
+    widgets::format_time,
+};
 use crate::{
     engine::{
         MediaSource,
@@ -61,19 +65,8 @@ impl Request {
     }
 }
 
-type Bin = (f64, f64, f64);
-
-fn rate_at(bins: &[Bin], time: f64) -> Option<f64> {
-    let &(first, _, _) = bins.first()?;
-    if time < first {
-        return None;
-    }
-    let &(start, _, rate) = bins.get(bins.partition_point(|&(_, end, _)| end <= time))?;
-    Some(if start <= time { rate } else { 0.0 })
-}
-
 struct Lane {
-    bins: Vec<Bin>,
+    bins: Vec<PlaybackBin>,
     columns: Arc<[f64]>,
     peak: f64,
 }
@@ -99,11 +92,7 @@ impl Preview {
             .child(div().h(px(18.)).text_center().text_color(theme.text).child(format_time(time)));
         for (lane, (label, color)) in self.lanes.iter().zip([("Video", theme.accent), ("Audio", theme.accent_end)]) {
             let Some(lane) = lane else { continue };
-            let rate = match rate_at(&lane.bins, time) {
-                Some(rate) if rate < 1_000_000.0 => format!("{:.1} kb/s", rate / 1_000.0),
-                Some(rate) => format!("{:.2} Mb/s", rate / 1_000_000.0),
-                None => "—".into(),
-            };
+            let rate = format_bitrate(rate_at(&lane.bins, time));
             let columns = lane.columns.clone();
             let peak = lane.peak;
             content = content.child(

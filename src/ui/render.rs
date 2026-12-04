@@ -1466,6 +1466,11 @@ impl PlayerView {
                 },
             )
         });
+        let mode = self.thumbnails.available_visualization(&st, &self.settings, window.is_fullscreen());
+        let hover_bitrate = self
+            .seek_hover
+            .filter(|_| seekable && mode == TimelineVisualization::Bitrate)
+            .and_then(|f| self.thumbnails.bitrate.hover_label(&st, &self.settings, f).map(|label| (f, label)));
         let hover_preview = self.seek_hover.filter(|_| seekable).and_then(|f| {
             self.thumbnails.nearest(&st, &self.settings, f64::from(f) * dur, window.is_fullscreen()).and_then(
                 |preview| {
@@ -1479,15 +1484,18 @@ impl PlayerView {
                         self.settings.timeline_hover_display_settings(window.is_fullscreen()),
                         (preview.width, preview.height),
                         available,
+                        hover_bitrate.is_some(),
                     )?;
                     Some((f, preview, dimensions))
                 },
             )
         });
-        let mode = self.thumbnails.available_visualization(&st, &self.settings, window.is_fullscreen());
         let filmstrip = seekable && mode != TimelineVisualization::None;
         let preview_fraction =
             self.seek_hover.filter(|_| filmstrip && self.settings.timeline_hover_playhead && dur > 0.0).and_then(|f| {
+                if mode == TimelineVisualization::Bitrate {
+                    return Some(f);
+                }
                 if let Some((_, preview, _)) = hover_preview.as_ref() {
                     return Some((preview.time / dur).clamp(0.0, 1.0) as f32);
                 }
@@ -1576,17 +1584,42 @@ impl PlayerView {
                 ),
             )
             .when_some(hover_preview.as_ref(), |d, (f, preview, dimensions)| {
+                let time = if hover_bitrate.is_some() { f64::from(*f) * dur } else { preview.time };
                 d.child(super::thumbnails::hover_preview(
                     *f,
                     preview,
                     *dimensions,
                     Hsla { a: 1.0, ..t.osd_bg },
                     extra,
-                    match st.media.as_ref().and_then(|m| m.chapters.iter().rev().find(|c| c.start <= preview.time)) {
-                        Some(c) => format!("{}  ·  {}", format_time(preview.time), c.title),
-                        None => format_time(preview.time),
+                    match st.media.as_ref().and_then(|m| m.chapters.iter().rev().find(|c| c.start <= time)) {
+                        Some(c) => format!("{}  ·  {}", format_time(time), c.title),
+                        None => format_time(time),
                     },
+                    hover_bitrate.as_ref().map(|(_, label)| label.as_str()),
                 ))
+            })
+            .when_some(hover_bitrate.as_ref().filter(|_| hover_preview.is_none()), |d, (f, label)| {
+                let track_width = f32::from(self.seek_preview_bounds.get().size.width).max(0.0);
+                let width = (label.chars().count() as f32 * 7.0 + 16.0).min(track_width);
+                let left = (track_width * *f - width / 2.0).clamp(0.0, track_width - width);
+                let label_height = 20.0_f32.min(height);
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px((height - label_height) / 2.0))
+                        .w(px(width))
+                        .h(px(label_height))
+                        .px_1()
+                        .rounded(px(4.0))
+                        .bg(Hsla { a: 1.0, ..t.osd_bg })
+                        .text_color(gpui::white())
+                        .text_size(px(11.0))
+                        .line_height(px(label_height))
+                        .text_center()
+                        .truncate()
+                        .child(label.clone()),
+                )
             })
             .when_some(hover_label.filter(|_| hover_preview.is_none()), |d, (f, label)| {
                 d.child(

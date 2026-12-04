@@ -1,4 +1,4 @@
-//! Manual bitrate jobs and opt-in analysis of the current video stream.
+//! Manual bitrate jobs and automatic analysis for playback and the timeline.
 
 use super::background_tasks::{
     ControlStatus, GenerationQueue, PersistedGeneration, TaskControl, TaskId, TaskInfo, TaskKind, TaskRegistry,
@@ -82,8 +82,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 pub(super) struct BitrateGeneration {
-    request: Option<Request>,
-    attempted: bool,
+    attempted: Vec<Request>,
     worker: Option<Worker>,
     pending: VecDeque<(TaskId, Request, bool)>,
     directory: PathBuf,
@@ -181,14 +180,16 @@ impl BitrateGeneration {
 
     pub(super) fn update(
         &mut self,
-        request: Option<Request>,
+        requests: [Option<Request>; 2],
         directory: &Path,
         manual_panel_open: bool,
+        can_start_automatic: impl Fn(&Request) -> bool,
         registry: &mut TaskRegistry,
     ) -> Option<Request> {
-        if self.request != request {
-            self.request = request;
-            self.attempted = false;
+        self.attempted.retain(|request| requests.iter().flatten().any(|wanted| wanted == request));
+        if self.worker.as_ref().is_some_and(|worker| {
+            worker.manual.is_none() && !requests.iter().flatten().any(|wanted| wanted == &worker.request)
+        }) {
             self.cancel_automatic(registry);
         }
 
@@ -207,15 +208,26 @@ impl BitrateGeneration {
                 self.cancel(worker.id, registry);
             }
         }
+        // A manual or import job for a requested stream already does the work.
+        if let Some(worker) = &self.worker
+            && worker.manual.is_some()
+            && worker.control.status() != ControlStatus::Cancelled
+            && requests.iter().flatten().any(|wanted| wanted == &worker.request)
+            && !self.attempted.contains(&worker.request)
+        {
+            self.attempted.push(worker.request.clone());
+        }
         let updated = self.poll(registry);
         if self.worker.is_none() && !registry.generation_pauses().is_paused(GenerationQueue::Bitrate) {
             if let Some((id, request, force)) = self.pending.pop_front() {
                 self.start(id, request, Some(force), registry);
-            } else if !self.attempted
-                && !manual_panel_open
-                && let Some(request) = self.request.clone()
+            } else if !manual_panel_open
+                && let Some(request) = requests
+                    .into_iter()
+                    .flatten()
+                    .find(|request| !self.attempted.contains(request) && can_start_automatic(request))
             {
-                self.attempted = true;
+                self.attempted.push(request.clone());
                 let id = Self::register(&request, registry);
                 self.start(id, request, None, registry);
             }
@@ -237,12 +249,12 @@ impl BitrateGeneration {
         };
         let worker = self.worker.take().expect("polled bitrate worker");
         match result {
-            Ok(status) => {
+            Ok(_) => {
                 if worker.control.status() == ControlStatus::Paused {
                     registry.transition(worker.id, TaskState::Running, None);
                 }
                 registry.transition(worker.id, TaskState::Completed, None);
-                (status == CacheStatus::Stored).then(|| worker.request.clone())
+                Some(worker.request.clone())
             }
             Err(_) if worker.control.status() == ControlStatus::Cancelled => {
                 registry.transition(worker.id, TaskState::Cancelled, None);
@@ -303,18 +315,17 @@ mod tests {
         let control = Arc::new(TaskControl::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut generation = BitrateGeneration {
-            request: Some(request.clone()),
-            attempted: true,
+            attempted: vec![request.clone()],
             worker: Some(Worker { id, request, manual: None, control: control.clone(), result: rx }),
             ..Default::default()
         };
 
-        assert!(generation.update(None, Path::new("cache"), false, &mut registry).is_none());
+        assert!(generation.update([None, None], Path::new("cache"), false, |_| true, &mut registry).is_none());
         assert_eq!(generation.active_id(), Some(id));
         assert!(!control.checkpoint());
         assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Cancelling);
         tx.send(Err(anyhow::anyhow!("cancelled"))).unwrap();
-        assert!(generation.update(None, Path::new("cache"), false, &mut registry).is_none());
+        assert!(generation.update([None, None], Path::new("cache"), false, |_| true, &mut registry).is_none());
         assert!(generation.active_id().is_none());
         assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Cancelled);
     }
@@ -328,7 +339,6 @@ mod tests {
         let control = Arc::new(TaskControl::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut generation = BitrateGeneration {
-            request: Some(request.clone()),
             worker: Some(Worker {
                 id,
                 request: request.clone(),
@@ -339,14 +349,14 @@ mod tests {
             ..Default::default()
         };
         generation.cancel_automatic(&mut registry);
-        assert!(generation.update(None, Path::new("cache"), false, &mut registry).is_none());
+        assert!(generation.update([None, None], Path::new("cache"), false, |_| true, &mut registry).is_none());
         assert!(control.checkpoint());
         assert_eq!(
             generation.checkpoint_jobs(Path::new("cache")),
             vec![PersistedGeneration::Bitrate { path: request.path.clone(), stream: request.stream, force: true }]
         );
         tx.send(Ok(CacheStatus::Stored)).unwrap();
-        assert_eq!(generation.update(None, Path::new("cache"), false, &mut registry), Some(request));
+        assert_eq!(generation.update([None, None], Path::new("cache"), false, |_| true, &mut registry), Some(request));
         assert_eq!(registry.snapshots().next().unwrap().state, TaskState::Completed);
     }
 }

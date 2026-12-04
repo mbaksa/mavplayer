@@ -667,6 +667,7 @@ impl Waveform {
     fn playback_eligible(&self, request: &Request) -> bool {
         !self.attempted
             && self.peaks.is_none()
+            && !self.cache_reader.as_ref().is_some_and(|(reading, _)| reading == request)
             && self.playback_worker.is_none()
             && !self.worker.as_ref().is_some_and(|w| Self::requests_overlap(&w.job.request, request))
             && !self.retiring_workers.iter().any(|w| Self::requests_overlap(&w.job.request, request))
@@ -752,6 +753,33 @@ impl Waveform {
     pub(super) fn ready(&self, st: &PlaybackState, settings: &Settings) -> bool {
         self.peaks.is_some() && self.request == Request::media(st, settings)
     }
+
+    pub(super) fn reserves_bitrate(
+        &self,
+        bitrate: &super::bitrate_generation::Request,
+        st: &PlaybackState,
+        settings: &Settings,
+        fullscreen: bool,
+    ) -> bool {
+        let selected_audio = match st.selected.audio {
+            Some(TrackId::Stream(stream)) => Some(stream),
+            _ => None,
+        };
+        let matches = |request: &Request| {
+            request.path == bitrate.path
+                && request.directory == bitrate.directory
+                && request.stream.or(selected_audio) == Some(bitrate.stream)
+        };
+        if let Some(worker) =
+            self.worker.iter().chain(self.playback_worker.iter()).find(|worker| matches(&worker.job.request))
+        {
+            return !worker.stop.load(Ordering::Relaxed) && worker.control.status() == ControlStatus::Running;
+        }
+        !self.attempted
+            && self.peaks.is_none()
+            && Request::wanted(st, settings, fullscreen).as_ref().is_some_and(matches)
+    }
+
     pub(super) fn pending(&self, st: &PlaybackState, settings: &Settings, fullscreen: bool) -> bool {
         let Some(request) = Request::wanted(st, settings, fullscreen) else {
             return false;
@@ -867,6 +895,7 @@ mod tests {
         state.cache_read_attempt = Some(request.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         state.cache_reader = Some((request.clone(), rx));
+        assert!(!state.playback_eligible(&request));
         assert!(!state.poll_cache_reader());
         tx.send(Ok(vec![[-2, 4]])).unwrap();
         assert!(state.poll_cache_reader());

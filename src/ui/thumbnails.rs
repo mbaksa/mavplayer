@@ -30,7 +30,6 @@ struct Request {
     path: PathBuf,
     spec: ThumbnailSpec,
     directory: PathBuf,
-    auto_generate: bool,
     decoded_budget: u64,
 }
 
@@ -71,7 +70,6 @@ impl Request {
             path: path.clone(),
             spec: settings.thumbnail_policy().spec(stream, media.duration).ok()?,
             directory: settings.thumbnail_cache_dir(),
-            auto_generate: settings.filmstrip_auto_playback,
             decoded_budget: settings.thumbnail_decoded_ram_bytes(),
         })
     }
@@ -81,6 +79,7 @@ struct Worker {
     control: Arc<TaskControl>,
     task_id: Option<TaskId>,
     request: Request,
+    may_generate: bool,
     cancel: Arc<AtomicBool>,
     generating: Arc<AtomicBool>,
     progress: Arc<GenerationProgress>,
@@ -787,7 +786,7 @@ impl TimelineThumbnails {
         // Suppress that branch as well as already registered generation.
         if let Some(worker) = &mut self.worker {
             worker.sync_task(registry);
-            if worker.request.auto_generate || worker.task_id.is_some() {
+            if worker.may_generate || worker.task_id.is_some() {
                 worker.cancel.store(true, Ordering::Relaxed);
                 worker.control.cancel();
                 if let Some(id) = worker.task_id {
@@ -916,8 +915,12 @@ impl TimelineThumbnails {
             changed = true;
         }
         let paused = registry.generation_pauses().is_paused(GenerationQueue::Thumbnails);
-        let generation_blocked = paused || playlist_busy;
-        self.retry_deferred_generation(generation_blocked);
+        let filmstrip_selected = matches!(
+            settings.timeline_visualization(fullscreen),
+            TimelineVisualization::Filmstrip | TimelineVisualization::FilmstripWaveform
+        );
+        let auto_generate = (settings.filmstrip_auto_playback || filmstrip_selected) && !paused && !playlist_busy;
+        self.retry_deferred_generation(!auto_generate);
         if let Some(request) = &self.request
             && !self.attempted
         {
@@ -934,10 +937,9 @@ impl TimelineThumbnails {
             let progress = Arc::new(GenerationProgress::new(request.spec.count));
             let generation_progress = progress.clone();
             let (tx, result) = std::sync::mpsc::channel();
-            // A matching playlist job reserves generation, not cache reading.
-            // Retry once the reservation (or global pause) is released.
-            let auto_generate = request.auto_generate && !generation_blocked;
-            self.deferred_generation = generation_blocked && request.auto_generate;
+            // A cache-only miss can be retried once the active mode requests
+            // generation or a matching playlist job or pause releases it.
+            self.deferred_generation = !auto_generate;
             match std::thread::Builder::new().name("timeline-thumbnails".into()).spawn(move || {
                 super::background_priority::lower();
                 let spec = request.spec;
@@ -986,6 +988,7 @@ impl TimelineThumbnails {
                         control: task_control,
                         task_id: None,
                         request: worker_request,
+                        may_generate: auto_generate,
                         cancel,
                         generating,
                         progress,
@@ -1707,14 +1710,17 @@ pub(super) fn filmstrip_height(
     min + (max - min) * ((ratio - 0.25) / 0.5).clamp(0.0, 1.0)
 }
 
-// The preview ends four pixels above the seek bar, with four pixels of
-// frame padding and a single 24-pixel caption below the image.
+const HOVER_PREVIEW_DETAIL_HEIGHT: f32 = 18.0;
+
+// Reserve frame padding and the captions below the image before sizing it.
 pub(super) fn hover_preview_dimensions(
     settings: ThumbnailDisplaySettings,
     image: (u32, u32),
     available: (f32, f32),
+    detail: bool,
 ) -> Option<(f32, f32)> {
-    settings.fitted_dimensions(image, (available.0 - 4.0, available.1 - 32.0))
+    let caption_height = if detail { 32.0 + HOVER_PREVIEW_DETAIL_HEIGHT } else { 32.0 };
+    settings.fitted_dimensions(image, (available.0 - 4.0, available.1 - caption_height))
 }
 
 pub(super) fn hover_preview(
@@ -1724,6 +1730,7 @@ pub(super) fn hover_preview(
     background: Hsla,
     extra: f32,
     label: String,
+    detail: Option<&str>,
 ) -> AnyElement {
     let image = preview.image.clone();
     let (w, h) = dimensions;
@@ -1761,6 +1768,19 @@ pub(super) fn hover_preview(
                 .text_color(gpui::white())
                 .child(label),
         )
+        .when_some(detail, |frame, detail| {
+            frame.child(
+                div()
+                    .w_full()
+                    .h(px(HOVER_PREVIEW_DETAIL_HEIGHT))
+                    .px_1()
+                    .truncate()
+                    .text_center()
+                    .text_size(px(11.))
+                    .text_color(gpui::white())
+                    .child(detail.to_owned()),
+            )
+        })
         .into_any_element()
 }
 
@@ -1772,11 +1792,12 @@ mod tests {
     fn timeline_hover_display_fits_image_and_caption() {
         let settings = ThumbnailDisplaySettings::default();
         for image in [(160, 90), (640, 360)] {
-            assert_eq!(hover_preview_dimensions(settings, image, (800.0, 500.0)), Some((240.0, 135.0)));
+            assert_eq!(hover_preview_dimensions(settings, image, (800.0, 500.0), false), Some((240.0, 135.0)));
         }
-        assert_eq!(hover_preview_dimensions(settings, (640, 360), (164.0, 500.0)), Some((160.0, 90.0)));
-        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 122.0)), Some((160.0, 90.0)));
-        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 32.0)), None);
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (164.0, 500.0), false), Some((160.0, 90.0)));
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 122.0), false), Some((160.0, 90.0)));
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 140.0), true), Some((160.0, 90.0)));
+        assert_eq!(hover_preview_dimensions(settings, (640, 360), (800.0, 32.0), false), None);
     }
 
     #[test]
@@ -1922,7 +1943,6 @@ mod tests {
             path: "movie.mp4".into(),
             spec,
             directory: "cache".into(),
-            auto_generate: false,
             decoded_budget: 256 * 1024 * 1024,
         };
         let mut timeline = TimelineThumbnails { request: Some(request.clone()), ..Default::default() };
@@ -1947,9 +1967,9 @@ mod tests {
                 path: "movie.mp4".into(),
                 spec: ThumbnailSpec::standard(0, 20),
                 directory: "cache".into(),
-                auto_generate: true,
                 decoded_budget: 256 * 1024 * 1024,
             },
+            may_generate: true,
             cancel: Arc::new(AtomicBool::new(false)),
             generating: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(GenerationProgress::new(20)),
@@ -1978,7 +1998,6 @@ mod tests {
             path: "movie.mp4".into(),
             spec: ThumbnailSpec::standard(0, 20),
             directory: "cache".into(),
-            auto_generate: true,
             decoded_budget: 256 * 1024 * 1024,
         };
         let (_tx, result) = std::sync::mpsc::channel();
@@ -1987,6 +2006,7 @@ mod tests {
             control: Arc::new(TaskControl::default()),
             task_id: None,
             request: request.clone(),
+            may_generate: true,
             cancel: Arc::new(AtomicBool::new(false)),
             generating: Arc::new(AtomicBool::new(true)),
             progress: Arc::new(GenerationProgress::new(20)),
@@ -2038,7 +2058,6 @@ mod tests {
             path: "movie.mp4".into(),
             spec: ThumbnailSpec::standard(0, 20),
             directory: "cache".into(),
-            auto_generate: false,
             decoded_budget: 256 * 1024 * 1024,
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2049,6 +2068,7 @@ mod tests {
                 control: Arc::new(TaskControl::default()),
                 task_id: None,
                 request: request.clone(),
+                may_generate: false,
                 cancel: cancel.clone(),
                 generating: Arc::new(AtomicBool::new(true)),
                 progress: Arc::new(GenerationProgress::new(20)),

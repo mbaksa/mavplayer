@@ -1096,6 +1096,59 @@ impl Drop for Player {
 }
 
 #[test]
+#[ignore = "requires MAV_SUBTITLE_SEEK_MEDIA with a cue at 6–9 seconds"]
+fn relative_seek_shows_an_embedded_cue_that_started_before_the_destination() -> anyhow::Result<()> {
+    let path =
+        std::env::var_os("MAV_SUBTITLE_SEEK_MEDIA").ok_or_else(|| anyhow::anyhow!("missing subtitle seek fixture"))?;
+    for precise in [true, false] {
+        let config =
+            EngineConfig { show_subs: true, auto_load_subs: false, hwdec: HwDecode::Off, ..Default::default() };
+        let mut player = Player::new(config, || {});
+        player.load(
+            MediaSource::File(path.clone().into()),
+            LoadOptions { start_paused: true, start_at: Some(18.0), ..Default::default() },
+        );
+        let ctx = player.session.as_ref().unwrap().ctx.clone();
+        let wait_for = |condition: &mut dyn FnMut() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !condition() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            condition()
+        };
+        anyhow::ensure!(
+            wait_for(&mut || {
+                player.has_frame() && !ctx.seeking.load(Ordering::Acquire) && (player.position() - 18.0).abs() < 0.3
+            }),
+            "did not land at 18 seconds"
+        );
+        player.seek(12.0, false, false);
+        anyhow::ensure!(
+            wait_for(&mut || {
+                !ctx.seeking.load(Ordering::Acquire) && (player.position() - 12.0).abs() < 0.3 && ctx.sq.len() == 0
+            }),
+            "did not land at 12 seconds"
+        );
+        // The destination may be a part of the file the viewer has never seen.
+        ctx.subs.clear_embedded();
+        player.seek(-5.0, true, precise);
+        let mut cues = Vec::new();
+        anyhow::ensure!(
+            wait_for(&mut || {
+                if ctx.seeking.load(Ordering::Acquire) || (player.position() - 7.0).abs() >= 0.3 {
+                    return false;
+                }
+                player.subtitles_at(player.position(), &mut cues);
+                !cues.is_empty()
+            }),
+            "no active cue after seeking to {:.3} seconds (precise={precise})",
+            player.position()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_backstep_retry_cannot_replace_a_newer_seek_already_taken_by_the_demuxer() {
     let player = Player::new(EngineConfig::default(), || {});
     player.controls.paused.store(true, Ordering::Release);

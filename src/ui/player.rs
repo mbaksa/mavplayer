@@ -2316,14 +2316,25 @@ impl PlayerView {
             });
         let (changed, retired) =
             self.thumbnails.update(&self.player, &self.settings, fullscreen, playlist_busy, &mut self.background_tasks);
-        let bitrate_request =
-            self.player.with_state(|st| super::bitrate_generation::Request::for_playback(st, &self.settings));
-        if let Some(request) = self.bitrate_generation.update(
-            bitrate_request,
-            &self.settings.thumbnail_cache_dir(),
-            self.bitrate_panel.is_some(),
-            &mut self.background_tasks,
-        ) {
+        let waveform_paused = self.background_tasks.generation_pauses().is_paused(GenerationQueue::Waveforms);
+        let timeline_bitrate =
+            self.settings.timeline_visualization(fullscreen) == crate::settings::TimelineVisualization::Bitrate;
+        let bitrate_updated = self.player.with_state(|st| {
+            let requests =
+                super::bitrate_timeline::TimelineBitrate::generation_requests(st, &self.settings, fullscreen);
+            self.bitrate_generation.update(
+                requests,
+                &self.settings.thumbnail_cache_dir(),
+                self.bitrate_panel.is_some(),
+                |request| {
+                    (!timeline_bitrate || self.thumbnails.bitrate.needs_generation(request))
+                        && (waveform_paused
+                            || !self.thumbnails.waveform.reserves_bitrate(request, st, &self.settings, fullscreen))
+                },
+                &mut self.background_tasks,
+            )
+        });
+        if let Some(request) = bitrate_updated {
             self.thumbnails.bitrate.cache_updated(&request.path, request.stream);
             self.playlist_bitrate.cache_updated(&request.path, request.stream);
             self.thumbnails.refresh_cache_stats();

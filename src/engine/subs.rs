@@ -188,8 +188,16 @@ impl SubStore {
         // Bitmap formats (PGS, DVD, DVB) replace the previous picture.
         if matches!(ev.content, SubContent::Bitmap(_)) {
             for old in g.iter_mut().rev().take(8) {
-                if matches!(old.content, SubContent::Bitmap(_)) && old.end > ev.start && old.start < ev.start {
-                    old.end = ev.start;
+                if matches!(old.content, SubContent::Bitmap(_)) {
+                    if old.start == ev.start {
+                        // The normal seek can deliver a packet already read in the subtitle lead-in.
+                        old.content = ev.content;
+                        old.end = old.end.min(ev.end);
+                        return;
+                    }
+                    if old.end > ev.start && old.start < ev.start {
+                        old.end = ev.start;
+                    }
                 }
             }
         }
