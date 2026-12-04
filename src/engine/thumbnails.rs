@@ -2,10 +2,33 @@
 //! Timestamps use the same media-relative clock as the playback engine.
 
 use super::av::{self, Frame, Packet, ff};
+use super::packet_analysis::{KeyframeSeekHints, cache::load_keyframe_seek_hints};
 use super::{EngineConfig, MediaSource, ScaleQuality};
 use image::RgbaImage;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+// Instrument only explicit benchmark runs; normal builds contain no timers.
+#[cfg(test)]
+pub(crate) mod metrics;
+
+macro_rules! thumb_timed {
+    ($field:ident, $expr:expr) => {{
+        #[cfg(test)]
+        let started = metrics::start();
+        let result = $expr;
+        #[cfg(test)]
+        metrics::record(|m| m.$field += metrics::elapsed_ms(started));
+        result
+    }};
+}
+
+macro_rules! thumb_count {
+    ($field:ident) => {{
+        #[cfg(test)]
+        metrics::record(|m| m.$field += 1);
+    }};
+}
 
 #[derive(Debug)]
 pub struct Thumbnail {
@@ -19,6 +42,60 @@ pub struct ThumbnailSpec {
     pub count: u32,
     pub width: u32,
     pub height: u32,
+    pub frame_sampling: FrameSampling,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredFrameSampling", into = "StoredFrameSampling")]
+pub enum FrameSampling {
+    #[default]
+    Fast,
+    BetweenKeyframes,
+    Auto,
+}
+
+// Keep the previous settings and cache keys byte-compatible for both existing modes.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredFrameSampling {
+    Toggle(bool),
+    Mode(AutomaticSampling),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AutomaticSampling {
+    Auto,
+}
+
+impl From<StoredFrameSampling> for FrameSampling {
+    fn from(value: StoredFrameSampling) -> Self {
+        match value {
+            StoredFrameSampling::Toggle(false) => Self::Fast,
+            StoredFrameSampling::Toggle(true) => Self::BetweenKeyframes,
+            StoredFrameSampling::Mode(AutomaticSampling::Auto) => Self::Auto,
+        }
+    }
+}
+
+impl From<FrameSampling> for StoredFrameSampling {
+    fn from(value: FrameSampling) -> Self {
+        match value {
+            FrameSampling::Fast => Self::Toggle(false),
+            FrameSampling::BetweenKeyframes => Self::Toggle(true),
+            FrameSampling::Auto => Self::Mode(AutomaticSampling::Auto),
+        }
+    }
+}
+
+impl FrameSampling {
+    pub(crate) fn is_fast(&self) -> bool {
+        *self == Self::Fast
+    }
+
+    fn should_retry(self, requested: u32, extracted: usize) -> bool {
+        self == Self::Auto && extracted * 2 < requested as usize
+    }
 }
 
 pub const MAX_THUMBNAILS: u32 = 960;
@@ -56,11 +133,17 @@ pub struct GenerationProgress {
     total: AtomicU32,
     done: AtomicU32,
     extracted: AtomicU32,
+    auto_pass: AtomicU32,
 }
 
 impl GenerationProgress {
     pub fn new(count: u32) -> Self {
-        Self { total: AtomicU32::new(count), done: AtomicU32::new(0), extracted: AtomicU32::new(0) }
+        Self {
+            total: AtomicU32::new(count),
+            done: AtomicU32::new(0),
+            extracted: AtomicU32::new(0),
+            auto_pass: AtomicU32::new(0),
+        }
     }
 
     pub(crate) fn set_total(&self, count: u32) {
@@ -70,7 +153,28 @@ impl GenerationProgress {
     pub fn snapshot(&self) -> (u32, u32, u32) {
         let total = self.total.load(Ordering::Relaxed).max(1);
         let done = self.done.load(Ordering::Relaxed).min(total);
-        (total, (done * 100 / total).min(99), self.extracted.load(Ordering::Relaxed))
+        let percent = done * 100 / total;
+        let percent = match self.auto_pass.load(Ordering::Relaxed) {
+            1 => percent / 2,
+            2 => 50 + percent / 2,
+            _ => percent,
+        };
+        (total, percent.min(99), self.extracted.load(Ordering::Relaxed))
+    }
+
+    fn start_sampling(&self, mode: FrameSampling) {
+        self.done.store(0, Ordering::Relaxed);
+        self.auto_pass.store(u32::from(mode == FrameSampling::Auto), Ordering::Relaxed);
+    }
+
+    fn start_retry(&self) {
+        self.auto_pass.store(2, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+    }
+
+    fn finish_sampling(&self) {
+        self.done.store(self.total.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.auto_pass.store(0, Ordering::Relaxed);
     }
 }
 
@@ -137,6 +241,8 @@ impl ThumbnailResolution {
 pub struct ThumbnailPolicy {
     pub frequency: ThumbnailFrequency,
     pub resolution: ThumbnailResolution,
+    #[serde(default, rename = "include_non_keyframes", skip_serializing_if = "FrameSampling::is_fast")]
+    pub frame_sampling: FrameSampling,
 }
 
 impl ThumbnailPolicy {
@@ -145,7 +251,13 @@ impl ThumbnailPolicy {
     pub fn spec(self, stream: usize, duration: f64) -> anyhow::Result<ThumbnailSpec> {
         anyhow::ensure!(duration.is_finite() && duration > 0.0, "invalid thumbnail duration");
         let (width, height) = self.resolution.dimensions();
-        let spec = ThumbnailSpec { stream, count: self.frequency.count(duration), width, height };
+        let spec = ThumbnailSpec {
+            stream,
+            count: self.frequency.count(duration),
+            width,
+            height,
+            frame_sampling: self.frame_sampling,
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -158,7 +270,7 @@ pub fn sample_count(duration: f64) -> u32 {
 impl ThumbnailSpec {
     pub fn standard(stream: usize, count: u32) -> Self {
         let (width, height) = ThumbnailResolution::default().dimensions();
-        Self { stream, count, width, height }
+        Self { stream, count, width, height, frame_sampling: FrameSampling::Fast }
     }
 
     /// Whether this generated recipe can satisfy a preview request for the
@@ -169,6 +281,7 @@ impl ThumbnailSpec {
         self.validate().is_ok()
             && requested.validate().is_ok()
             && self.stream == requested.stream
+            && self.frame_sampling == requested.frame_sampling
             && (self.count == 1) == (requested.count == 1)
             && self.count >= requested.count
             && self.width >= requested.width
@@ -194,6 +307,13 @@ fn cancelled(stop: &AtomicBool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn cached_seek_hints(path: &Path, spec: ThumbnailSpec, directory: &Path) -> Option<KeyframeSeekHints> {
+    if spec.frame_sampling != FrameSampling::BetweenKeyframes {
+        return None;
+    }
+    load_keyframe_seek_hints(path, spec.stream, directory)
+}
+
 /// Deliver each distinct frame immediately. Chapter samples may arrive out of
 /// timestamp order; consumers that need sorted records must sort their output.
 /// A consumer error stops extraction and is returned to the worker.
@@ -201,17 +321,18 @@ fn generate_each(
     path: &Path,
     cfg: &EngineConfig,
     spec: ThumbnailSpec,
+    seek_hints: Option<&KeyframeSeekHints>,
     stop: &AtomicBool,
     progress: &GenerationProgress,
     mut publish: impl FnMut(Thumbnail) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    generate_each_impl(path, cfg, spec, false, None, stop, progress, |_, sample| publish(sample)).map(|_| ())
+) -> anyhow::Result<usize> {
+    let result =
+        generate_each_impl(path, cfg, spec, false, None, seek_hints, stop, progress, |_, sample| publish(sample))?;
+    Ok(result.regular_samples)
 }
 
-/// Stream source-resolution analysis frames without writing a thumbnail cache.
-/// Sampling uses uniform media-time targets, not the thumbnail resolution policy.
-/// Consumers must process and release each frame before the next callback.
-#[allow(dead_code)] // Wired into the barcode worker in the next integration step.
+/// Stream distinct source-resolution frames for uniform media-time targets.
+#[allow(dead_code)]
 pub(crate) fn generate_source_samples(
     path: &Path,
     cfg: &EngineConfig,
@@ -222,10 +343,24 @@ pub(crate) fn generate_source_samples(
     mut publish: impl FnMut(Thumbnail) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!((2..=MAX_THUMBNAILS).contains(&count), "invalid source sample count");
-    generate_each_impl(path, cfg, ThumbnailSpec::standard(stream, count), true, None, stop, progress, |_, sample| {
-        publish(sample)
-    })
-    .map(|_| ())
+    let result = generate_each_impl(
+        path,
+        cfg,
+        ThumbnailSpec::standard(stream, count),
+        true,
+        None,
+        None,
+        stop,
+        progress,
+        |_, sample| publish(sample),
+    )?;
+    anyhow::ensure!(result.regular_samples > 0, "no thumbnails decoded");
+    Ok(())
+}
+
+struct Extraction {
+    duration: f64,
+    regular_samples: usize,
 }
 
 /// Decode a sorted union of normalized sample positions with one decoder.
@@ -234,8 +369,9 @@ pub(crate) fn generate_source_samples(
 pub(crate) fn generate_source_targets(
     path: &Path,
     cfg: &EngineConfig,
-    stream: usize,
+    spec: ThumbnailSpec,
     targets: &[f64],
+    seek_hints: Option<&KeyframeSeekHints>,
     stop: &AtomicBool,
     progress: &GenerationProgress,
     publish: impl FnMut(usize, Thumbnail) -> anyhow::Result<()>,
@@ -245,7 +381,8 @@ pub(crate) fn generate_source_targets(
         targets.iter().all(|&t| t.is_finite() && t > 0.0 && t < 1.0) && targets.windows(2).all(|w| w[0] < w[1]),
         "invalid source target order"
     );
-    generate_each_impl(path, cfg, ThumbnailSpec::standard(stream, 960), true, Some(targets), stop, progress, publish)
+    let result = generate_each_impl(path, cfg, spec, true, Some(targets), seek_hints, stop, progress, publish)?;
+    Ok(result.duration)
 }
 
 fn generate_each_impl(
@@ -254,10 +391,13 @@ fn generate_each_impl(
     spec: ThumbnailSpec,
     source_resolution: bool,
     source_targets: Option<&[f64]>,
+    seek_hints: Option<&KeyframeSeekHints>,
     stop: &AtomicBool,
     progress: &GenerationProgress,
     mut publish: impl FnMut(usize, Thumbnail) -> anyhow::Result<()>,
-) -> anyhow::Result<f64> {
+) -> anyhow::Result<Extraction> {
+    #[cfg(test)]
+    let setup_started = metrics::start();
     spec.validate()?;
     cancelled(stop)?;
     let source = MediaSource::File(path.to_path_buf());
@@ -282,6 +422,8 @@ fn generate_each_impl(
     let mut packet = Packet::new();
     let mut frame = Frame::new();
     let mut times: Vec<f64> = Vec::new();
+    let mut regular_samples = 0;
+    progress.extracted.store(0, Ordering::Relaxed);
     unsafe {
         // HEVC random access can emit decoder diagnostics even when a usable
         // preview is produced. Keep them at info level in this decoder only.
@@ -322,12 +464,18 @@ fn generate_each_impl(
         // The last frame decoded for a precise target (stream time base), while
         // the decoder can carry on from there.
         let mut position: Option<i64> = None;
+        #[cfg(test)]
+        metrics::record(|m| {
+            m.setup_ms += metrics::elapsed_ms(setup_started);
+            m.targets += u64::from(total);
+        });
         for (index, (target, chapter)) in targets.into_iter().enumerate() {
             progress.done.store(index as u32, Ordering::Relaxed);
             cancelled(stop)?;
             if let Some((start, end)) = chapter
                 && times.iter().any(|&time| time >= start && time < end)
             {
+                thumb_count!(chapter_skips);
                 continue;
             }
             let ts = ((target + info.start_time) / tb).round() as i64;
@@ -335,80 +483,125 @@ fn generate_each_impl(
             // it, unless that keyframe is close anyway: decoding forward from it
             // costs up to a whole GOP of frames for every thumbnail.
             let tolerance = (info.duration / f64::from(spec.count) * 0.25).min(1.0);
-            let precise = source_resolution
+            let precise = spec.frame_sampling == FrameSampling::BetweenKeyframes
+                || source_resolution
                 || chapter.is_some()
                 || (info.duration <= 60.0
-                    && keyframe_before(stream, ts).is_none_or(|k| ts - k > (tolerance / tb) as i64));
+                    && keyframe_before(stream, ts).is_none_or(|k| ts.saturating_sub(k) > (tolerance / tb) as i64));
             // On the way to a precise target, frames nothing refers to need not be
             // decoded (the target may then be the next reference frame).
-            (*codec.ctx.0).skip_frame =
-                if precise { ff::AVDiscard::AVDISCARD_NONREF } else { ff::AVDiscard::AVDISCARD_NONKEY };
+            (*codec.ctx.0).skip_frame = if spec.frame_sampling == FrameSampling::BetweenKeyframes {
+                ff::AVDiscard::AVDISCARD_DEFAULT
+            } else if precise {
+                ff::AVDiscard::AVDISCARD_NONREF
+            } else {
+                ff::AVDiscard::AVDISCARD_NONKEY
+            };
             // A seek would land on a keyframe the decoder has already passed: carry
             // on decoding instead (a long GOP would otherwise be decoded again
             // from its start for every target in it).
-            let carry_on =
-                precise && position.is_some_and(|p| p < ts && keyframe_before(stream, ts).is_some_and(|k| k <= p));
-            if !carry_on {
-                position = None;
-                if ff::av_seek_frame(ic.0, spec.stream as i32, ts, ff::AVSEEK_FLAG_BACKWARD) < 0 {
-                    continue;
-                }
-                ff::avcodec_flush_buffers(codec.ctx.0);
-                packet.unref();
+            let earlier_seek = if spec.frame_sampling == FrameSampling::BetweenKeyframes && chapter.is_none() {
+                seek_hints.and_then(|hints| hints.earlier_seek_ticks(ts, [si.time_base.num, si.time_base.den]))
+            } else {
+                None
+            };
+            let carry_on = precise
+                && position.is_some_and(|p| {
+                    p < ts && earlier_seek.or_else(|| keyframe_before(stream, ts)).is_some_and(|key| key <= p)
+                });
+            if precise {
+                thumb_count!(precise_targets);
             }
-            frame.unref();
-            // Bound the work on malformed files or unusual GOP structures.
-            let mut draining = false;
-            for _ in 0..4096 {
-                cancelled(stop)?;
-                let r = ff::avcodec_receive_frame(codec.ctx.0, frame.0);
-                if r >= 0 {
-                    let pts = frame.raw().best_effort_timestamp;
-                    position = (precise && pts != av::NOPTS).then_some(pts);
-                    let time = av::ts_to_secs(pts, si.time_base) - info.start_time;
-                    if time.is_finite() && time >= -0.1 && time <= info.duration + 0.1 {
-                        let time = time.clamp(0.0, info.duration);
-                        let acceptable = if let Some((start, end)) = chapter {
-                            time >= start && time < end
-                        } else {
-                            !precise || time >= target
-                        };
-                        if !acceptable {
-                            frame.unref();
-                            if chapter.is_some_and(|(_, end)| time >= end) {
-                                break;
-                            }
-                            continue;
-                        }
-                        if (source_targets.is_some()
-                            || !times.iter().any(|&previous| (previous - time).abs() < 0.000_001))
-                            && let Some(image) = convert(&mut converter, &frame, &si, spec, source_resolution)
-                        {
-                            cancelled(stop)?;
-                            publish(index, Thumbnail { time, image })?;
-                            times.push(time);
-                            progress.extracted.store(times.len() as u32, Ordering::Relaxed);
-                        }
-                        break;
-                    }
-                    frame.unref();
-                    continue;
-                }
-                if r != av::EAGAIN || draining {
-                    break;
-                }
-                packet.unref();
-                let r = ff::av_read_frame(ic.0, packet.0);
-                if r < 0 {
-                    draining = true;
+            let initial_seek = (!carry_on).then_some(earlier_seek.unwrap_or(ts));
+            let fallback = earlier_seek.map(|_| Some(ts));
+            'attempts: for seek in std::iter::once(initial_seek).chain(fallback) {
+                if let Some(seek) = seek {
                     position = None;
-                    if ff::avcodec_send_packet(codec.ctx.0, std::ptr::null()) < 0 {
+                    thumb_count!(seek_calls);
+                    if seek < ts {
+                        thumb_count!(keyframe_preroll_seeks);
+                    }
+                    if thumb_timed!(
+                        seek_ms,
+                        ff::av_seek_frame(ic.0, spec.stream as i32, seek, ff::AVSEEK_FLAG_BACKWARD)
+                    ) < 0
+                    {
+                        thumb_count!(seek_failures);
+                        continue;
+                    }
+                    thumb_timed!(flush_ms, ff::avcodec_flush_buffers(codec.ctx.0));
+                    packet.unref();
+                } else {
+                    thumb_count!(carry_on_targets);
+                }
+                frame.unref();
+                // Bound the work on malformed files or unusual GOP structures.
+                let mut draining = false;
+                for _ in 0..4096 {
+                    cancelled(stop)?;
+                    thumb_count!(receive_calls);
+                    let r = thumb_timed!(receive_ms, ff::avcodec_receive_frame(codec.ctx.0, frame.0));
+                    if r >= 0 {
+                        thumb_count!(received_frames);
+                        let pts = frame.raw().best_effort_timestamp;
+                        position = (precise && pts != av::NOPTS).then_some(pts);
+                        let time = av::ts_to_secs(pts, si.time_base) - info.start_time;
+                        if time.is_finite() && time >= -0.1 && time <= info.duration + 0.1 {
+                            let time = time.clamp(0.0, info.duration);
+                            let acceptable = if let Some((start, end)) = chapter {
+                                time >= start && time < end
+                            } else {
+                                !precise || time >= target
+                            };
+                            if !acceptable {
+                                thumb_count!(rejected_frames);
+                                frame.unref();
+                                if chapter.is_some_and(|(_, end)| time >= end) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if source_targets.is_none()
+                                && times.iter().any(|&previous| (previous - time).abs() < 0.000_001)
+                            {
+                                thumb_count!(duplicate_frames);
+                            } else if let Some(image) =
+                                thumb_timed!(convert_ms, convert(&mut converter, &frame, &si, spec, source_resolution))
+                            {
+                                cancelled(stop)?;
+                                thumb_timed!(publish_ms, publish(index, Thumbnail { time, image }))?;
+                                thumb_count!(published_frames);
+                                times.push(time);
+                                regular_samples += usize::from(chapter.is_none());
+                                progress.extracted.store(times.len() as u32, Ordering::Relaxed);
+                            } else {
+                                thumb_count!(conversion_failures);
+                            }
+                            break 'attempts;
+                        }
+                        thumb_count!(rejected_frames);
+                        frame.unref();
+                        continue;
+                    }
+                    if r != av::EAGAIN || draining {
                         break;
                     }
-                } else if packet.stream_index() == spec.stream as i32 {
-                    // receive_frame returned EAGAIN, so the decoder can accept input.
-                    if ff::avcodec_send_packet(codec.ctx.0, packet.0) < 0 {
-                        break;
+                    packet.unref();
+                    thumb_count!(read_calls);
+                    let r = thumb_timed!(read_ms, ff::av_read_frame(ic.0, packet.0));
+                    if r < 0 {
+                        draining = true;
+                        position = None;
+                        thumb_count!(send_calls);
+                        if thumb_timed!(send_ms, ff::avcodec_send_packet(codec.ctx.0, std::ptr::null())) < 0 {
+                            break;
+                        }
+                    } else if packet.stream_index() == spec.stream as i32 {
+                        // receive_frame returned EAGAIN, so the decoder can accept input.
+                        thumb_count!(send_calls);
+                        if thumb_timed!(send_ms, ff::avcodec_send_packet(codec.ctx.0, packet.0)) < 0 {
+                            break;
+                        }
                     }
                 }
             }
@@ -416,8 +609,7 @@ fn generate_each_impl(
         progress.done.store(total, Ordering::Relaxed);
     }
     cancelled(stop)?;
-    anyhow::ensure!(!times.is_empty(), "no thumbnails decoded");
-    Ok(info.duration)
+    Ok(Extraction { duration: info.duration, regular_samples })
 }
 
 /// Where the keyframe a backward seek to `ts` lands on is, going by the
@@ -532,7 +724,11 @@ mod tests {
         for frequency in [F::Low, F::Standard, F::High, F::VeryHigh, F::Ultra] {
             for resolution in [R::Low, R::Standard, R::High, R::VeryHigh, R::Ultra] {
                 for duration in [30.0, 60.01, 600.01, 3600.01] {
-                    assert!(ThumbnailPolicy { frequency, resolution }.spec(0, duration).is_ok());
+                    assert!(
+                        ThumbnailPolicy { frequency, resolution, ..ThumbnailPolicy::default() }
+                            .spec(0, duration)
+                            .is_ok()
+                    );
                 }
             }
         }
@@ -553,10 +749,14 @@ mod tests {
         for duration in [30.0, 60.01, 600.01, 3600.01] {
             for (fi, frequency) in frequencies.into_iter().enumerate() {
                 for (ri, resolution) in resolutions.into_iter().enumerate() {
-                    let candidate = ThumbnailPolicy { frequency, resolution }.spec(2, duration).unwrap();
+                    let candidate = ThumbnailPolicy { frequency, resolution, ..ThumbnailPolicy::default() }
+                        .spec(2, duration)
+                        .unwrap();
                     for (fj, frequency) in frequencies.into_iter().enumerate() {
                         for (rj, resolution) in resolutions.into_iter().enumerate() {
-                            let requested = ThumbnailPolicy { frequency, resolution }.spec(2, duration).unwrap();
+                            let requested = ThumbnailPolicy { frequency, resolution, ..ThumbnailPolicy::default() }
+                                .spec(2, duration)
+                                .unwrap();
                             assert_eq!(candidate.satisfies(requested), fi >= fj && ri >= rj);
                         }
                     }
@@ -589,7 +789,11 @@ mod tests {
 
     #[test]
     fn thumbnail_policy_serialization_round_trip() {
-        let policy = ThumbnailPolicy { frequency: ThumbnailFrequency::VeryHigh, resolution: ThumbnailResolution::High };
+        let policy = ThumbnailPolicy {
+            frequency: ThumbnailFrequency::VeryHigh,
+            resolution: ThumbnailResolution::High,
+            ..ThumbnailPolicy::default()
+        };
         let json = serde_json::to_string(&policy).unwrap();
         assert_eq!(serde_json::from_str::<ThumbnailPolicy>(&json).unwrap(), policy);
     }
@@ -622,3 +826,12 @@ pub mod barcode_cache;
 pub mod cache;
 
 pub(crate) mod source_barcode;
+#[test]
+fn auto_sampling_retries_only_below_half_of_the_requested_samples() {
+    assert!(FrameSampling::Auto.should_retry(240, 119));
+    assert!(!FrameSampling::Auto.should_retry(240, 120));
+    assert!(FrameSampling::Auto.should_retry(5, 2));
+    assert!(!FrameSampling::Auto.should_retry(5, 3));
+    assert!(!FrameSampling::Fast.should_retry(240, 0));
+    assert!(!FrameSampling::BetweenKeyframes.should_retry(240, 0));
+}

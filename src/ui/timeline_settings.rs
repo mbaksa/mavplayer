@@ -6,13 +6,13 @@ use super::player::PlayerView;
 use super::theme::Theme;
 use super::widgets::{icon, scrollbar, tooltip};
 use crate::icons::Icon;
-use crate::settings::TimelineVisualization as V;
+use crate::settings::{TimelineBitrateStyle, TimelineVisualization as V};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Div, ElementId, MouseButton, SharedString, Stateful, Window, anchored,
     canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-pub(super) const MAIN: [V; 4] = [V::None, V::Filmstrip, V::Waveform, V::FilmstripWaveform];
+pub(super) const MAIN: [V; 5] = [V::None, V::Filmstrip, V::Waveform, V::FilmstripWaveform, V::Bitrate];
 pub(super) const BARCODES: [V; 8] = crate::settings::BarcodeImportRules::MODES;
 
 fn label(mode: V) -> &'static str {
@@ -31,6 +31,7 @@ fn description(mode: V) -> &'static str {
         V::Filmstrip => "Show sampled video frames along the timeline.",
         V::Waveform => "Show the minimum and maximum audio amplitudes over time.",
         V::FilmstripWaveform => "Combine sampled video frames with the audio waveform.",
+        V::Bitrate => "Show cached bitrate for the playing stream. Use Bitrate Analysis to prepare it.",
         V::BarcodeAverage => "Show the average RGB color of each sampled frame.",
         V::BarcodeCompressed => "Compress each sampled frame horizontally while preserving its vertical composition.",
         V::DominantColors => "Show the most prominent groups of colors in each sampled frame.",
@@ -44,7 +45,7 @@ fn description(mode: V) -> &'static str {
 
 // Illustrative swatches, not another analysis of the current media. They use
 // no decoded images, persistent textures or background work.
-fn swatch(mode: V, t: Theme) -> AnyElement {
+fn swatch(mode: V, bitrate_style: TimelineBitrateStyle, barcode_bars: bool, t: Theme) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -84,6 +85,28 @@ fn swatch(mode: V, t: Theme) -> AnyElement {
                     }
                 }
                 V::Waveform => {}
+                V::Bitrate => {
+                    for i in 0..36 {
+                        let gray = 0x18 + (i * 17 + i / 5 * 31) % 0xc9;
+                        let pitch = w / 36.;
+                        if bitrate_style == TimelineBitrateStyle::Bars {
+                            let bar = h * gray as f32 / 224.;
+                            rect(pitch * i as f32, h - bar, (pitch - 1.).max(pitch * 0.5), bar, t.accent);
+                        } else {
+                            rect(pitch * i as f32, 0., pitch, h, rgb(gray * 0x010101).into());
+                        }
+                    }
+                }
+                mode if barcode_bars && mode.is_single_row_barcode() => {
+                    rect(0., 0., w, h, t.surface);
+                    let pitch = w / 20.;
+                    for i in 0..20 {
+                        let level = (i * 17 + i / 5 * 31) % 38 + 4;
+                        let bar = h * level as f32 / 42.;
+                        let color = if mode == V::BarcodeAverage { rgb(colors[i / 4]).into() } else { t.accent };
+                        rect(pitch * i as f32, h - bar, (pitch - 1.).max(pitch * 0.5), bar, color);
+                    }
+                }
                 _ => {
                     for i in 0..36 {
                         let x = w * i as f32 / 36.;
@@ -240,7 +263,7 @@ impl PlayerView {
                         .border_1()
                         .border_color(if selected { t.accent } else { t.border })
                         .bg(if selected { t.accent_soft } else { t.surface_alt })
-                        .child(swatch(mode, t))
+                        .child(swatch(mode, s.timeline_bitrate_style, s.timeline_barcode_bars, t))
                         .child(div().text_size(px(11.)).truncate().child(label(mode)))
                         .tooltip(tooltip(description(mode), t))
                         .when(!enabled, |d| d.opacity(0.45))
@@ -255,6 +278,48 @@ impl PlayerView {
             list = list.child(line);
         }
         list
+    }
+
+    pub(super) fn timeline_barcode_controls(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .child(heading("VIDEO BARCODES", self.theme))
+            .child(self.timeline_panel_toggle(
+                "timeline-barcode-bars",
+                "Use bars for single-row barcodes",
+                self.settings.timeline_barcode_bars,
+                true,
+                "Scale bar heights to the highest value in the clip. Average color bars keep their color and use brightness for height.",
+                |_, _, window, cx| window.dispatch_action(Box::new(super::actions::ToggleTimelineBarcodeBars), cx),
+                cx,
+            ))
+    }
+
+    pub(super) fn timeline_bitrate_controls(&self, cx: &mut Context<Self>) -> Div {
+        use super::actions::{ToggleTimelineBitrateAudio, ToggleTimelineBitrateStyle};
+        div()
+            .flex()
+            .flex_col()
+            .child(heading("BITRATE", self.theme))
+            .child(self.timeline_panel_toggle(
+                "timeline-bitrate-bars",
+                "Use bitrate bars",
+                self.settings.timeline_bitrate_style == TimelineBitrateStyle::Bars,
+                true,
+                "Switch between bars and the grayscale barcode.",
+                |_, _, window, cx| window.dispatch_action(Box::new(ToggleTimelineBitrateStyle), cx),
+                cx,
+            ))
+            .child(self.timeline_panel_toggle(
+                "timeline-bitrate-audio",
+                "Overlay audio bitrate",
+                self.settings.timeline_bitrate_audio_overlay,
+                true,
+                "Show audio as dashes scaled to the audio stream's own peak.",
+                |_, _, window, cx| window.dispatch_action(Box::new(ToggleTimelineBitrateAudio), cx),
+                cx,
+            ))
     }
 
     fn timeline_preview_size_controls(&self, fs: bool, cx: &mut Context<Self>) -> Div {
@@ -394,8 +459,18 @@ impl PlayerView {
         }
         body = body
             .child(self.timeline_cards(&MAIN, fs, cx))
-            .child(heading("VIDEO BARCODES", t))
+            .child(self.timeline_bitrate_controls(cx))
+            .child(self.timeline_barcode_controls(cx))
             .child(self.timeline_cards(&BARCODES, fs, cx))
+            .child(self.timeline_panel_button(
+                "timeline-barcode-statistics",
+                "Barcode Statistics…",
+                false,
+                BARCODES.contains(&s.timeline_visualization(fs)),
+                "View the sample count and statistics for the selected video barcode.",
+                |_, _, window, cx| window.dispatch_action(Box::new(super::actions::ShowBarcodeStatistics), cx),
+                cx,
+            ))
             .child(heading("APPEARANCE", t));
         let slider_label = |text: &'static str, value: String| {
             div().flex().justify_between().text_size(px(12.)).child(text).child(value)
@@ -554,6 +629,15 @@ impl PlayerView {
         let video = self.player.with_state(|st| self.thumbnails.can_regenerate(st, s));
         let audio = self.player.with_state(|st| self.thumbnails.waveform.can_regenerate(st, s));
         body = body
+            .child(self.timeline_panel_toggle(
+                "timeline-generate-bitrate",
+                "Analyze video bitrate on playback",
+                s.bitrate_auto_playback,
+                true,
+                "Read the selected video stream in the background when its bitrate analysis is missing.",
+                |_, _, window, cx| window.dispatch_action(Box::new(super::actions::ToggleAutomaticVideoBitrate), cx),
+                cx,
+            ))
             .child(self.timeline_panel_button(
                 "timeline-regenerate-video",
                 "Regenerate filmstrip thumbnails",
@@ -577,15 +661,11 @@ impl PlayerView {
             ))
             .child(self.timeline_panel_button(
                 "timeline-regenerate-all",
-                "Regenerate all visualizations",
+                "Regenerate visualizations…",
                 false,
-                video && audio,
-                "Rebuild the filmstrip thumbnails and the audio waveform.",
-                |this, _, _, cx| {
-                    this.regenerate_thumbnails(cx);
-                    this.regenerate_current_waveform(cx);
-                    cx.notify();
-                },
+                self.playback_visualization_source().is_some(),
+                "Choose which visualizations to rebuild for the current file.",
+                |this, _, window, cx| this.open_playback_visualization_selection(window, cx),
                 cx,
             ));
         let title = div()

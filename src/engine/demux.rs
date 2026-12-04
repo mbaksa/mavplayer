@@ -3,6 +3,7 @@
 
 use super::av::{self, Dict, FormatCtx, Packet, ff};
 use super::decoder::{Decoder, open_codec};
+use super::packet_analysis::{KeyframeSeekHints, cache::KeyframeHintSource};
 use super::types::*;
 use super::{LoadOptions, SessionCtx, audio, present, subs, video};
 use std::os::raw::{c_int, c_void};
@@ -39,6 +40,19 @@ impl Component {
 }
 
 pub fn open_input(source: &MediaSource, cfg: &EngineConfig, ctx: Option<&SessionCtx>) -> anyhow::Result<FormatCtx> {
+    open_input_impl(source, cfg, ctx, false)
+}
+
+pub(super) fn open_packet_input(path: &std::path::Path) -> anyhow::Result<FormatCtx> {
+    open_input_impl(&MediaSource::File(path.into()), &EngineConfig::default(), None, true)
+}
+
+fn open_input_impl(
+    source: &MediaSource,
+    cfg: &EngineConfig,
+    ctx: Option<&SessionCtx>,
+    file_protocol_only: bool,
+) -> anyhow::Result<FormatCtx> {
     unsafe {
         let mut cd_toc = None;
         let mut ic = match source {
@@ -57,6 +71,9 @@ pub fn open_input(source: &MediaSource, cfg: &EngineConfig, ctx: Option<&Session
             (*ic).interrupt_callback.opaque = ctx as *const SessionCtx as *mut c_void;
         }
         let mut opts = Dict::new();
+        if file_protocol_only {
+            opts.set("protocol_whitelist", "file");
+        }
         let mut fmt: *const ff::AVInputFormat = ptr::null();
         let url = match source {
             MediaSource::File(p) => file_url(p),
@@ -428,6 +445,10 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
         let path = path.clone();
         return super::nav::run(ctx, source, path, &opts);
     }
+    let keyframe_source = match &source {
+        MediaSource::File(path) if cfg.keyframe_cache_dir.is_some() => KeyframeHintSource::read(path),
+        _ => None,
+    };
     let ic = match open_input(&source, &cfg, Some(&ctx)) {
         Ok(ic) => ic,
         Err(e) => {
@@ -519,13 +540,22 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
     }
 
     if let Some(t) = opts.start_at.filter(|t| *t > 0.5) {
-        ctx.request_seek(super::SeekRequest { target: t, relative: false, precise: true, direction: 0, origin: 0.0 });
+        ctx.request_seek(super::SeekRequest {
+            target: t,
+            relative: false,
+            precise: true,
+            direction: 0,
+            origin: 0.0,
+            backstep: None,
+        });
     }
 
     let mut pkt = Packet::new();
     let mut was_paused = false;
     let mut eof_reported = false;
     let mut last_read_error_logged = false;
+    let mut seek_hints: Option<(usize, std::path::PathBuf, Option<KeyframeSeekHints>)> = None;
+    let cache_directory = || ctx.controls.config.lock().keyframe_cache_dir.clone();
     while ctx.alive() {
         // Pause network streams at the protocol level (e.g. RTSP).
         let paused = ctx.paused();
@@ -594,6 +624,7 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                     precise: true,
                     direction: 0,
                     origin: 0.0,
+                    backstep: None,
                 });
             }
         }
@@ -605,10 +636,11 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
             let start = ctx.start_time.get();
             let dur = ctx.duration.get();
             let mut target = req.target.max(0.0);
-            if dur > 0.0 {
+            if dur > 0.0 && req.backstep.is_none() {
                 target = target.min((dur - 0.05).max(0.0));
             }
-            let ts = ((start + target) * ff::AV_TIME_BASE as f64) as i64;
+            let seek_from = req.backstep.map_or(target, |step| (target - step.rewind).max(0.0));
+            let ts = ((start + seek_from) * ff::AV_TIME_BASE as f64) as i64;
             // Approximate relative seeks choose a keyframe nearest the target,
             // but never on the opposite side of the original playback position.
             // Exact and absolute seeks retain their previous ranges.
@@ -622,7 +654,39 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
             } else {
                 (i64::MIN, i64::MAX)
             };
-            let r = unsafe { ff::avformat_seek_file(ic.0, -1, min_ts, ts, max_ts, 0) };
+            let earlier_seek = if req.precise
+                && info.seekable
+                && !info.is_live
+                && let (Some(source), Some(video)) = (&keyframe_source, &video_c)
+                && !ctx.cover_art.load(Ordering::Acquire)
+                && let Some(directory) = cache_directory()
+            {
+                let stream = video.stream;
+                let time_base = unsafe { (*ic.stream(stream)).time_base };
+                let tick_seconds = av::q2d(time_base);
+                if seek_hints
+                    .as_ref()
+                    .is_none_or(|(old_stream, old_dir, _)| *old_stream != stream || *old_dir != directory)
+                {
+                    let hints = source.load(stream, &directory);
+                    seek_hints = Some((stream, directory, hints));
+                }
+                seek_hints
+                    .as_ref()
+                    .and_then(|(_, _, hints)| hints.as_ref())
+                    .filter(|_| tick_seconds.is_finite() && tick_seconds > 0.0)
+                    .and_then(|hints| {
+                        let ticks = ((start + seek_from) / tick_seconds).round() as i64;
+                        hints.earlier_seek_ticks(ticks, [time_base.num, time_base.den])
+                    })
+                    .map(|anchor| (stream as c_int, anchor))
+            } else {
+                None
+            };
+            let r = earlier_seek
+                .map(|(stream, anchor)| unsafe { ff::av_seek_frame(ic.0, stream, anchor, ff::AVSEEK_FLAG_BACKWARD) })
+                .filter(|&result| result >= 0)
+                .unwrap_or_else(|| unsafe { ff::avformat_seek_file(ic.0, -1, min_ts, ts, max_ts, 0) });
             let r = if r < 0 {
                 // Old demuxers may not support avformat_seek_file. Preserve
                 // direction in the fallback instead of always seeking backward.
@@ -633,6 +697,10 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
             };
             if r < 0 {
                 log::warn!("seek failed: {}", av::err_str(r));
+                let was_backstep = ctx.backstep_target.lock().take().is_some();
+                if req.backstep.is_some() || was_backstep {
+                    ctx.show_one.store(false, Ordering::Release);
+                }
                 ctx.seeking.store(false, Ordering::Release);
             } else {
                 ctx.vq.flush();
@@ -641,6 +709,13 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                 ctx.abuf.flush(ctx.aq.serial());
                 let serial = ctx.vq.serial().max(ctx.aq.serial());
                 *ctx.seek_target.lock() = if req.precise { Some((start + target, serial)) } else { None };
+                *ctx.backstep_target.lock() = req.backstep.map(|step| super::BackstepTarget {
+                    serial: ctx.vq.serial(),
+                    boundary: step.boundary,
+                    rewind: step.rewind,
+                    at_start: seek_from == 0.0,
+                    generation: step.generation,
+                });
                 ctx.vclk.set(start + target, ctx.vq.serial());
                 ctx.eof.store(false, Ordering::Release);
                 eof_reported = false;

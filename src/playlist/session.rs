@@ -19,6 +19,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CollectionListItem {
+    pub id: CollectionId,
+    pub name: String,
+    pub is_default: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Snapshot {
     pub sources: Vec<MediaSource>,
@@ -3409,16 +3416,19 @@ impl Library {
         Ok(next)
     }
 
-    /// Administrative entry points also used by the collection UI.
-    pub fn list_collections(config: &Path) -> io::Result<String> {
+    /// Ordered collection index entries for administrative clients.
+    pub fn list_collections(config: &Path) -> io::Result<Vec<CollectionListItem>> {
         let (paths, index, _index_lock) = Self::open_index(config, false)?;
-        let mut lines = Vec::new();
+        let mut collections = Vec::with_capacity(index.collection_order.len());
         for id in index.collection_order {
             let collection = Self::read_collection(&paths, id)?;
-            let suffix = if index.default_collection == Some(id) { " (default)" } else { "" };
-            lines.push(format!("{id}  {}{suffix}", collection.name));
+            collections.push(CollectionListItem {
+                id,
+                name: collection.name,
+                is_default: index.default_collection == Some(id),
+            });
         }
-        Ok(lines.join("\n"))
+        Ok(collections)
     }
 
     fn read_collection(paths: &CollectionPaths, id: CollectionId) -> io::Result<CollectionManifest> {
@@ -11571,7 +11581,12 @@ mod tests {
         second.capture(b.clone(), true, true);
         first.flush().unwrap();
         second.flush().unwrap();
-        assert!(Library::list_collections(&root).unwrap().contains("Second collection"));
+        assert!(
+            Library::list_collections(&root)
+                .unwrap()
+                .iter()
+                .any(|entry| { entry.id == second_id && entry.name == "Second collection" && !entry.is_default })
+        );
         drop(first);
         drop(second);
         let first = Library::open(&root).unwrap();
@@ -11775,7 +11790,15 @@ mod tests {
         let source = PlaylistId::new();
         let incoming = snapshot("offline-inbox.mp4", 0.0);
         let MediaSource::File(path) = &incoming.sources[0] else { panic!("expected a file") };
-        let selection = Selection { path: path.clone(), stream: 0, count: 20, width: 240, height: 135, target: 5.0 };
+        let selection = Selection {
+            path: path.clone(),
+            stream: 0,
+            count: 20,
+            width: 240,
+            height: 135,
+            frame_sampling: crate::engine::thumbnails::FrameSampling::Fast,
+            target: 5.0,
+        };
         let cache = root.join("cache");
         let mut pack = Pack::open(&cache, source).unwrap();
         pack.append(incoming.ids[0], selection.clone(), 4.0, b"jpeg").unwrap();
@@ -14698,7 +14721,7 @@ mod tests {
     #[test]
     fn move_playlist_between_collections_preserves_ids_and_can_move_back() {
         use crate::engine::thumbnails::{ThumbnailFrequency as F, ThumbnailPolicy, ThumbnailResolution as R};
-        let global = ThumbnailPolicy { frequency: F::Standard, resolution: R::Low };
+        let global = ThumbnailPolicy { frequency: F::Standard, resolution: R::Low, ..ThumbnailPolicy::default() };
         let root = std::env::temp_dir().join(format!("mavplayer-move-playlist-{}", uuid::Uuid::new_v4()));
         let mut source = Library::open(&root).unwrap();
         let source_id = source.collection_id().unwrap();
@@ -14715,7 +14738,10 @@ mod tests {
             .snapshot()
             .thumbnail_quality
             .resolve(source.collection_thumbnail_overrides().unwrap().resolve(global));
-        assert_eq!(source_policy, ThumbnailPolicy { frequency: F::High, resolution: R::Ultra });
+        assert_eq!(
+            source_policy,
+            ThumbnailPolicy { frequency: F::High, resolution: R::Ultra, ..ThumbnailPolicy::default() }
+        );
         let playlist_id = source.slots[source.active].id;
         let target_id = Library::create_collection(&root, "Destination").unwrap();
         let mut target = Library::open_selected(&root, Some(target_id), false).unwrap();
@@ -14749,7 +14775,10 @@ mod tests {
             .snapshot()
             .thumbnail_quality
             .resolve(target.collection_thumbnail_overrides().unwrap().resolve(global));
-        assert_eq!(target_policy, ThumbnailPolicy { frequency: F::Low, resolution: R::Ultra });
+        assert_eq!(
+            target_policy,
+            ThumbnailPolicy { frequency: F::Low, resolution: R::Ultra, ..ThumbnailPolicy::default() }
+        );
         assert_eq!(target.move_playlist_with_result(&mut source, &original).unwrap().after.name, "Transfer");
         assert_eq!(source.slots[1].id, playlist_id);
         assert_eq!(source.slots[1].snapshot(), &original);

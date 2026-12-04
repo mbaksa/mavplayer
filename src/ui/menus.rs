@@ -118,6 +118,7 @@ impl PlayerView {
             v.extend([
                 act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),
                 act("Media Information", ShowMediaInfo).icon(Icon::Info).enabled(playing),
+                act("Bitrate Analysis…", ShowBitrateAnalysis).enabled(playing),
             ]);
             return v;
         }
@@ -135,6 +136,7 @@ impl PlayerView {
             M::Separator,
             act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),
             act("Media Information", ShowMediaInfo).icon(Icon::Info).enabled(playing),
+            act("Bitrate Analysis…", ShowBitrateAnalysis).enabled(playing),
             act("Preferences…", ShowPreferences).icon(Icon::Settings),
         ]);
         if let Some(d) = disc {
@@ -343,6 +345,9 @@ impl PlayerView {
         items.push(
             M::action("Playlist Panel Settings…", |this, w, cx| this.open_playlist_settings(w, cx))
                 .icon(Icon::Settings),
+        );
+        items.push(
+            act("Bitrate while scrubbing", TogglePlaylistScrubBitrate).checked(self.settings.playlist_scrub_bitrate),
         );
         items
     }
@@ -753,7 +758,11 @@ impl PlayerView {
             items.push(M::Separator);
         }
         items.extend(super::timeline_settings::MAIN.into_iter().map(&choice));
-        items.push(M::submenu("Video barcodes", super::timeline_settings::BARCODES.into_iter().map(choice).collect()));
+        let mut barcodes: Vec<_> = super::timeline_settings::BARCODES.into_iter().map(choice).collect();
+        barcodes.push(M::Separator);
+        barcodes
+            .push(act("Use bars for single-row barcodes", ToggleTimelineBarcodeBars).checked(s.timeline_barcode_bars));
+        items.push(M::submenu("Video barcodes", barcodes));
         items.push(M::Separator);
         if fullscreen {
             items.push(
@@ -819,12 +828,25 @@ impl PlayerView {
             M::Separator,
             self.timeline_view_menu(false),
             self.timeline_view_menu(true),
+            M::submenu(
+                "Timeline bitrate",
+                vec![
+                    act("Use bitrate bars", ToggleTimelineBitrateStyle)
+                        .checked(self.settings.timeline_bitrate_style == crate::settings::TimelineBitrateStyle::Bars),
+                    act("Overlay audio bitrate", ToggleTimelineBitrateAudio)
+                        .checked(self.settings.timeline_bitrate_audio_overlay),
+                    act("Analyze video bitrate on playback", ToggleAutomaticVideoBitrate)
+                        .checked(self.settings.bitrate_auto_playback),
+                ],
+            ),
             M::Separator,
             act("Menu Bar", ToggleMenubar).checked(self.settings.show_menubar),
             act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),
             act("Fit Window to Video", FitWindow),
             M::Separator,
             act("Media Information", ShowMediaInfo).icon(Icon::Info),
+            act("Bitrate Analysis…", ShowBitrateAnalysis),
+            act("Barcode Statistics…", ShowBarcodeStatistics),
             act("Preferences…", ShowPreferences).icon(Icon::Settings),
         ]
     }

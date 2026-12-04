@@ -25,6 +25,8 @@ pub enum Dialog {
     Settings(usize),
     Effects(usize),
     MediaInfo,
+    BitrateAnalysis,
+    BarcodeStatistics(crate::settings::TimelineVisualization),
     OpenUrl,
     NamePlaylist(bool),
     RenameInactivePlaylist(playlist::collections::PlaylistId),
@@ -32,7 +34,7 @@ pub enum Dialog {
     PromoteCollection,
     RenameCollection,
     CollectionThumbnailQuality,
-    SelectSourceBarcodes(bool),
+    SelectVisualizations(bool),
     CollectionImportRules(Option<playlist::collections::CollectionId>),
     PlaylistImportRules(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
     PlaylistThumbnailQuality(Option<playlist::collections::CollectionId>, playlist::collections::PlaylistId),
@@ -92,6 +94,9 @@ pub const EQ_PRESETS: &[(&str, [f32; 10])] = &[
 
 impl PlayerView {
     pub fn show_dialog(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog == Some(Dialog::BitrateAnalysis) && d != Dialog::BitrateAnalysis {
+            self.bitrate_panel = None;
+        }
         // Preserve the position when switching Preferences tabs.
         if self.dialog.is_none() {
             self.modal_offset = (0.0, 0.0);
@@ -108,6 +113,10 @@ impl PlayerView {
         self.modal_scroll.set_offset(gpui::Point::default());
         self.options_scroll.set_offset(gpui::Point::default());
         match d {
+            Dialog::BitrateAnalysis => {
+                self.open_bitrate_panel(cx);
+                window.focus(&self.focus);
+            }
             Dialog::Transactions(_) => {
                 self.refresh_transaction_rows();
                 window.focus(&self.focus);
@@ -968,7 +977,8 @@ impl PlayerView {
         }
         let control = cards
             .child(self.timeline_cards(&MAIN, fullscreen, cx))
-            .child(div().text_size(px(11.)).text_color(self.theme.text_dim).child("VIDEO BARCODES"))
+            .child(self.timeline_bitrate_controls(cx))
+            .child(self.timeline_barcode_controls(cx))
             .child(self.timeline_cards(&BARCODES, fullscreen, cx))
             .into_any_element();
         self.aligned_row(
@@ -2675,6 +2685,7 @@ impl PlayerView {
                 TaskKind::Filmstrip => ("Filmstrip", Icon::Filmstrip),
                 TaskKind::Waveform => ("Audio waveform", Icon::Waveform),
                 TaskKind::SourceBarcodes => ("Source barcodes", Icon::Barcode),
+                TaskKind::StreamBitrate => ("Stream bitrate", Icon::Barcode),
             };
             let description = task.info.description.trim();
             let detail = if description.is_empty() || description.eq_ignore_ascii_case(kind) {
@@ -2824,11 +2835,12 @@ impl PlayerView {
                 ""
             }
         );
-        let mut queue_controls = div().flex().items_center().gap_2();
+        let mut queue_controls = div().flex().items_center().flex_wrap().gap_2();
         for (queue, id, label, glyph) in [
             (GenerationQueue::Thumbnails, "background-queue-thumbnails", "Thumbnails", Icon::Filmstrip),
             (GenerationQueue::Waveforms, "background-queue-waveforms", "Waveforms", Icon::Waveform),
             (GenerationQueue::Barcodes, "background-queue-barcodes", "Barcodes", Icon::Barcode),
+            (GenerationQueue::Bitrate, "background-queue-bitrate", "Bitrate", Icon::Barcode),
         ] {
             let paused = pauses.is_paused(queue);
             queue_controls = queue_controls.child(
@@ -2918,6 +2930,7 @@ impl PlayerView {
                             ("Filmstrips".into(), Some(TaskKind::Filmstrip)),
                             ("Audio waveforms".into(), Some(TaskKind::Waveform)),
                             ("Source barcodes".into(), Some(TaskKind::SourceBarcodes)),
+                            ("Stream bitrate".into(), Some(TaskKind::StreamBitrate)),
                         ],
                         self.background_kind_filter,
                         |this, value, cx| {
@@ -3101,47 +3114,93 @@ impl PlayerView {
         self.modal_impl("Transactions", 680., body.into_any_element(), Some(footer), true, cx)
     }
 
-    fn source_barcode_selection_dialog(&self, force: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn visualization_selection_dialog(&self, force: bool, cx: &mut Context<Self>) -> AnyElement {
+        use super::player::VisualizationTarget;
         use crate::settings::BarcodeImportRules;
-        let rules = self.barcode_dialog_rules;
-        let mut body = div()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(if self.barcode_dialog_inactive {
-                "Select barcode types for the selected playlist.".to_owned()
-            } else {
-                format!("Select barcode types for {} playlist items.", self.barcode_dialog_ids.len())
-            })
-            .child(
+        let selection = self.visualization_selection;
+        let options = self.visualization_options();
+        let target = match &self.visualization_target {
+            Some(VisualizationTarget::Playback(source)) => {
+                source.path.file_name().unwrap_or(source.path.as_os_str()).to_string_lossy().into_owned()
+            }
+            Some(VisualizationTarget::PlaylistItems { ids, .. }) => {
+                if ids.len() == 1 {
+                    "1 playlist item".into()
+                } else {
+                    format!("{} playlist items", ids.len())
+                }
+            }
+            Some(VisualizationTarget::InactivePlaylist { .. }) => "Selected playlist".into(),
+            None => String::new(),
+        };
+        let mut body = div().p_4().flex().flex_col().gap_2().child(div().truncate().child(target)).child(
+            div()
+                .flex()
+                .gap_2()
+                .child(self.text_button(
+                    "barcode-select-all",
+                    "Select all",
+                    false,
+                    move |this, _, _, cx| {
+                        this.visualization_selection = options;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(self.text_button(
+                    "barcode-clear-all",
+                    "Clear all",
+                    false,
+                    |this, _, _, cx| {
+                        this.visualization_selection = Default::default();
+                        cx.notify();
+                    },
+                    cx,
+                )),
+        );
+        for (index, (label, enabled, available)) in [
+            ("Filmstrip thumbnails", selection.filmstrip, options.filmstrip),
+            ("Audio waveforms", selection.waveform, options.waveform),
+            ("Stream bitrate", selection.bitrate, options.bitrate),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !available {
+                continue;
+            }
+            body = body.child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_2()
-                    .child(self.text_button(
-                        "barcode-select-all",
-                        "Select all",
-                        false,
-                        |this, _, _, cx| {
-                            for mode in BarcodeImportRules::MODES {
-                                this.barcode_dialog_rules.set_enabled(mode, true);
-                            }
+                    .child(self.trash_checkbox(
+                        format!("visualization-select-{index}").into(),
+                        usize::from(enabled),
+                        1,
+                        label,
+                        move |this, _, _, cx| {
+                            let selection = &mut this.visualization_selection;
+                            let enabled = match index {
+                                0 => &mut selection.filmstrip,
+                                1 => &mut selection.waveform,
+                                _ => &mut selection.bitrate,
+                            };
+                            *enabled = !*enabled;
                             cx.notify();
                         },
                         cx,
                     ))
-                    .child(self.text_button(
-                        "barcode-clear-all",
-                        "Clear all",
-                        false,
-                        |this, _, _, cx| {
-                            this.barcode_dialog_rules = Default::default();
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    .child(label),
             );
+        }
+        if options.barcodes.enabled_modes().next().is_some() {
+            body = body.child(self.section("Source barcodes"));
+        }
         for (index, mode) in BarcodeImportRules::MODES.into_iter().enumerate() {
+            if !options.barcodes.enabled(mode) {
+                continue;
+            }
             body = body.child(
                 div()
                     .flex()
@@ -3149,12 +3208,12 @@ impl PlayerView {
                     .gap_2()
                     .child(self.trash_checkbox(
                         format!("barcode-select-{index}").into(),
-                        usize::from(rules.enabled(mode)),
+                        usize::from(selection.barcodes.enabled(mode)),
                         1,
                         mode.label(),
                         move |this, _, _, cx| {
-                            let enabled = this.barcode_dialog_rules.enabled(mode);
-                            this.barcode_dialog_rules.set_enabled(mode, !enabled);
+                            let rules = &mut this.visualization_selection.barcodes;
+                            rules.set_enabled(mode, !rules.enabled(mode));
                             cx.notify();
                         },
                         cx,
@@ -3169,43 +3228,17 @@ impl PlayerView {
             |this, _, w, cx| this.close_dialog(w, cx),
             cx,
         ));
-        if rules.enabled_modes().next().is_some()
-            && (self.barcode_dialog_inactive || !self.barcode_dialog_ids.is_empty())
-        {
+        if selection.any() && self.visualization_target.is_some() {
             footer = footer.child(self.text_button(
                 "barcode-select-submit",
                 if force { "Regenerate" } else { "Generate missing" },
                 true,
-                move |this, _, w, cx| {
-                    let ids = this.barcode_dialog_ids.clone();
-                    let rules = this.barcode_dialog_rules;
-                    let inactive = this.barcode_dialog_inactive;
-                    let owner = this.barcode_dialog_owner;
-                    let target = this.barcode_dialog_playlist;
-                    let valid = owner == this.playlist_library.collection_id()
-                        && if inactive {
-                            target.is_some_and(|id| this.playlist_library.playlist_index(id).is_some())
-                        } else {
-                            target == this.playlist_library.active_playlist_id()
-                        };
-                    this.close_dialog(w, cx);
-                    if valid {
-                        if inactive {
-                            if let Some(id) = target {
-                                this.generate_inactive_source_barcode_rules(owner, id, rules, force, cx);
-                            }
-                        } else {
-                            this.generate_playlist_source_barcode_rules(Some(&ids), rules, force, cx);
-                        }
-                    } else {
-                        this.osd("Could not generate barcodes - the selected playlist is no longer available.", cx);
-                    }
-                },
+                move |this, _, w, cx| this.submit_visualization_selection(force, w, cx),
                 cx,
             ));
         }
         self.modal(
-            if force { "Regenerate selected barcode types" } else { "Generate missing barcode types" },
+            if force { "Regenerate visualizations" } else { "Generate missing visualizations" },
             440.,
             body.into_any_element(),
             Some(footer.into_any_element()),
@@ -3222,9 +3255,25 @@ impl PlayerView {
         }
         Some(match d {
             Dialog::Settings(tab) => self.settings_dialog(tab, cx),
-            Dialog::SelectSourceBarcodes(force) => self.source_barcode_selection_dialog(force, cx),
+            Dialog::SelectVisualizations(force) => self.visualization_selection_dialog(force, cx),
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
             Dialog::MediaInfo => self.media_info_dialog(cx),
+            Dialog::BitrateAnalysis => self.modal("Bitrate Analysis", 640., self.bitrate_panel_body(cx), None, cx),
+            Dialog::BarcodeStatistics(mode) => {
+                let footer = self.barcode_statistics_generation_target(mode).map(|_| {
+                    self.text_button(
+                        "generate-barcode-statistics",
+                        "Generate from source (G)",
+                        true,
+                        |_, _, window, cx| {
+                            window.dispatch_action(Box::new(super::actions::GenerateBarcodeStatistics), cx)
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                });
+                self.modal("Barcode Statistics", 420., self.barcode_statistics_body(mode), footer, cx)
+            }
             Dialog::CollectionThumbnailQuality => self.collection_thumbnail_quality_dialog(cx),
             Dialog::CollectionImportRules(owner) => self.collection_import_rules_dialog(owner, cx),
             Dialog::PlaylistImportRules(owner, id) => self.playlist_import_rules_dialog(owner, id, cx),
@@ -4644,6 +4693,18 @@ impl PlayerView {
                 let video = s.timeline_thumbnails;
                 let audio = s.timeline_waveform;
                 let shown = s.visualization_enabled(false) || s.visualization_enabled(true);
+                let playlist_memory = self.playlist_previews.decoded_preview_memory();
+                let mut preview_memory = format!(
+                    "This window · Timeline {} · Playlist {}",
+                    format_size(self.thumbnails.decoded_preview_bytes()),
+                    format_size(playlist_memory.decoded_bytes),
+                );
+                if playlist_memory.additional_prefetch_bytes > 0 {
+                    preview_memory.push_str(&format!(
+                        " · {} reserved for prefetch",
+                        format_size(playlist_memory.additional_prefetch_bytes),
+                    ));
+                }
                 c = c.w_full()
                     .child(self.section("Video thumbnails"))
                     .child(self.option_toggle(
@@ -4656,6 +4717,21 @@ impl PlayerView {
                         "Sample the current video when playback starts, unless a filmstrip is already cached.",
                         s.filmstrip_auto_playback, video, true,
                         |t, _| t.settings.filmstrip_auto_playback = !t.settings.filmstrip_auto_playback, cx,
+                    ))
+                    .child(self.row(
+                        "Sample between keyframes",
+                        Some("Applies to thumbnails and video barcodes. Auto retries with intervening frames if the first pass finds fewer than half the requested samples."),
+                        self.choice("thumbnail-non-keyframes", [
+                            ("Off", crate::engine::thumbnails::FrameSampling::Fast),
+                            ("Auto", crate::engine::thumbnails::FrameSampling::Auto),
+                            ("On", crate::engine::thumbnails::FrameSampling::BetweenKeyframes),
+                        ].into_iter().map(|(label, value)| (label.into(), value)).collect(), s.source_barcode_profiles.frame_sampling,
+                            |t, mode, _| {
+                                if t.settings.source_barcode_profiles.frame_sampling != mode {
+                                    t.settings.source_barcode_profiles.frame_sampling = mode;
+                                    t.thumbnail_policy_changed();
+                                }
+                            }, cx),
                     ))
                     .child(self.option_toggle(
                         "chapter-thumbnails", "Show in the chapter list", "Show a picture from each chapter next to its title, once the video has video thumbnails.",
@@ -4678,6 +4754,13 @@ impl PlayerView {
                         "Analyze the soundtrack when playback starts. A selected waveform visualization can request analysis either way.",
                         s.waveform_on_playback(true), audio, true,
                         |t, _| t.settings.set_waveform_on_playback(true, !t.settings.waveform_on_playback(true)), cx,
+                    ))
+                    .child(self.section("Bitrate analysis"))
+                    .child(self.option_toggle(
+                        "bitrate-auto-playback", "Analyze video bitrate on playback",
+                        "Read the selected video stream in the background when its bitrate analysis is missing.",
+                        s.bitrate_auto_playback, true, false,
+                        |t, _| t.settings.bitrate_auto_playback = !t.settings.bitrate_auto_playback, cx,
                     ))
                     .child(self.section("Timeline"))
                     .child(self.option_toggle(
@@ -4784,7 +4867,7 @@ impl PlayerView {
                             |t, v, _| t.settings.thumbnail_cache_mb = v, cx),
                     ))
                     .child(self.row(
-                        "Decoded thumbnail RAM budget", Some("Shared target for timeline and retained playlist preview sets; temporary decoding may exceed it."),
+                        "Decoded thumbnail RAM budget", Some(&preview_memory),
                         self.choice("thumb-ram-mb", [("64 MiB", 64), ("128 MiB", 128), ("256 MiB", 256),
                             ("512 MiB", 512), ("1 GiB", 1024), ("2 GiB", 2048), ("4 GiB", 4096), ("8 GiB", 8192)]
                             .into_iter().map(|(label, value)| (label.into(), value)).collect(),
@@ -4795,6 +4878,8 @@ impl PlayerView {
                         "Current cache size", Some(&self.thumbnails.cache_label()),
                         self.text_button("thumb-clear", "Clear cache", false, |t, _, _, cx| {
                             t.playlist_previews.clear();
+                            t.playlist_bitrate.reset();
+                            t.cancel_automatic_bitrate();
                             t.thumbnails.clear_cache(&t.settings);
                             cx.notify();
                         }, cx).into_any_element(),
@@ -4903,7 +4988,15 @@ impl PlayerView {
                     .child(self.playlist_mode_cards(PlaylistThumbnails::ALL.len(), cx))
                     .child(div().text_size(px(12.)).text_color(self.theme.text_dim).child(playlist_desc))
                     .child(self.section("Side preview size"))
-                    .child(self.thumbnail_display_rows(false, false, cx));
+                    .child(self.thumbnail_display_rows(false, false, cx))
+                    .child(self.toggle_row(
+                        "playlist-scrub-bitrate",
+                        "Bitrate while scrubbing",
+                        Some("Show video and audio bitrate from saved analysis beside the playlist."),
+                        s.playlist_scrub_bitrate,
+                        |t, _| t.settings.playlist_scrub_bitrate = !t.settings.playlist_scrub_bitrate,
+                        cx,
+                    ));
             }
             3 => {
                 c = c

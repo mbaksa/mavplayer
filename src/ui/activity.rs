@@ -1,71 +1,62 @@
 //! Reusable indicator for cancellable background work, with a live tooltip.
 
 use super::theme::Theme;
-use gpui::{AnyElement, Bounds, Context, Hsla, Pixels, Window, canvas, div, point, prelude::*, px, size};
+use gpui::{
+    AnyElement, AnyView, App, Bounds, Context, EntityId, Hsla, Pixels, Window, canvas, div, point, prelude::*, px, size,
+};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// A caller may supply another painter; the default is a rotating dot ring.
-pub(super) type ActivityAnimation = fn(Bounds<Pixels>, &mut Window, Hsla);
-
-pub(super) fn indicator(
-    id: &'static str,
+pub(super) fn tooltip(
     theme: Theme,
     label: impl Fn() -> String + 'static,
-    animation: Option<ActivityAnimation>,
-) -> AnyElement {
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let label: Rc<dyn Fn() -> String> = Rc::new(label);
-    let paint = animation.unwrap_or(dot_ring);
-    div()
-        .id(id)
-        .size(px(18.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .tooltip(move |_, cx| {
-            let label = label.clone();
-            cx.new(|cx: &mut Context<ActivityTooltip>| {
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_millis(100)).await;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
-                            break;
-                        }
+    move |_, cx| {
+        let label = label.clone();
+        cx.new(|cx: &mut Context<ActivityTooltip>| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
                     }
-                })
-                .detach();
-                ActivityTooltip { label, theme }
+                }
             })
-            .into()
+            .detach();
+            ActivityTooltip { label, theme }
         })
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, cx| {
-                    paint(bounds, window, theme.text_dim);
-                    // The ring moves every 100 ms. Redraw then, not on every frame:
-                    // each redraw lays out the whole chrome again.
-                    if !REDRAW_PENDING.replace(true) {
-                        let view = window.current_view();
-                        window
-                            .spawn(cx, async move |cx| {
-                                cx.background_executor().timer(Duration::from_millis(100)).await;
-                                REDRAW_PENDING.set(false);
-                                let _ = cx.update(|_, cx| cx.notify(view));
-                            })
-                            .detach();
-                    }
-                },
-            )
-            .size(px(16.)),
-        )
-        .into_any_element()
+        .into()
+    }
+}
+
+pub(super) fn ring(color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            dot_ring(bounds, window, color);
+            // Schedule one redraw per view so activity in two windows animates independently.
+            let view = window.current_view();
+            if REDRAW_PENDING.with(|pending| pending.borrow_mut().insert(view)) {
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
+                        REDRAW_PENDING.with(|pending| pending.borrow_mut().remove(&view));
+                        let _ = cx.update(|_, cx| cx.notify(view));
+                    })
+                    .detach();
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_none()
+    .into_any_element()
 }
 
 thread_local! {
-    /// A redraw for the indicators is already scheduled.
-    static REDRAW_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REDRAW_PENDING: RefCell<HashSet<EntityId>> = RefCell::new(HashSet::new());
 }
 
 struct ActivityTooltip {

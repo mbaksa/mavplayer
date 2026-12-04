@@ -48,10 +48,6 @@ fn source_barcode_menu(ids: Option<Vec<u64>>, force: bool, enabled: bool) -> M {
     entries.push(M::action("All barcode types", move |this, _, cx| {
         this.generate_playlist_source_barcodes(all_ids.as_deref(), None, force, cx);
     }));
-    let custom_ids = ids.clone();
-    entries.push(M::action("Selected barcode types…", move |this, w, cx| {
-        this.open_source_barcode_selection(custom_ids.as_deref(), force, w, cx);
-    }));
     for mode in crate::settings::BarcodeImportRules::MODES {
         let ids = ids.clone();
         entries.push(M::action(mode.label(), move |this, _, cx| {
@@ -60,6 +56,14 @@ fn source_barcode_menu(ids: Option<Vec<u64>>, force: bool, enabled: bool) -> M {
     }
     M::submenu(if force { "Regenerate source barcodes" } else { "Generate missing source barcodes" }, entries)
         .enabled(enabled)
+}
+
+fn visualization_generation_action(ids: Option<Vec<u64>>, force: bool, enabled: bool) -> M {
+    M::action(
+        if force { "Regenerate visualizations…" } else { "Generate missing visualizations…" },
+        move |this, window, cx| this.open_visualization_selection(ids.as_deref(), force, window, cx),
+    )
+    .enabled(enabled)
 }
 
 // Resolve relative paths lexically, without touching media files (including offline media).
@@ -1521,13 +1525,27 @@ impl PlayerView {
                 .size_full(),
             )
             .when(filmstrip, |d| {
-                d.child(self.thumbnails.visualization(
-                    mode,
-                    dur,
-                    height,
-                    self.settings.visualization_opacity(window.is_fullscreen()) as f32 / 100.0,
-                    resizing,
-                ))
+                let element = if mode == TimelineVisualization::Bitrate {
+                    self.thumbnails.bitrate.element(&st, &self.settings, height, t)
+                } else {
+                    self.thumbnails.visualization(
+                        mode,
+                        dur,
+                        height,
+                        resizing,
+                        self.settings.timeline_barcode_bars.then_some(t),
+                    )
+                };
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(height))
+                        .opacity(self.settings.visualization_opacity(window.is_fullscreen()) as f32 / 100.0)
+                        .child(element),
+                )
             })
             .when(filmstrip && self.settings.timeline_hover_playhead, |d| {
                 d.when_some(preview_fraction, |d, f| {
@@ -1654,21 +1672,6 @@ impl PlayerView {
             .into_any_element()
     }
 
-    fn background_activity(&self, t: Theme) -> AnyElement {
-        let Some(progress) = self.thumbnails.progress() else {
-            return div().into_any_element();
-        };
-        super::activity::indicator(
-            "thumbnail-progress",
-            t,
-            move || {
-                let (count, percent, extracted) = progress.snapshot();
-                format!("Generating up to {count} thumbnails ({percent}% done, {extracted} generated)")
-            },
-            None,
-        )
-    }
-
     pub fn control_bar(&self, t: Theme, overlay: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let st = self.player.state();
         let active = self.player.is_active();
@@ -1784,14 +1787,15 @@ impl PlayerView {
                 _ => true,
             })
             .collect();
-        let shown = super::bar::fit(&wanted, f32::from(window.viewport_size().width));
-
         let mut left = div().flex().items_center().gap_1().child(play);
         let mut right = div().flex().items_center().gap_1();
         let task_count = self.background_tasks.unfinished_count();
         let pauses = self.background_tasks.generation_pauses();
         let all_paused = pauses == super::background_tasks::GenerationPauses::all(true);
+        let task_count_text = task_count.to_string();
+        let mut task_width = 0.0;
         if task_count > 0 || pauses.any() {
+            task_width = 36.0 + 8.0 * task_count_text.len() as f32;
             let label = if all_paused {
                 format!("Tasks: {task_count} (all queues paused)")
             } else if pauses.any() {
@@ -1799,6 +1803,14 @@ impl PlayerView {
             } else {
                 format!("Tasks: {task_count}")
             };
+            let glyph = if self.background_tasks.has_active_work() {
+                super::activity::ring(t.text)
+            } else {
+                icon(if all_paused { Icon::Pause } else { Icon::Recent }, px(16.), t.text).into_any_element()
+            };
+            let thumbnails = self.thumbnails.progress();
+            let waveform = self.thumbnails.waveform.progress();
+            let playlist = self.playlist_previews.progress();
             right = right.child(
                 div()
                     .id("background-tasks-indicator")
@@ -1807,32 +1819,37 @@ impl PlayerView {
                     .items_center()
                     .gap_1()
                     .px_2()
+                    .w(px(task_width))
                     .h(px(30.))
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover))
-                    .child(icon(if all_paused { Icon::Pause } else { Icon::Recent }, px(14.), t.text))
-                    .child(div().text_size(px(12.)).child(task_count.to_string()))
-                    .tooltip(tooltip(format!("{label} - Open Background Tasks"), t))
+                    .child(glyph)
+                    .child(div().text_size(px(12.)).child(task_count_text))
+                    .tooltip(super::activity::tooltip(t, move || {
+                        let mut lines = vec![label.clone()];
+                        if let Some(progress) = &thumbnails {
+                            let (count, percent, extracted) = progress.snapshot();
+                            lines.push(format!(
+                                "Generating up to {count} thumbnails ({percent}% done, {extracted} generated)"
+                            ));
+                        }
+                        if let Some(activity) = &waveform {
+                            lines.push(activity.label());
+                        }
+                        if let Some(activity) = &playlist {
+                            lines.push(activity.label());
+                        }
+                        lines.push("Open Background Tasks".into());
+                        lines.join("\n")
+                    }))
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.show_dialog(super::dialogs::Dialog::BackgroundTasks, w, cx);
                     })),
             );
         }
-        if self.thumbnails.generating() {
-            right = right.child(self.background_activity(t));
-        }
-        if let Some(activity) = self.thumbnails.waveform.progress() {
-            right = right.child(super::activity::indicator("waveform-progress", t, move || activity.label(), None));
-        }
-        if let Some(activity) = self.playlist_previews.progress() {
-            right = right.child(super::activity::indicator(
-                "playlist-thumbnail-progress",
-                t,
-                move || activity.label(),
-                None,
-            ));
-        }
+        let reserved = if task_width > 0.0 { task_width + 4.0 } else { 0.0 };
+        let shown = super::bar::fit(&wanted, f32::from(window.viewport_size().width) - reserved);
         for c in shown {
             let el: AnyElement = match c {
                 BarControl::Stop => self
@@ -2467,6 +2484,8 @@ impl PlayerView {
                                         || this.thumbnails.has_playlist_samples(&key.path, key.spec())
                                         || this.playlist_previews.scrub(key, 0.0).is_some()
                                 });
+                        let can_scrub_bitrate =
+                            this.settings.playlist_scrub_bitrate && super::playlist_bitrate::Request::eligible(it);
                         let bounds = Rc::new(Cell::new(Bounds::default()));
                         let measured = bounds.clone();
                         let scrub_bounds = this.playlist_scrub_bounds.clone();
@@ -2678,7 +2697,7 @@ impl PlayerView {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(can_scrub, |d| {
+                                    .when(can_scrub || can_scrub_bitrate, |d| {
                                         d.child(
                                             canvas(
                                                 move |b, _, _| {
@@ -2697,7 +2716,7 @@ impl PlayerView {
                                             .absolute()
                                             .size_full(),
                                         )
-                                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
                                             if cx.has_active_drag()
                                                 || this.playlist_pan.is_some()
                                                 || this.drag.is_some()
@@ -2708,6 +2727,13 @@ impl PlayerView {
                                             }
                                             let b = bounds.get();
                                             if !b.contains(&ev.position) || b.size.width <= px(0.) {
+                                                return;
+                                            }
+                                            if can_scrub_bitrate {
+                                                this.update_playlist_bitrate(window, cx);
+                                            }
+                                            if !can_scrub {
+                                                cx.notify();
                                                 return;
                                             }
                                             let fraction = frac_in(b, ev.position, false);
@@ -3800,6 +3826,9 @@ impl PlayerView {
                 .enabled(can_waveform),
         ];
         let mut generate = generate;
+        let has_files = self.playlist.items.iter().any(|item| matches!(item.source, MediaSource::File(_)));
+        generate.insert(0, visualization_generation_action(None, true, has_files));
+        generate.insert(0, visualization_generation_action(None, false, has_files));
         let can_barcode = self.playlist.items.iter().any(|it| {
             matches!(it.source, MediaSource::File(_))
                 && (it.video_stream.is_some() || !it.probed || it.duration.is_none())
@@ -3832,6 +3861,36 @@ impl PlayerView {
             .iter()
             .rev()
             .find_map(|(id, row)| row.contains(&pos).then_some((*id, row.top().max(bounds.top()))))
+    }
+
+    pub(super) fn playlist_bitrate_target(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(super::playlist_bitrate::Request, f32, Pixels)> {
+        if !self.settings.playlist_scrub_bitrate
+            || self.dialog.is_some()
+            || self.menu.is_some()
+            || self.drag.is_some()
+            || self.playlist_pan.is_some()
+            || self.editing_volume
+            || cx.has_active_drag()
+            || !window.is_window_hovered()
+        {
+            return None;
+        }
+        let pos = window.mouse_position();
+        let (id, row_top) = self.playlist_item_at(pos)?;
+        let rows = self.playlist_scrub_bounds.borrow();
+        let (_, bounds) = rows.iter().find(|(row, b)| *row == id && b.contains(&pos) && b.size.width > px(0.))?;
+        let item = self.playlist.items.iter().find(|item| item.id == id)?;
+        let request = super::playlist_bitrate::Request::new(item, &self.settings)?;
+        Some((request, frac_in(*bounds, pos, false), row_top))
+    }
+
+    pub(super) fn update_playlist_bitrate(&mut self, window: &Window, cx: &App) -> bool {
+        let request = self.playlist_bitrate_target(window, cx).map(|(request, _, _)| request);
+        self.playlist_bitrate.update(request)
     }
 
     pub(super) fn open_playlist_item_actions(
@@ -4122,6 +4181,11 @@ impl PlayerView {
                 && (it.video_stream.is_some() || !it.probed || it.duration.is_none())
         });
         let can_generate = self.settings.timeline_thumbnails && can_representative;
+        let has_files = self
+            .playlist
+            .items
+            .iter()
+            .any(|item| ids.contains(&item.id) && matches!(item.source, MediaSource::File(_)));
         let can_waveform = self.settings.timeline_waveform
             && self.playlist.items.iter().any(|it| {
                 ids.contains(&it.id)
@@ -4144,6 +4208,8 @@ impl PlayerView {
         if count > 1 {
             let missing = ids.clone();
             v.push(M::Header("GENERATE".into()));
+            v.push(visualization_generation_action(Some(ids.clone()), false, has_files));
+            v.push(visualization_generation_action(Some(ids.clone()), true, has_files));
             v.push(source_barcode_menu(Some(ids.clone()), false, can_representative));
             v.push(source_barcode_menu(Some(ids.clone()), true, can_representative));
             let representatives = ids.clone();
@@ -4170,6 +4236,8 @@ impl PlayerView {
         }
         if matches!(&item.source, MediaSource::File(_)) {
             v.push(M::Header("GENERATE".into()));
+            v.push(visualization_generation_action(Some(ids.clone()), false, true));
+            v.push(visualization_generation_action(Some(ids.clone()), true, true));
             v.push(source_barcode_menu(Some(ids.clone()), false, can_representative));
             v.push(source_barcode_menu(Some(ids.clone()), true, can_representative));
             let missing = ids.clone();
@@ -4326,6 +4394,10 @@ impl PlayerView {
         }
 
         let autohide = self.playlist_autohide();
+        // The playlist clears and measures its visible rows again during this render.
+        let scrub_bitrate = self.playlist_bitrate_target(window, cx).and_then(|(request, fraction, row_top)| {
+            self.playlist_bitrate.preview(&request).map(|preview| (preview, fraction, row_top))
+        });
         let main = div().relative().flex_1().min_h_0().flex().child(self.video_area(window, cx)).when(
             self.playlist_region_shown(),
             |d| {
@@ -4383,6 +4455,12 @@ impl PlayerView {
                         "Overlay SearchCombo"
                     } else if self.dialog == Some(super::dialogs::Dialog::MediaInfo) && self.menu.is_none() {
                         "Overlay MediaInfo"
+                    } else if self.dialog == Some(super::dialogs::Dialog::BitrateAnalysis) && self.menu.is_none() {
+                        "Overlay BitrateAnalysis"
+                    } else if matches!(self.dialog, Some(super::dialogs::Dialog::BarcodeStatistics(_)))
+                        && self.menu.is_none()
+                    {
+                        "Overlay BarcodeStatistics"
                     } else {
                         "Overlay"
                     }
@@ -4568,14 +4646,15 @@ impl PlayerView {
         if client_decor && !window.is_maximized() {
             root = root.child(self.resize_handles());
         }
+        let side_thumbnails = super::playlist_thumbnails::PlaylistPreviews::mode(&self.settings).side();
         if self.playlist_shown()
             && self.dialog.is_none()
             && self.menu.as_ref().is_none_or(|m| !m.playlist_context)
             && !self.editing_volume
             && !cx.has_active_drag()
-            && super::playlist_thumbnails::PlaylistPreviews::mode(&self.settings).side()
+            && (side_thumbnails || scrub_bitrate.is_some())
         {
-            let audio = self.cache_badges.audio_hover.as_ref().and_then(|h| {
+            let audio = self.cache_badges.audio_hover.as_ref().filter(|_| side_thumbnails).and_then(|h| {
                 if !h.bounds.contains(&window.mouse_position())
                     || !self.playlist.items.iter().any(|it| {
                         it.id == h.entry.id()
@@ -4593,6 +4672,9 @@ impl PlayerView {
                 ))
             });
             let side = audio.or_else(|| {
+                if !side_thumbnails {
+                    return None;
+                }
                 let h = self.playlist_previews.hover.as_ref()?;
                 if !self.playlist.items.iter().any(|it| it.id == h.id) {
                     return None;
@@ -4604,7 +4686,7 @@ impl PlayerView {
                     .or_else(|| self.playlist_previews.scrub(&h.key, time).cloned())?;
                 Some((Some(preview.clone()), None, format_time(preview.time), h.bounds.top()))
             });
-            if let Some((preview, audio, label, row_top)) = side {
+            if let Some(row_top) = scrub_bitrate.as_ref().map(|(_, _, y)| *y).or_else(|| side.as_ref().map(|s| s.3)) {
                 let display = self.settings.playlist_side_display;
                 let video_bounds = self.video_bounds.clone();
                 let control_bounds = self.control_bounds.clone();
@@ -4634,50 +4716,64 @@ impl PlayerView {
                                 let top = video.top().max(area.top()) + px(4.);
                                 let right = (video.right() - playlist_overlay_width).min(area.right()) - px(6.);
                                 let left = video.left().max(area.left()) + px(4.);
-                                let (content_width, content_height) = playlist_side_display_dimensions(
-                                    display,
-                                    preview.as_ref().map(|p| (p.width, p.height)),
-                                    (f32::from(right - left), f32::from(bottom - top - px(4.))),
-                                )?;
-                                let width = px(content_width + 6.);
-                                let height = px(content_height + 24.);
-                                if width < px(60.) || height < px(40.) {
+                                let available_width = f32::from(right - left);
+                                let available_height = f32::from(bottom - top - px(4.));
+                                let bitrate = scrub_bitrate.as_ref().filter(|(preview, _, _)| {
+                                    available_width >= 110. && available_height >= preview.height() + 6.
+                                });
+                                let bitrate_height = bitrate.map_or(0., |(preview, _, _)| preview.height());
+                                let image = side.as_ref().and_then(|(preview, audio, label, _)| {
+                                    let (width, height) = playlist_side_display_dimensions(
+                                        display,
+                                        preview.as_ref().map(|p| (p.width, p.height)),
+                                        (available_width, available_height - bitrate_height),
+                                    )?;
+                                    if width < 54. || height < 16. {
+                                        return None;
+                                    }
+                                    let content = if let Some((peaks, duration, fraction)) = audio {
+                                        audio_zoom_preview(peaks.clone(), *duration, *fraction, t.accent, width, height)
+                                    } else {
+                                        preview.as_ref()?.element(width, height)
+                                    };
+                                    Some((content, label.clone(), width, height))
+                                });
+                                if image.is_none() && bitrate.is_none() {
                                     return None;
                                 }
+                                let image_width = image.as_ref().map_or(0., |(_, _, width, _)| width + 6.);
+                                let bitrate_width = bitrate.map_or(0., |_| available_width.min(246.));
+                                let width = px(image_width.max(bitrate_width));
+                                let height =
+                                    px(6. + bitrate_height + image.as_ref().map_or(0., |(_, _, _, h)| h + 18.));
                                 let y = row_top.clamp(top, (bottom - height - px(4.)).max(top));
-                                let content = if let Some((peaks, duration, fraction)) = &audio {
-                                    audio_zoom_preview(
-                                        peaks.clone(),
-                                        *duration,
-                                        *fraction,
-                                        t.accent,
-                                        content_width,
-                                        content_height,
-                                    )
-                                } else {
-                                    preview.as_ref()?.element(content_width, content_height)
-                                };
-                                let mut element = div()
+                                let mut card = div()
                                     .w(width)
                                     .h(height)
                                     .flex()
                                     .flex_col()
+                                    .items_center()
                                     .p(px(3.))
                                     .rounded(px(5.))
                                     .bg(Hsla { a: 1.0, ..t.popup })
-                                    .shadow_md()
-                                    .child(content)
-                                    .child(
+                                    .shadow_md();
+                                if let Some((content, label, _, _)) = image {
+                                    card = card.child(content).child(
                                         div()
                                             .h(px(18.))
+                                            .w_full()
                                             .flex_none()
                                             .truncate()
                                             .text_center()
                                             .text_size(px(12.))
                                             .text_color(t.text)
-                                            .child(label.clone()),
-                                    )
-                                    .into_any_element();
+                                            .child(label),
+                                    );
+                                }
+                                if let Some((preview, fraction, _)) = bitrate {
+                                    card = card.child(preview.element(*fraction, t));
+                                }
+                                let mut element = card.into_any_element();
                                 element.prepaint_as_root(
                                     point(right - width, y),
                                     size(gpui::AvailableSpace::Definite(width), gpui::AvailableSpace::Definite(height)),

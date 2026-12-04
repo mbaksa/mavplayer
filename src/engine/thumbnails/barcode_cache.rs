@@ -1,4 +1,5 @@
 //! Versioned, lossless cache of timeline barcode images (BGRA bytes).
+use super::FrameSampling;
 use super::Thumbnail;
 use image::RgbaImage;
 use std::fs::{self, OpenOptions};
@@ -11,6 +12,73 @@ pub(super) const MAGIC: &[u8; 8] = b"MAVBAR01";
 const DIRECTORY: &str = "barcode-v1";
 const OFFSET: u64 = 0xcbf29ce484222325;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+const ANALYSIS_MAGIC: &[u8; 8] = b"MAVBAS01";
+const MAX_ANALYSIS_BYTES: usize = 256 * 1024;
+
+pub(crate) fn brightness([r, g, b]: [u8; 3]) -> u8 {
+    ((2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b) + 5000) / 10000) as u8
+}
+
+pub(crate) struct Barcode {
+    pub(crate) image: RgbaImage,
+    pub(crate) analysis: Option<Analysis>,
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Sample {
+    pub(crate) time_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) value: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rgb: Option<[u8; 3]>,
+}
+
+impl Sample {
+    pub(crate) fn from_pixel(
+        mode: crate::settings::TimelineVisualization,
+        time_seconds: f64,
+        [r, g, b]: [u8; 3],
+        has_previous: bool,
+    ) -> Self {
+        use crate::settings::TimelineVisualization as V;
+        let rgb = (mode == V::BarcodeAverage).then_some([r, g, b]);
+        let value = if let Some(rgb) = rgb {
+            Some(brightness(rgb))
+        } else {
+            (mode.is_single_row_barcode() && (mode != V::FrameDifference || has_previous)).then_some(r)
+        };
+        Self { time_seconds, value, rgb }
+    }
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Analysis {
+    pub(crate) samples: Vec<Sample>,
+    pub(crate) statistics: Option<Statistics>,
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Statistics {
+    pub(crate) count: usize,
+    pub(crate) min: u8,
+    pub(crate) max: u8,
+    pub(crate) mean: f64,
+    pub(crate) median: f64,
+}
+
+impl Analysis {
+    pub(crate) fn new(samples: Vec<Sample>) -> Self {
+        let mut values: Vec<_> = samples.iter().filter_map(|sample| sample.value).collect();
+        values.sort_unstable();
+        let count = values.len();
+        let statistics = values.first().map(|&min| {
+            let mean = values.iter().map(|&value| f64::from(value)).sum::<f64>() / count as f64;
+            let median = (f64::from(values[(count - 1) / 2]) + f64::from(values[count / 2])) / 2.0;
+            Statistics { count, min, max: values[count - 1], mean, median }
+        });
+        Self { samples, statistics }
+    }
+}
 
 fn hash(seed: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3))
@@ -99,31 +167,64 @@ impl Key {
     }
 }
 
-pub fn load(directory: &Path, key: &Key) -> anyhow::Result<RgbaImage> {
+fn read_payload(r: &mut fs::File, width: u32, height: u32, header_len: usize) -> anyhow::Result<Barcode> {
+    let len = (width * height * 4) as usize;
+    let tail = r
+        .metadata()?
+        .len()
+        .checked_sub((header_len + 8 + len) as u64)
+        .filter(|&n| n <= MAX_ANALYSIS_BYTES as u64)
+        .ok_or_else(|| anyhow::anyhow!("invalid barcode length"))?;
+    let mut checksum = [0; 8];
+    r.read_exact(&mut checksum)?;
+    let mut pixels = vec![0; len];
+    r.read_exact(&mut pixels)?;
+    let mut metadata = vec![0; tail as usize];
+    r.read_exact(&mut metadata)?;
+    anyhow::ensure!(hash(hash(OFFSET, &pixels), &metadata) == u64::from_le_bytes(checksum), "damaged barcode");
+    let analysis = if metadata.is_empty() {
+        None
+    } else {
+        let json =
+            metadata.strip_prefix(ANALYSIS_MAGIC).ok_or_else(|| anyhow::anyhow!("invalid barcode analysis format"))?;
+        Some(serde_json::from_slice(json)?)
+    };
+    let image = RgbaImage::from_raw(width, height, pixels).ok_or_else(|| anyhow::anyhow!("invalid barcode pixels"))?;
+    Ok(Barcode { image, analysis })
+}
+
+fn write_payload(w: &mut fs::File, image: &RgbaImage, analysis: Option<&Analysis>) -> anyhow::Result<()> {
+    let mut metadata = Vec::new();
+    if let Some(analysis) = analysis {
+        metadata.extend_from_slice(ANALYSIS_MAGIC);
+        serde_json::to_writer(&mut metadata, analysis)?;
+        anyhow::ensure!(metadata.len() <= MAX_ANALYSIS_BYTES, "barcode analysis too large");
+    }
+    w.write_all(&hash(hash(OFFSET, image.as_raw()), &metadata).to_le_bytes())?;
+    w.write_all(image.as_raw())?;
+    w.write_all(&metadata)?;
+    Ok(())
+}
+
+pub(crate) fn load(directory: &Path, key: &Key) -> anyhow::Result<Barcode> {
     let file = key.file(directory);
     let mut r = fs::File::open(&file)?;
-    let len = key.byte_len()?;
-    anyhow::ensure!(r.metadata()?.len() == (8 + 25 + 8 + len) as u64, "invalid barcode length");
+    key.byte_len()?;
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
     anyhow::ensure!(&magic == MAGIC, "invalid barcode format");
     let mut stored = [0; 25];
     r.read_exact(&mut stored)?;
     anyhow::ensure!(stored == key.bytes, "stale barcode");
-    let mut checksum = [0; 8];
-    r.read_exact(&mut checksum)?;
-    let mut pixels = vec![0; len];
-    r.read_exact(&mut pixels)?;
-    anyhow::ensure!(hash(OFFSET, &pixels) == u64::from_le_bytes(checksum), "damaged barcode");
-    let image =
-        RgbaImage::from_raw(key.width, key.height, pixels).ok_or_else(|| anyhow::anyhow!("invalid barcode pixels"))?;
+    let barcode = read_payload(&mut r, key.width, key.height, 8 + 25)?;
     if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
         let _ = handle.set_modified(SystemTime::now());
     }
-    Ok(image)
+    Ok(barcode)
 }
 
-pub fn save(directory: &Path, key: &Key, image: &RgbaImage, stop: &AtomicBool) -> anyhow::Result<()> {
+pub(crate) fn save(directory: &Path, key: &Key, barcode: &Barcode, stop: &AtomicBool) -> anyhow::Result<()> {
+    let image = &barcode.image;
     anyhow::ensure!(
         image.dimensions() == (key.width, key.height) && image.as_raw().len() == key.byte_len()?,
         "invalid barcode image"
@@ -138,8 +239,7 @@ pub fn save(directory: &Path, key: &Key, image: &RgbaImage, stop: &AtomicBool) -
     let result = (|| -> anyhow::Result<()> {
         w.write_all(MAGIC)?;
         w.write_all(&key.bytes)?;
-        w.write_all(&hash(OFFSET, image.as_raw()).to_le_bytes())?;
-        w.write_all(image.as_raw())?;
+        write_payload(&mut w, image, barcode.analysis.as_ref())?;
         w.flush()?;
         drop(w);
         super::cancelled(stop)?;
@@ -170,6 +270,8 @@ pub(crate) struct SourceKey {
     mode: crate::settings::TimelineVisualization,
     width: u32,
     height: u32,
+    #[serde(rename = "include_non_keyframes", skip_serializing_if = "FrameSampling::is_fast")]
+    frame_sampling: FrameSampling,
 }
 
 #[allow(dead_code)]
@@ -179,9 +281,12 @@ impl SourceKey {
         stream: usize,
         mode: crate::settings::TimelineVisualization,
         recipe: crate::settings::SourceBarcodeRecipe,
+        frame_sampling: FrameSampling,
     ) -> anyhow::Result<Self> {
         let (width, height) = recipe.dimensions(mode).ok_or_else(|| anyhow::anyhow!("invalid barcode mode"))?;
-        Self::new(path, stream, recipe.sampling.count(), mode, width, height)
+        let mut key = Self::new(path, stream, recipe.sampling.count(), mode, width, height)?;
+        key.frame_sampling = frame_sampling;
+        Ok(key)
     }
 
     pub(crate) fn new(
@@ -207,6 +312,7 @@ impl SourceKey {
             mode,
             width,
             height,
+            frame_sampling: FrameSampling::Fast,
         };
         key.byte_len()?;
         Ok(key)
@@ -241,13 +347,12 @@ impl SourceKey {
 }
 
 #[allow(dead_code)]
-pub(crate) fn load_source(directory: &Path, key: &SourceKey) -> anyhow::Result<RgbaImage> {
+pub(crate) fn load_source(directory: &Path, key: &SourceKey) -> anyhow::Result<Barcode> {
     key.validate_source()?;
     let file = key.file(directory)?;
     let mut r = fs::File::open(&file)?;
     let bytes = key.bytes()?;
-    let len = key.byte_len()?;
-    anyhow::ensure!(r.metadata()?.len() == (8 + 4 + bytes.len() + 8 + len) as u64, "invalid source barcode length");
+    key.byte_len()?;
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
     anyhow::ensure!(&magic == SOURCE_MAGIC, "invalid source barcode format");
@@ -257,26 +362,21 @@ pub(crate) fn load_source(directory: &Path, key: &SourceKey) -> anyhow::Result<R
     let mut stored = vec![0; bytes.len()];
     r.read_exact(&mut stored)?;
     anyhow::ensure!(stored == bytes, "stale source barcode");
-    let mut checksum = [0; 8];
-    r.read_exact(&mut checksum)?;
-    let mut pixels = vec![0; len];
-    r.read_exact(&mut pixels)?;
-    anyhow::ensure!(hash(OFFSET, &pixels) == u64::from_le_bytes(checksum), "damaged source barcode");
-    let image = RgbaImage::from_raw(key.width, key.height, pixels)
-        .ok_or_else(|| anyhow::anyhow!("invalid source barcode pixels"))?;
+    let barcode = read_payload(&mut r, key.width, key.height, 8 + 4 + bytes.len())?;
     if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
         let _ = handle.set_modified(SystemTime::now());
     }
-    Ok(image)
+    Ok(barcode)
 }
 
 #[allow(dead_code)]
 pub(crate) fn save_source(
     directory: &Path,
     key: &SourceKey,
-    image: &RgbaImage,
+    barcode: &Barcode,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
+    let image = &barcode.image;
     anyhow::ensure!(
         image.dimensions() == (key.width, key.height) && image.as_raw().len() == key.byte_len()?,
         "invalid source barcode image"
@@ -294,8 +394,7 @@ pub(crate) fn save_source(
         w.write_all(SOURCE_MAGIC)?;
         w.write_all(&(bytes.len() as u32).to_le_bytes())?;
         w.write_all(&bytes)?;
-        w.write_all(&hash(OFFSET, image.as_raw()).to_le_bytes())?;
-        w.write_all(image.as_raw())?;
+        write_payload(&mut w, image, barcode.analysis.as_ref())?;
         w.flush()?;
         drop(w);
         super::cancelled(stop)?;
@@ -313,8 +412,11 @@ pub(crate) fn save_source(
 mod tests {
     use super::*;
 
-    fn concurrent_source_barcode(variant: u8) -> RgbaImage {
-        RgbaImage::from_fn(1920, 64, |x, y| image::Rgba([variant, (x % 256) as u8, (y % 256) as u8, 255]))
+    fn concurrent_source_barcode(variant: u8) -> Barcode {
+        Barcode {
+            image: RgbaImage::from_fn(1920, 64, |x, y| image::Rgba([variant, (x % 256) as u8, (y % 256) as u8, 255])),
+            analysis: Some(Analysis::new(vec![Sample { time_seconds: f64::from(variant), value: None, rgb: None }])),
+        }
     }
 
     #[test]
@@ -376,7 +478,7 @@ mod tests {
                 let image = load_source(&root, &key)?;
                 variants
                     .iter()
-                    .position(|expected| expected == &image)
+                    .position(|expected| expected.image == image.image && expected.analysis == image.analysis)
                     .ok_or_else(|| anyhow::anyhow!("mixed or incomplete barcode payload"))
             };
             let reads = (|| -> anyhow::Result<()> {
@@ -416,18 +518,33 @@ mod tests {
             let key = SourceKey::new(&media, 0, 240, V::BarcodeAverage, 1920, 1)?;
             use crate::settings::{SourceBarcodeHeight, SourceBarcodeRecipe, SourceBarcodeSampling};
             let recipe = SourceBarcodeRecipe::default();
-            assert_eq!(SourceKey::for_recipe(&media, 0, V::BarcodeAverage, recipe)?, key);
+            assert_eq!(SourceKey::for_recipe(&media, 0, V::BarcodeAverage, recipe, FrameSampling::Fast)?, key);
+            let with_non_keyframes =
+                SourceKey::for_recipe(&media, 0, V::BarcodeAverage, recipe, FrameSampling::BetweenKeyframes)?;
+            assert_ne!(with_non_keyframes.file(&root)?, key.file(&root)?);
             let taller = SourceBarcodeRecipe { height: SourceBarcodeHeight::Ultra, ..recipe };
-            assert_eq!(SourceKey::for_recipe(&media, 0, V::BarcodeAverage, taller)?, key);
+            assert_eq!(SourceKey::for_recipe(&media, 0, V::BarcodeAverage, taller, FrameSampling::Fast)?, key);
             assert_ne!(
-                SourceKey::for_recipe(&media, 0, V::BarcodeCompressed, taller)?,
-                SourceKey::for_recipe(&media, 0, V::BarcodeCompressed, recipe)?
+                SourceKey::for_recipe(&media, 0, V::BarcodeCompressed, taller, FrameSampling::Fast)?,
+                SourceKey::for_recipe(&media, 0, V::BarcodeCompressed, recipe, FrameSampling::Fast)?
             );
             let denser = SourceBarcodeRecipe { sampling: SourceBarcodeSampling::Ultra, ..recipe };
-            assert_ne!(SourceKey::for_recipe(&media, 0, V::BarcodeAverage, denser)?, key);
-            let image = RgbaImage::from_pixel(1920, 1, image::Rgba([1, 2, 3, 255]));
+            assert_ne!(SourceKey::for_recipe(&media, 0, V::BarcodeAverage, denser, FrameSampling::Fast)?, key);
+            let mut image =
+                Barcode { image: RgbaImage::from_pixel(1920, 1, image::Rgba([1, 2, 3, 255])), analysis: None };
             save_source(&root, &key, &image, &stop)?;
-            assert_eq!(load_source(&root, &key)?, image);
+            assert!(load_source(&root, &with_non_keyframes).is_err());
+            assert!(load_source(&root, &key)?.analysis.is_none());
+            image.analysis = Some(Analysis::new(vec![
+                Sample::from_pixel(V::BarcodeAverage, 0.5, [255, 0, 0], false),
+                Sample::from_pixel(V::BarcodeAverage, 1.0, [0, 0, 255], true),
+            ]));
+            save_source(&root, &key, &image, &stop)?;
+            let stored = load_source(&root, &key)?;
+            assert_eq!(stored.image, image.image);
+            assert_eq!(stored.analysis, image.analysis);
+            let stats = stored.analysis.unwrap().statistics.unwrap();
+            assert_eq!((stats.count, stats.min, stats.max, stats.mean, stats.median), (2, 18, 54, 36., 36.));
             for other in [
                 SourceKey::new(&media, 1, 240, V::BarcodeAverage, 1920, 1)?,
                 SourceKey::new(&media, 0, 480, V::BarcodeAverage, 1920, 1)?,
@@ -437,14 +554,18 @@ mod tests {
                 assert!(load_source(&root, &other).is_err());
             }
             let original = fs::read(key.file(&root)?)?;
-            let replacement = RgbaImage::from_pixel(1920, 1, image::Rgba([90, 80, 70, 255]));
+            let replacement = Barcode {
+                image: RgbaImage::from_pixel(1920, 1, image::Rgba([90, 80, 70, 255])),
+                analysis: Some(Analysis::new(vec![Sample::from_pixel(V::BarcodeAverage, 1.0, [90, 80, 70], false)])),
+            };
             stop.store(true, Ordering::Relaxed);
             assert!(save_source(&root, &key, &replacement, &stop).is_err());
-            assert_eq!(load_source(&root, &key)?, image);
+            assert_eq!(load_source(&root, &key)?.image, image.image);
             assert_eq!(fs::read(key.file(&root)?)?, original);
             stop.store(false, Ordering::Relaxed);
             save_source(&root, &key, &replacement, &stop)?;
-            assert_eq!(load_source(&root, &key)?, replacement);
+            assert_eq!(load_source(&root, &key)?.image, replacement.image);
+            assert_eq!(load_source(&root, &key)?.analysis, replacement.analysis);
             let file = key.file(&root)?;
             let mut bytes = fs::read(&file)?;
             *bytes.last_mut().unwrap() ^= 1;
@@ -478,9 +599,22 @@ mod tests {
                 [Thumbnail { time: 1.0, image: RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])) }];
             let id = fingerprint(&samples);
             let key = Key::new(id, 10.0, 1, 480, 1);
-            let image = RgbaImage::from_pixel(480, 1, image::Rgba([30, 20, 10, 255]));
+            let mut image =
+                Barcode { image: RgbaImage::from_pixel(480, 1, image::Rgba([30, 20, 10, 255])), analysis: None };
             save(&root, &key, &image, &stop)?;
-            assert_eq!(load(&root, &key)?, image);
+            let legacy = load(&root, &key)?;
+            assert_eq!(legacy.image, image.image);
+            assert!(legacy.analysis.is_none());
+            image.analysis = Some(Analysis::new(vec![Sample::from_pixel(
+                crate::settings::TimelineVisualization::BarcodeAverage,
+                1.0,
+                [10, 20, 30],
+                false,
+            )]));
+            save(&root, &key, &image, &stop)?;
+            let stored = load(&root, &key)?;
+            assert_eq!(stored.image, image.image);
+            assert_eq!(stored.analysis, image.analysis);
             assert!(load(&root, &Key::new(id, 11.0, 1, 480, 1)).is_err());
             assert!(load(&root, &Key::new(id, 10.0, 2, 480, 1)).is_err());
             samples[0].image.put_pixel(0, 0, image::Rgba([9, 2, 3, 255]));

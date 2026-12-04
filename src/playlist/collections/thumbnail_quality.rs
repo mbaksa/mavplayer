@@ -23,6 +23,7 @@ impl ThumbnailOverrides {
         ThumbnailPolicy {
             frequency: self.frequency.unwrap_or(parent.frequency),
             resolution: self.resolution.unwrap_or(parent.resolution),
+            ..parent
         }
     }
 }
@@ -49,7 +50,11 @@ mod tests {
 
     #[test]
     fn collection_thumbnail_quality_inherits_each_axis() {
-        let global = ThumbnailPolicy { frequency: ThumbnailFrequency::High, resolution: ThumbnailResolution::Low };
+        let global = ThumbnailPolicy {
+            frequency: ThumbnailFrequency::High,
+            resolution: ThumbnailResolution::Low,
+            ..ThumbnailPolicy::default()
+        };
         let collection = ThumbnailOverrides { frequency: Some(ThumbnailFrequency::Ultra), resolution: None };
         let playlist = ThumbnailOverrides { frequency: None, resolution: Some(ThumbnailResolution::VeryHigh) };
         let effective = playlist.resolve(collection.resolve(global));

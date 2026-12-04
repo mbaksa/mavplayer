@@ -27,6 +27,7 @@ pub mod disc;
 mod filters;
 #[cfg(has_dvdnav)]
 mod nav;
+pub(crate) mod packet_analysis;
 mod present;
 pub mod probe;
 #[cfg(has_dvdnav)]
@@ -150,6 +151,24 @@ pub struct SeekRequest {
     /// Playback position before the relative jump (seconds from media start).
     /// Used only for non-precise, directional seeks.
     pub origin: f64,
+    /// Decode from this far before the displayed position and select its predecessor.
+    pub(super) backstep: Option<Backstep>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Backstep {
+    boundary: f64,
+    rewind: f64,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BackstepTarget {
+    pub serial: i32,
+    pub boundary: f64,
+    pub rewind: f64,
+    pub at_start: bool,
+    pub generation: u64,
 }
 
 /// Everything shared by the threads of one opened file.
@@ -184,10 +203,12 @@ pub struct SessionCtx {
     pub video_finished: AtomicI32,
     pub eof: AtomicBool,
     pub seek_req: Mutex<Option<SeekRequest>>,
+    pub(super) seek_generation: AtomicU64,
     pub demux_cv: Condvar,
     pub demux_lock: Mutex<()>,
     /// Exact-seek target: decoders drop frames before it (pts, serial).
     pub seek_target: Mutex<Option<(f64, i32)>>,
+    pub(super) backstep_target: Mutex<Option<BackstepTarget>>,
     pub seek_display: AtomicF64,
     pub seeking: AtomicBool,
     pub step: AtomicBool,
@@ -366,32 +387,70 @@ impl SessionCtx {
             return self.seek_display.get();
         }
         let start = self.start_time.get();
-        let m = self.master_clock();
+        let stepping =
+            self.paused() && self.stepped.load(Ordering::Acquire) && self.video_active.load(Ordering::Acquire);
+        let m = if stepping { self.vclk.get(self.vq.serial()) } else { self.master_clock() };
         if m.is_finite() {
             let d = self.duration.get();
             let p = (m - start).max(0.0);
-            if d > 0.0 { p.min(d) } else { p }
+            if d > 0.0 && !stepping { p.min(d) } else { p }
         } else {
             self.seek_display.get()
         }
     }
 
     pub fn request_seek(&self, req: SeekRequest) {
+        self.queue_seek(req, None);
+    }
+
+    pub(super) fn retry_backstep(&self, target: BackstepTarget) -> bool {
+        let relative = (target.boundary - self.start_time.get()).max(0.0);
+        self.queue_seek(
+            SeekRequest {
+                target: relative,
+                relative: false,
+                precise: true,
+                direction: 0,
+                origin: 0.0,
+                backstep: Some(Backstep {
+                    boundary: target.boundary,
+                    rewind: (target.rewind * 4.0).min(relative),
+                    generation: 0,
+                }),
+            },
+            Some(target),
+        )
+    }
+
+    fn queue_seek(&self, req: SeekRequest, retry: Option<BackstepTarget>) -> bool {
+        let mut pending = self.seek_req.lock();
+        if retry.is_some_and(|target| {
+            pending.is_some()
+                || target.serial != self.vq.serial()
+                || !self.paused()
+                || target.generation != self.seek_generation.load(Ordering::Acquire)
+        }) {
+            return false;
+        }
         let base = if self.seeking.load(Ordering::Acquire) { self.seek_display.get() } else { self.position() };
         let target = if req.relative { (base + req.target).max(0.0) } else { req.target.max(0.0) };
         self.seek_display.set(target);
         // Preserve both the direction and the starting position when
         // converting a relative seek into a coalesced absolute request.
+        let generation = self.seek_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let abs = SeekRequest {
             target,
             relative: false,
             precise: req.precise,
             direction: req.direction,
             origin: if req.relative { base } else { target },
+            backstep: req.backstep.map(|step| Backstep { generation, ..step }),
         };
-        *self.seek_req.lock() = Some(abs);
+        *pending = Some(abs);
         self.seeking.store(true, Ordering::Release);
+        drop(pending);
         self.wake_demuxer();
+        true
     }
 }
 
@@ -474,9 +533,11 @@ fn new_session(controls: &Arc<Controls>, shared: &Arc<Shared>, source: &MediaSou
         video_finished: AtomicI32::new(-1),
         eof: AtomicBool::new(false),
         seek_req: Mutex::new(None),
+        seek_generation: AtomicU64::new(0),
         demux_cv: Condvar::new(),
         demux_lock: Mutex::new(()),
         seek_target: Mutex::new(None),
+        backstep_target: Mutex::new(None),
         seek_display: AtomicF64::new(0.0),
         seeking: AtomicBool::new(false),
         step: AtomicBool::new(false),
@@ -500,6 +561,9 @@ fn new_session(controls: &Arc<Controls>, shared: &Arc<Shared>, source: &MediaSou
     let speed = controls.speed();
     ctx.aclk.set_speed(speed);
     ctx.vclk.set_speed(speed);
+    let paused = controls.paused.load(Ordering::Acquire);
+    ctx.aclk.set_paused(paused);
+    ctx.vclk.set_paused(paused);
     Arc::new(ctx)
 }
 
@@ -580,9 +644,9 @@ impl Player {
     /// Starts playing `source`, replacing whatever was playing.
     pub fn load(&mut self, source: MediaSource, opts: LoadOptions) {
         self.stop_session();
+        self.controls.paused.store(opts.start_paused, Ordering::Release);
         let ctx = new_session(&self.controls, &self.shared, &source, 0);
         self.shared.current_session.store(ctx.id, Ordering::Release);
-        self.controls.paused.store(opts.start_paused, Ordering::Release);
         {
             let mut st = self.shared.state.lock();
             *st = PlaybackState { status: Status::Loading, source: Some(source.clone()), ..Default::default() };
@@ -706,13 +770,19 @@ impl Player {
             ctx.vclk.set_paused(paused);
             if was && !paused && ctx.stepped.swap(false, Ordering::AcqRel) {
                 // Frame stepping desynchronised audio; realign precisely.
-                let pos = ctx.position();
+                let pos = ctx
+                    .last_frame
+                    .lock()
+                    .as_ref()
+                    .filter(|frame| frame.serial == ctx.vq.serial() && frame.pts.is_finite())
+                    .map_or_else(|| ctx.position(), |frame| (frame.pts - ctx.start_time.get()).max(0.0));
                 ctx.request_seek(SeekRequest {
                     target: pos,
                     relative: false,
                     precise: true,
                     direction: 0,
                     origin: 0.0,
+                    backstep: None,
                 });
             }
             ctx.update_state(|st| {
@@ -754,7 +824,7 @@ impl Player {
             } else {
                 0
             };
-            s.ctx.request_seek(SeekRequest { target, relative, precise, direction, origin: 0.0 });
+            s.ctx.request_seek(SeekRequest { target, relative, precise, direction, origin: 0.0, backstep: None });
             s.ctx.update_state(|st| {
                 if st.status == Status::Ended {
                     st.status = if s.ctx.paused() { Status::Paused } else { Status::Playing };
@@ -776,19 +846,41 @@ impl Player {
             s.ctx.step.store(true, Ordering::Release);
             s.ctx.stepped.store(true, Ordering::Release);
         } else {
-            let fps = self.with_state(|st| st.video.as_ref().map(|v| v.fps).unwrap_or(25.0));
-            let fd = if fps > 1.0 { 1.0 / fps } else { 0.04 };
-            let pos = s.ctx.position();
+            let ctx = &s.ctx;
+            let local_video = self.with_state(|st| {
+                matches!(st.source, Some(MediaSource::File(_)))
+                    && st.media.as_ref().is_some_and(|media| media.seekable && !media.is_live)
+            }) && ctx.video_active.load(Ordering::Acquire);
+            let (target, backstep) = if local_video {
+                let Some(pts) = ctx
+                    .last_frame
+                    .lock()
+                    .as_ref()
+                    .filter(|frame| frame.serial == ctx.vq.serial() && frame.pts.is_finite())
+                    .map(|frame| frame.pts)
+                else {
+                    return;
+                };
+                let target = pts - ctx.start_time.get();
+                if target <= 0.0 {
+                    return;
+                }
+                (target, Some(Backstep { boundary: pts, rewind: 0.25, generation: 0 }))
+            } else {
+                let fps = self.with_state(|st| st.video.as_ref().map(|v| v.fps).unwrap_or(25.0));
+                let fd = if fps > 1.0 { 1.0 / fps } else { 0.04 };
+                ((ctx.position() - fd * 1.5).max(0.0), None)
+            };
             s.ctx.request_seek(SeekRequest {
-                target: (pos - fd * 1.5).max(0.0),
+                target,
                 relative: false,
                 precise: true,
                 direction: 0,
                 origin: 0.0,
+                backstep,
             });
             s.ctx.stepped.store(true, Ordering::Release);
         }
-        let _ = s;
     }
 
     pub fn volume(&self) -> f64 {
@@ -862,7 +954,14 @@ impl Player {
             && self.paused()
         {
             let pos = s.ctx.position();
-            s.ctx.request_seek(SeekRequest { target: pos, relative: false, precise: true, direction: 0, origin: 0.0 });
+            s.ctx.request_seek(SeekRequest {
+                target: pos,
+                relative: false,
+                precise: true,
+                direction: 0,
+                origin: 0.0,
+                backstep: None,
+            });
         }
     }
 
@@ -959,7 +1058,14 @@ impl Player {
         *s.ctx.screenshot_req.lock() = Some(path);
         if self.paused() || s.ctx.eof.load(Ordering::Acquire) {
             let pos = s.ctx.position();
-            s.ctx.request_seek(SeekRequest { target: pos, relative: false, precise: true, direction: 0, origin: 0.0 });
+            s.ctx.request_seek(SeekRequest {
+                target: pos,
+                relative: false,
+                precise: true,
+                direction: 0,
+                origin: 0.0,
+                backstep: None,
+            });
         }
     }
 
@@ -987,6 +1093,35 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.stop_session();
     }
+}
+
+#[test]
+fn a_backstep_retry_cannot_replace_a_newer_seek_already_taken_by_the_demuxer() {
+    let player = Player::new(EngineConfig::default(), || {});
+    player.controls.paused.store(true, Ordering::Release);
+    let ctx = new_session(&player.controls, &player.shared, &MediaSource::File("test.mp4".into()), 0);
+    let request = SeekRequest {
+        target: 3.0,
+        relative: false,
+        precise: true,
+        direction: 0,
+        origin: 0.0,
+        backstep: Some(Backstep { boundary: 3.0, rewind: 0.25, generation: 0 }),
+    };
+    ctx.request_seek(request);
+    let first = ctx.seek_req.lock().take().unwrap().backstep.unwrap();
+    let older = BackstepTarget {
+        serial: ctx.vq.serial(),
+        boundary: first.boundary,
+        rewind: first.rewind,
+        at_start: false,
+        generation: first.generation,
+    };
+    ctx.request_seek(SeekRequest { target: 6.0, backstep: None, ..request });
+    assert_eq!(ctx.seek_req.lock().take().unwrap().target, 6.0);
+    assert!(!ctx.retry_backstep(older));
+    assert!(ctx.seek_req.lock().is_none());
+    assert_eq!(ctx.seek_display.get(), 6.0);
 }
 
 /// One-time library initialisation.

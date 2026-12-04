@@ -1,9 +1,13 @@
 //! Bounded, cache-only playlist previews. Explicit regeneration uses a separate worker.
+#[cfg(test)]
+mod retention_benchmark;
+
 use super::background_tasks::{
     ControlStatus, GenerationQueue, PersistedGeneration, TaskControl, TaskId, TaskInfo, TaskKind, TaskRegistry,
     TaskState,
 };
 use super::thumbnails::{Preview, TimelineThumbnails};
+use crate::engine::thumbnails::FrameSampling;
 use crate::engine::{
     MediaSource, PlaybackState, Status, TrackId,
     thumbnails::{
@@ -25,7 +29,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, TryRecvError},
     },
 };
@@ -70,6 +74,7 @@ pub(super) struct Key {
     pub count: u32,
     width: u32,
     height: u32,
+    frame_sampling: FrameSampling,
     pub(super) directory: PathBuf,
 }
 impl Key {
@@ -93,7 +98,15 @@ impl Key {
         policy: ThumbnailPolicy,
     ) -> Option<Self> {
         let spec = policy.spec(stream, duration).ok()?;
-        Some(Self { path, stream: spec.stream, count: spec.count, width: spec.width, height: spec.height, directory })
+        Some(Self {
+            path,
+            stream: spec.stream,
+            count: spec.count,
+            width: spec.width,
+            height: spec.height,
+            frame_sampling: spec.frame_sampling,
+            directory,
+        })
     }
     pub fn selection_key(&self) -> String {
         format!("{}:{}", self.stream, self.path.to_string_lossy())
@@ -118,7 +131,25 @@ impl Key {
             .unwrap_or(duration * crate::engine::thumbnails::representative_fraction(&self.path))
     }
     pub(super) fn spec(&self) -> ThumbnailSpec {
-        ThumbnailSpec { stream: self.stream, count: self.count, width: self.width, height: self.height }
+        ThumbnailSpec {
+            stream: self.stream,
+            count: self.count,
+            width: self.width,
+            height: self.height,
+            frame_sampling: self.frame_sampling,
+        }
+    }
+
+    pub(super) fn selection(&self, target: f64) -> thumbnail_cache::Selection {
+        thumbnail_cache::Selection {
+            path: self.path.clone(),
+            stream: self.stream,
+            count: self.count,
+            width: self.width,
+            height: self.height,
+            frame_sampling: self.frame_sampling,
+            target,
+        }
     }
 }
 
@@ -159,12 +190,18 @@ enum JobKind {
 struct HoverJob {
     key: Key,
     cancel: Arc<AtomicBool>,
-    result: Receiver<anyhow::Result<HoverWindow>>,
+    reserved_pixel_bytes: u64,
+    result: Receiver<anyhow::Result<HoverWindow<Preview>>>,
 }
 impl Drop for HoverJob {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+pub(super) struct PlaylistPreviewMemory {
+    pub decoded_bytes: u64,
+    pub additional_prefetch_bytes: u64,
 }
 
 struct InlineJob {
@@ -225,14 +262,7 @@ fn packed_representative(
     display: bool,
     stop: &AtomicBool,
 ) -> Option<Thumbnail> {
-    let selection = thumbnail_cache::Selection {
-        path: key.path.clone(),
-        stream: key.stream,
-        count: key.count,
-        width: key.spec().width,
-        height: key.spec().height,
-        target,
-    };
+    let selection = key.selection(target);
     let started = std::time::Instant::now();
     if let Some(p) = pack.as_deref_mut() {
         for row in rows {
@@ -277,14 +307,7 @@ fn persist_selection(
     sample: Option<&Thumbnail>,
 ) -> anyhow::Result<()> {
     let key = &row.key;
-    let selection = thumbnail_cache::Selection {
-        path: key.path.clone(),
-        stream: key.stream,
-        count: key.count,
-        width: key.spec().width,
-        height: key.spec().height,
-        target: row.target,
-    };
+    let selection = key.selection(row.target);
     let matches_time = |time: f64| (time - row.target).abs() <= 0.000001;
     if let Some(stored) = pack.compatible_selection(row.item, &selection) {
         if let Ok(Some((time, _))) = pack.read(row.item, &stored) {
@@ -359,6 +382,7 @@ pub(super) struct PlaylistPreviews {
     hover_cache: Option<Arc<HoverCache>>,
     hover_decoded_budget: u64,
     retained_budget: Option<u64>,
+    generation_decoded_budget: Arc<AtomicU64>,
     hover_worker: Option<HoverJob>,
     hover_wake: Option<futures::channel::mpsc::UnboundedSender<()>>,
     pending: VecDeque<(Key, f64)>,
@@ -904,10 +928,42 @@ impl PlaylistPreviews {
         images.iter().map(|p| u64::from(p.width) * u64::from(p.height) * 4).sum()
     }
 
+    fn active_window_bytes(&self) -> u64 {
+        self.hover_window.as_ref().map_or(0, |(_, _, _, images)| Self::decoded_bytes(images))
+    }
+
+    fn hover_reservation_bytes(&self) -> u64 {
+        self.hover_worker.as_ref().map_or(0, |job| job.reserved_pixel_bytes)
+    }
+
+    pub(super) fn decoded_preview_memory(&self) -> PlaylistPreviewMemory {
+        let active = self.active_window_bytes();
+        PlaylistPreviewMemory {
+            decoded_bytes: self.full_sets_bytes() + active,
+            additional_prefetch_bytes: self.hover_reservation_bytes().saturating_sub(active),
+        }
+    }
+
+    fn full_set_budget(&self) -> u64 {
+        // Full prefetch reuses the active window from the same cache.
+        let active = self.active_window_bytes().max(self.hover_reservation_bytes());
+        self.retained_budget.unwrap_or(256 * 1024 * 1024).saturating_sub(active)
+    }
+
+    fn full_sets_bytes(&self) -> u64 {
+        self.full.iter().chain(self.recent.iter()).map(|(_, images)| Self::decoded_bytes(images)).sum()
+    }
+
+    fn update_generation_decoded_budget(&self) {
+        let available = self.full_set_budget().saturating_sub(self.full_sets_bytes());
+        self.generation_decoded_budget.store(available, Ordering::Relaxed);
+    }
+
     fn trim_full_sets(&mut self) {
-        let budget = self.retained_budget.unwrap_or(256 * 1024 * 1024);
-        let mut bytes = self.full.as_ref().map_or(0, |(_, images)| Self::decoded_bytes(images));
-        bytes += self.recent.iter().map(|(_, images)| Self::decoded_bytes(images)).sum::<u64>();
+        // The small active window stays available. Older full sets use the
+        // space left after its pixels have been accounted for.
+        let budget = self.full_set_budget();
+        let mut bytes = self.full_sets_bytes();
         while bytes > budget || self.recent.len() > 1024 {
             let Some((_, images)) = self.recent.pop_front() else { break };
             bytes = bytes.saturating_sub(Self::decoded_bytes(&images));
@@ -918,6 +974,7 @@ impl PlaylistPreviews {
         if bytes > budget {
             self.drop_full();
         }
+        self.update_generation_decoded_budget();
     }
 
     fn replace_full(&mut self, key: Key, images: Vec<Preview>) {
@@ -943,6 +1000,20 @@ impl PlaylistPreviews {
             self.retire_if_unused(id);
         }
         self.trim_full_sets();
+    }
+
+    fn retain_generated_images(&mut self, key: Key, target: f64, images: Vec<Thumbnail>) {
+        let bytes = images
+            .iter()
+            .map(|sample| u64::from(sample.image.width()) * u64::from(sample.image.height()) * 4)
+            .sum::<u64>();
+        if bytes <= self.full_set_budget() {
+            self.replace_full(key, images.into_iter().map(Preview::from_bgra).collect());
+        } else if let Some(image) =
+            images.into_iter().min_by(|a, b| (a.time - target).abs().total_cmp(&(b.time - target).abs()))
+        {
+            self.remember(key, target, Some(Preview::from_bgra(image)));
+        }
     }
 
     fn promote_recent(&mut self, key: &Key) {
@@ -1115,9 +1186,12 @@ impl PlaylistPreviews {
     }
 
     fn cancel_hover(&mut self) {
-        self.hover_worker = None;
+        let released = self.hover_worker.take().is_some();
         self.hover_cache = None;
         self.drop_hover_window();
+        if released {
+            self.update_generation_decoded_budget();
+        }
     }
 
     fn drop_hover_window(&mut self) {
@@ -1125,33 +1199,19 @@ impl PlaylistPreviews {
             for p in images {
                 self.retire_if_unused(p.image.id);
             }
+            self.update_generation_decoded_budget();
         }
     }
 
-    // Preserve the RenderImage (and its atlas identity) for overlapping samples
-    // from the same immutable compressed cache. Publish before retiring old IDs.
-    fn replace_hover_images(&mut self, key: Key, lower: f64, upper: f64, images: Vec<Thumbnail>, reuse: bool) {
-        let old = self.hover_window.take();
-        let previous = old.as_ref().filter(|(k, _, _, _)| reuse && k == &key);
-        let images = images
-            .into_iter()
-            .map(|sample| {
-                previous
-                    .and_then(|(_, _, _, images)| {
-                        images
-                            .iter()
-                            .find(|p| p.time == sample.time && (p.width, p.height) == sample.image.dimensions())
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| Preview::from_bgra(sample))
-            })
-            .collect();
-        self.hover_window = Some((key, lower, upper, images));
+    // Publish before retiring old IDs so overlapping previews keep their atlas entries.
+    fn publish_hover_images(&mut self, key: Key, lower: f64, upper: f64, images: Vec<Preview>) {
+        let old = self.hover_window.replace((key, lower, upper, images));
         if let Some((_, _, _, images)) = old {
             for p in images {
                 self.retire_if_unused(p.image.id);
             }
         }
+        self.trim_full_sets();
     }
 
     /// Called directly by pointer events and by worker wake-ups, not just the UI tick.
@@ -1194,9 +1254,8 @@ impl PlaylistPreviews {
         if let Some(job) = self.hover_worker.take() {
             match job.result.try_recv() {
                 Ok(Ok(window)) => {
-                    let reuse = self.hover_cache.as_ref().is_some_and(|cache| Arc::ptr_eq(cache, &window.cache));
                     self.hover_cache = Some(window.cache);
-                    self.replace_hover_images(key.clone(), window.lower, window.upper, window.images, reuse);
+                    self.publish_hover_images(key.clone(), window.lower, window.upper, window.images);
                     if window.lower == f64::NEG_INFINITY
                         && window.upper == f64::INFINITY
                         && let Some((_, _, _, images)) = self.hover_window.as_ref()
@@ -1237,25 +1296,48 @@ impl PlaylistPreviews {
             let cancel = Arc::new(AtomicBool::new(false));
             let (stop, work, wake) = (cancel.clone(), key.clone(), self.hover_wake.clone());
             let cached = self.hover_cache.clone();
+            let reserved_pixel_bytes = cached
+                .as_ref()
+                .filter(|cache| cache.fits_decoded_budget(budget))
+                .map_or(0, |cache| cache.decoded_pixel_bytes());
+            // The retained compressed cache and window are published and cleared together.
+            let previous = self
+                .hover_window
+                .as_ref()
+                .filter(|(k, _, _, _)| k == &key)
+                .map(|(_, _, _, images)| images.clone())
+                .unwrap_or_default();
             let (tx, result) = std::sync::mpsc::channel();
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
             if std::thread::Builder::new()
                 .name("playlist-hover".into())
                 .spawn(move || {
-                    let outcome = (|| {
-                        let mut window = match cached {
-                            Some(cache) => cache.window(time, &stop, false, budget)?,
-                            None => HoverCache::compatible_window(
-                                &work.path,
-                                work.spec(),
-                                &work.directory,
-                                time,
-                                &stop,
-                                budget,
-                            )?,
-                        };
-                        window.images = window.images.into_iter().map(to_bgra).collect();
-                        Ok(window)
-                    })();
+                    if start_rx.recv().is_err() {
+                        return;
+                    }
+                    let outcome = match cached {
+                        Some(cache) => cache.window_reusing(
+                            time,
+                            &stop,
+                            budget,
+                            &previous,
+                            |p| p.time,
+                            |image| Preview::from_bgra(to_bgra(image)),
+                        ),
+                        None => {
+                            HoverCache::compatible_window(&work.path, work.spec(), &work.directory, time, &stop, budget)
+                                .map(|window| HoverWindow {
+                                    lower: window.lower,
+                                    upper: window.upper,
+                                    cache: window.cache,
+                                    images: window
+                                        .images
+                                        .into_iter()
+                                        .map(|image| Preview::from_bgra(to_bgra(image)))
+                                        .collect(),
+                                })
+                        }
+                    };
                     let _ = tx.send(outcome);
                     if let Some(wake) = &wake {
                         let _ = wake.unbounded_send(());
@@ -1263,7 +1345,13 @@ impl PlaylistPreviews {
                 })
                 .is_ok()
             {
-                self.hover_worker = Some(HoverJob { key, cancel, result });
+                self.hover_worker = Some(HoverJob { key, cancel, reserved_pixel_bytes, result });
+                if reserved_pixel_bytes != 0 {
+                    let before = self.full_sets_bytes();
+                    self.trim_full_sets();
+                    changed |= self.full_sets_bytes() < before;
+                }
+                let _ = start_tx.send(());
             }
         }
         changed
@@ -1548,7 +1636,7 @@ impl PlaylistPreviews {
                             } else if mode != PlaylistThumbnails::None
                                 && self.hover.as_ref().is_none_or(|h| h.key == key)
                             {
-                                self.replace_full(key, images.into_iter().map(Preview::from_bgra).collect());
+                                self.retain_generated_images(key, target, images);
                             }
                         }
                         Ok(JobOutput::Representative(key, target, image, duration)) => {
@@ -1627,8 +1715,8 @@ impl PlaylistPreviews {
             let pack_slot = self.pack.clone();
             let cfg = settings.engine_config();
             let policy = *policy;
-            let decoded_budget =
-                settings.thumbnail_decoded_ram_bytes().saturating_sub(timeline.decoded_preview_bytes());
+            self.update_generation_decoded_budget();
+            let decoded_budget = self.generation_decoded_budget.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = cancel.clone();
             let task_control = Arc::new(TaskControl::default());
@@ -1640,17 +1728,11 @@ impl PlaylistPreviews {
                 super::background_priority::lower();
                 let result = (|| -> JobResult {
                     anyhow::ensure!(!stop.load(Ordering::Relaxed), "thumbnail generation cancelled");
+                    anyhow::ensure!(worker_control.checkpoint(), "thumbnail generation cancelled");
                     match work {
                         JobKind::Generate(path, selected_stream, single, _) => {
                             if let Some((id, row)) = auto {
-                                let selection = thumbnail_cache::Selection {
-                                    path: row.key.path.clone(),
-                                    stream: row.key.stream,
-                                    count: row.key.count,
-                                    width: row.key.spec().width,
-                                    height: row.key.spec().height,
-                                    target: row.target,
-                                };
+                                let selection = row.key.selection(row.target);
                                 let slot = pack_slot.lock();
                                 if slot.as_ref().is_some_and(|(dir, old, _)| dir == &row.key.directory && *old == id) {
                                     if slot.as_ref().is_some_and(|(_, _, pack)| {
@@ -1723,7 +1805,7 @@ impl PlaylistPreviews {
                                     checkpoint: &|| worker_control.checkpoint(),
                                 },
                                 target,
-                                decoded_budget,
+                                &|| decoded_budget.load(Ordering::Relaxed),
                             )?;
                             Ok(JobOutput::Media(
                                 key,
@@ -1734,7 +1816,11 @@ impl PlaylistPreviews {
                             ))
                         }
                     }
-                })();
+                })()
+                .and_then(|output| {
+                    anyhow::ensure!(worker_control.checkpoint(), "thumbnail generation cancelled");
+                    Ok(output)
+                });
                 let _ = tx.send(result);
             });
             match spawned {
@@ -1854,6 +1940,7 @@ mod tests {
                 count: 20,
                 width: 240,
                 height: 135,
+                frame_sampling: FrameSampling::Fast,
                 target: 35.,
             };
             assert!(pack.read(row.item, &selection)?.is_some());
@@ -1887,6 +1974,7 @@ mod tests {
                 count: 20,
                 width: 240,
                 height: 135,
+                frame_sampling: FrameSampling::Fast,
                 target: 35.,
             };
             let (time, jpeg) = pack.read(row.item, &selection)?.expect("selected frame");
@@ -1994,7 +2082,7 @@ mod tests {
         let mut keys = Vec::new();
         for frequency in frequencies {
             for resolution in resolutions {
-                let policy = ThumbnailPolicy { frequency, resolution };
+                let policy = ThumbnailPolicy { frequency, resolution, ..ThumbnailPolicy::default() };
                 let other = Key::from_policy(key.path.clone(), 0, 60.0, key.directory.clone(), policy).unwrap();
                 assert_eq!(other.spec(), policy.spec(0, 60.0).unwrap());
                 assert_eq!(other == key, policy == ThumbnailPolicy::default());
@@ -2086,16 +2174,16 @@ mod tests {
     fn hover_expansion_preserves_overlapping_texture_ids() {
         let mut previews = PlaylistPreviews::default();
         let key = test_key("movie.mp4".into(), "cache".into());
-        let make = |time| Thumbnail { time, image: image::RgbaImage::new(2, 2) };
-        previews.replace_hover_images(key.clone(), 0., 10., vec![make(2.), make(5.)], false);
+        let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
+        previews.publish_hover_images(key.clone(), 0., 10., vec![make(2.), make(5.)]);
         let first = previews.scrub(&key, 2.).unwrap().image.id;
-        let shared = previews.scrub(&key, 5.).unwrap().image.clone();
-        previews.replace_hover_images(key.clone(), 3., 15., vec![make(5.), make(12.)], true);
-        assert!(Arc::ptr_eq(&previews.scrub(&key, 5.).unwrap().image, &shared));
+        let shared = previews.scrub(&key, 5.).unwrap().clone();
+        previews.publish_hover_images(key.clone(), 3., 15., vec![shared.clone(), make(12.)]);
+        assert!(Arc::ptr_eq(&previews.scrub(&key, 5.).unwrap().image, &shared.image));
         assert_eq!(previews.retired, vec![first]);
-        previews.replace_hover_images(key.clone(), 3., 15., vec![make(5.), make(12.)], false);
-        assert!(!Arc::ptr_eq(&previews.scrub(&key, 5.).unwrap().image, &shared));
-        assert!(previews.retired.contains(&shared.id));
+        previews.publish_hover_images(key.clone(), 3., 15., vec![make(5.), make(12.)]);
+        assert!(!Arc::ptr_eq(&previews.scrub(&key, 5.).unwrap().image, &shared.image));
+        assert!(previews.retired.contains(&shared.image.id));
     }
 
     #[test]
@@ -2123,6 +2211,87 @@ mod tests {
         previews.retained_budget = Some(0);
         previews.trim_full_sets();
         assert!(previews.full.is_none());
+    }
+
+    #[test]
+    fn active_hover_window_evicts_older_full_sets() {
+        let mut previews = PlaylistPreviews { retained_budget: Some(48), ..Default::default() };
+        let make_key = |path: &str| test_key(path.into(), "cache".into());
+        let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
+        let a = make_key("a.mp4");
+        let b = make_key("b.mp4");
+        let c = make_key("c.mp4");
+        let active = make_key("active.mp4");
+        let oldest = make(5.0);
+        previews.replace_full(a.clone(), vec![oldest.clone()]);
+        previews.replace_full(b.clone(), vec![make(5.0)]);
+        previews.replace_full(c.clone(), vec![make(5.0)]);
+        assert_eq!(previews.generation_decoded_budget.load(Ordering::Relaxed), 0);
+        previews.publish_hover_images(active.clone(), 0.0, 10.0, vec![make(4.0)]);
+        assert!(previews.scrub(&a, 5.0).is_none());
+        assert!(previews.retired.contains(&oldest.image.id));
+        assert!(previews.scrub(&b, 5.0).is_some());
+        assert!(previews.scrub(&c, 5.0).is_some());
+        assert!(previews.scrub(&active, 4.0).is_some());
+        assert_eq!(previews.generation_decoded_budget.load(Ordering::Relaxed), 0);
+
+        previews.retained_budget = Some(64);
+        previews.trim_full_sets();
+        assert_eq!(previews.generation_decoded_budget.load(Ordering::Relaxed), 16);
+
+        previews.retained_budget = Some(8);
+        previews.trim_full_sets();
+        assert!(previews.full.is_none() && previews.recent.is_empty());
+        assert!(previews.scrub(&active, 4.0).is_some());
+    }
+
+    #[test]
+    fn hover_prefetch_reserves_pixels_and_releases_budget_on_cancel() {
+        let mut previews = PlaylistPreviews { retained_budget: Some(64), ..Default::default() };
+        let key = |path: &str| test_key(path.into(), "cache".into());
+        let make = || Preview::from_bgra(Thumbnail { time: 5.0, image: image::RgbaImage::new(2, 2) });
+        let old = key("old.mp4");
+        let recent = key("recent.mp4");
+        let hovered = key("hovered.mp4");
+        previews.replace_full(old.clone(), vec![make()]);
+        previews.replace_full(recent.clone(), vec![make()]);
+        previews.publish_hover_images(hovered.clone(), 0.0, 10.0, vec![make()]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, result) = std::sync::mpsc::channel();
+        previews.hover_worker =
+            Some(HoverJob { key: hovered.clone(), cancel: cancel.clone(), reserved_pixel_bytes: 48, result });
+        previews.trim_full_sets();
+        assert!(previews.scrub(&old, 5.0).is_none());
+        assert!(previews.scrub(&recent, 5.0).is_some());
+        assert!(previews.scrub(&hovered, 5.0).is_some());
+        assert_eq!(previews.generation_decoded_budget.load(Ordering::Relaxed), 0);
+        let memory = previews.decoded_preview_memory();
+        assert_eq!(memory.decoded_bytes, 32);
+        assert_eq!(memory.additional_prefetch_bytes, 32);
+
+        previews.cancel_hover();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(previews.generation_decoded_budget.load(Ordering::Relaxed), 48);
+        let memory = previews.decoded_preview_memory();
+        assert_eq!(memory.decoded_bytes, 16);
+        assert_eq!(memory.additional_prefetch_bytes, 0);
+    }
+
+    #[test]
+    fn oversized_generation_keeps_representative_and_existing_full_set() {
+        let mut previews = PlaylistPreviews { retained_budget: Some(64), ..Default::default() };
+        let existing = test_key("existing.mp4".into(), "cache".into());
+        let active = test_key("hovered.mp4".into(), "cache".into());
+        let generated = test_key("generated.mp4".into(), "cache".into());
+        let make = |time| Thumbnail { time, image: image::RgbaImage::new(2, 2) };
+        previews.replace_full(existing.clone(), vec![Preview::from_bgra(make(5.0))]);
+        previews.publish_hover_images(active.clone(), 0.0, 10.0, vec![Preview::from_bgra(make(5.0))]);
+        previews.retained_budget = Some(40);
+        previews.retain_generated_images(generated.clone(), 4.0, vec![make(1.0), make(5.0)]);
+        assert!(previews.full_scrub(&existing, 5.0).is_some());
+        assert!(previews.scrub(&active, 5.0).is_some());
+        assert!(previews.full_scrub(&generated, 4.0).is_none());
+        assert_eq!(previews.cached_representative(&generated, 4.0, 4.0).unwrap().time, 5.0);
     }
 
     #[test]
@@ -2192,7 +2361,11 @@ mod tests {
         let mut previews = PlaylistPreviews::default();
         let path = PathBuf::from("movie.mp4");
         let standard = ThumbnailPolicy::default();
-        let ultra = ThumbnailPolicy { frequency: ThumbnailFrequency::Ultra, resolution: ThumbnailResolution::Ultra };
+        let ultra = ThumbnailPolicy {
+            frequency: ThumbnailFrequency::Ultra,
+            resolution: ThumbnailResolution::Ultra,
+            ..ThumbnailPolicy::default()
+        };
         previews.generate_missing(path.clone(), Some(0), standard);
         previews.generate_missing(path.clone(), Some(0), ultra);
         assert_eq!(previews.compatible_generation_index(0), 1);
@@ -2208,7 +2381,11 @@ mod tests {
         previews.generate_missing(
             path.clone(),
             Some(0),
-            ThumbnailPolicy { frequency: ThumbnailFrequency::Ultra, resolution: ThumbnailResolution::Low },
+            ThumbnailPolicy {
+                frequency: ThumbnailFrequency::Ultra,
+                resolution: ThumbnailResolution::Low,
+                ..ThumbnailPolicy::default()
+            },
         );
         assert_eq!(previews.compatible_generation_index(0), 0);
         previews.generate_missing(path, Some(0), ultra);

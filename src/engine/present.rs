@@ -22,6 +22,68 @@ const MAX_FRAME_DURATION: f64 = 10.0;
 /// all bilinear sampling reaches.
 const PRESENT_PAD: u32 = 1;
 
+enum BackstepFrame {
+    Normal,
+    Pending,
+    Previous(VideoFrame, u64),
+    KeepCurrent(f64, u64),
+}
+
+#[derive(Default)]
+struct BackstepSearch {
+    serial: Option<i32>,
+    previous: Option<VideoFrame>,
+    retrying: bool,
+}
+
+impl BackstepSearch {
+    fn select(&mut self, ctx: &SessionCtx, serial: i32, head: Option<f64>) -> BackstepFrame {
+        if self.serial != Some(serial) {
+            *self = Self { serial: Some(serial), ..Self::default() };
+        }
+        let target = *ctx.backstep_target.lock();
+        let Some(target) = target.filter(|target| target.serial == serial) else {
+            return BackstepFrame::Normal;
+        };
+        if self.retrying || ctx.seek_generation.load(Ordering::Acquire) != target.generation {
+            std::thread::sleep(Duration::from_millis(2));
+            return BackstepFrame::Pending;
+        }
+        if let Some(pts) = head {
+            if !pts.is_finite() || pts < target.boundary {
+                if let Some(frame) = ctx.frames.pop_serial(serial)
+                    && frame.pts.is_finite()
+                    && self.previous.as_ref().is_none_or(|old| old.pts <= frame.pts)
+                {
+                    self.previous = Some(frame);
+                }
+                return BackstepFrame::Pending;
+            }
+        } else if ctx.video_finished.load(Ordering::Acquire) != serial {
+            ctx.frames.wait(Duration::from_millis(10));
+            return BackstepFrame::Pending;
+        }
+
+        if self.previous.is_none() && !target.at_start {
+            self.retrying = ctx.retry_backstep(target);
+            return BackstepFrame::Pending;
+        }
+        let mut active = ctx.backstep_target.lock();
+        if active.is_none_or(|target| target.serial != serial) {
+            return BackstepFrame::Pending;
+        }
+        *active = None;
+        if let Some(frame) = self.previous.take() {
+            BackstepFrame::Previous(frame, target.generation)
+        } else {
+            if head == Some(target.boundary) {
+                ctx.frames.pop_serial(serial);
+            }
+            BackstepFrame::KeepCurrent(target.boundary, target.generation)
+        }
+    }
+}
+
 /// Cached swscale context for YUV → BGRA (+ scale) conversion, and the GPU
 /// conversion for pictures still on the GPU ([`GpuConvert`]).
 pub struct Converter {
@@ -689,6 +751,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
     // when, and the look it was last decoded again for.
     let mut cover_look: (Option<Look>, std::time::Instant) = (None, std::time::Instant::now());
     let mut cover_redone: Option<Look> = None;
+    let mut backstep = BackstepSearch::default();
 
     while ctx.alive() && !stop.load(Ordering::Acquire) {
         stats.report(&ctx);
@@ -701,8 +764,43 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
         let serial = ctx.vq.serial();
 
         // Discard frames from before the latest seek.
-        let head = ctx.frames.with_front(|a, b| a.map(|a| (a.pts, a.duration, a.serial, b.map(|b| (b.pts, b.serial)))));
+        let queued =
+            ctx.frames.with_front(|a, b| a.map(|a| (a.pts, a.duration, a.serial, b.map(|b| (b.pts, b.serial)))));
+        if let Some((_, _, frame_serial, _)) = queued
+            && frame_serial != serial
+        {
+            if ctx.vq.serial() == serial {
+                ctx.frames.pop_serial(frame_serial);
+            }
+            continue;
+        }
+        let previous = match backstep.select(&ctx, serial, queued.map(|(pts, ..)| pts)) {
+            BackstepFrame::Normal => None,
+            BackstepFrame::Pending => continue,
+            BackstepFrame::Previous(frame, generation) => Some((frame, generation)),
+            BackstepFrame::KeepCurrent(pts, generation) => {
+                if generation != ctx.seek_generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                ctx.vclk.set(pts, serial);
+                last = Some((pts, last.map_or(0.0, |(_, duration, _)| duration), serial));
+                if let Some(frame) = ctx.last_frame.lock().as_mut() {
+                    frame.serial = serial;
+                }
+                ctx.show_one.store(false, Ordering::Release);
+                if ctx.seeking.swap(false, Ordering::AcqRel) {
+                    ctx.update_state(|st| st.seeking = false);
+                }
+                ctx.wake();
+                continue;
+            }
+        };
+        let head = previous.as_ref().map(|(frame, _)| (frame.pts, frame.duration, frame.serial, None)).or(queued);
         let Some((pts, dur, fserial, next)) = head else {
+            if step && ctx.video_finished.load(Ordering::Acquire) == serial {
+                ctx.step.store(false, Ordering::Release);
+                ctx.wake();
+            }
             // Cover art on screen for another window size or other scaling:
             // once that settles, have it decoded (and upscaled) again.
             if ctx.cover_art.load(Ordering::Acquire) && !ctx.is_standby() && shown_look.is_some() {
@@ -723,11 +821,6 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             ctx.frames.wait(Duration::from_millis(10));
             continue;
         };
-        if fserial != serial {
-            ctx.frames.pop();
-            continue;
-        }
-
         // Preloaded next item: have the first picture ready for the switch.
         if ctx.is_standby() {
             ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
@@ -741,7 +834,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
         // paused isn't black, and audio and video start together).
         let shown_this_serial = last.map(|l| l.2) == Some(fserial);
         let audio_pending = ctx.audio_pending();
-        let hold = (paused || audio_pending) && shown_this_serial;
+        let hold = (paused || audio_pending) && shown_this_serial && previous.is_none();
         if hold && !step && !show_one {
             // The window was resized (or the scaling changed) while paused:
             // redo the picture on screen rather than leave it stretched.
@@ -782,6 +875,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
                     precise: true,
                     direction: 0,
                     origin: 0.0,
+                    backstep: None,
                 });
             }
             // Keep the next picture converted so un-pausing is instant.
@@ -804,7 +898,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             _ => 0.0,
         } / speed;
 
-        let instant = step || show_one || ((paused || audio_pending) && !shown_this_serial);
+        let instant = previous.is_some() || step || show_one || ((paused || audio_pending) && !shown_this_serial);
         let delay = if instant { 0.0 } else { target_delay(&ctx, last_duration) };
         let t = now();
         if !instant && t < frame_timer + delay {
@@ -829,7 +923,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             let d = npts - pts;
             let dd = if d.is_finite() && d > 0.0 && d < MAX_FRAME_DURATION { d } else { dur } / speed;
             if t > frame_timer + dd {
-                if let Some(vf) = ctx.frames.pop() {
+                if let Some(vf) = ctx.frames.pop_serial(serial) {
                     last = Some((vf.pts, vf.duration, vf.serial));
                 }
                 prepared = None;
@@ -844,8 +938,11 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             }
         }
 
-        ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
-        let Some(vf) = ctx.frames.pop() else { continue };
+        if previous.is_none() {
+            ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
+        }
+        let previous_generation = previous.as_ref().map(|(_, generation)| *generation);
+        let Some(vf) = previous.map(|(frame, _)| frame).or_else(|| ctx.frames.pop_serial(serial)) else { continue };
         let look = current_look(&ctx);
         let image = match prepared.take() {
             // Out of sight: keep time, skip the conversion.
@@ -853,6 +950,11 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             Some(p) if p.serial == vf.serial && p.pts.to_bits() == vf.pts.to_bits() && p.look == look => Some(p.image),
             _ => prepare(&ctx, &mut conv, &vf, &mut stats),
         };
+        if vf.serial != ctx.vq.serial()
+            || previous_generation.is_some_and(|generation| generation != ctx.seek_generation.load(Ordering::Acquire))
+        {
+            continue;
+        }
         if vf.pts.is_finite() {
             ctx.vclk.set(vf.pts, vf.serial);
         }
@@ -865,7 +967,8 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             {
                 *ctx.shared.frame_slot.lock() = Some(image);
             }
-            *ctx.last_frame.lock() = Some(LastFrame { frame: vf.frame, sar: vf.sar, source: vf.source });
+            *ctx.last_frame.lock() =
+                Some(LastFrame { frame: vf.frame, sar: vf.sar, source: vf.source, pts: vf.pts, serial: vf.serial });
             if ctx.seeking.swap(false, Ordering::AcqRel) {
                 ctx.update_state(|st| st.seeking = false);
             }
@@ -1007,6 +1110,8 @@ fn target_delay(ctx: &SessionCtx, delay: f64) -> f64 {
 pub struct LastFrame {
     pub frame: Frame,
     pub sar: f64,
+    pub pts: f64,
+    pub serial: i32,
     /// See [`VideoFrame::source`].
     pub source: Option<(i32, i32, f64)>,
 }

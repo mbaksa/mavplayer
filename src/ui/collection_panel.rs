@@ -694,6 +694,17 @@ impl PlayerView {
                 snapshot.sources.iter().any(|source| matches!(source, crate::engine::MediaSource::File(_)))
             });
             items.push(MenuItem::Header("GENERATE".into()));
+            for force in [false, true] {
+                items.push(
+                    MenuItem::action(
+                        if force { "Regenerate visualizations…" } else { "Generate missing visualizations…" },
+                        move |this, window, cx| {
+                            this.open_inactive_visualization_selection(collection, id, force, window, cx);
+                        },
+                    )
+                    .enabled(has_files),
+                );
+            }
             items.push(
                 MenuItem::action("Generate missing playlist thumbnails", move |this, _, cx| {
                     this.generate_inactive_playlist_assets(collection, id, false, true, true, cx);
@@ -719,14 +730,9 @@ impl PlayerView {
                 .enabled(has_files && self.settings.timeline_waveform),
             );
             for force in [false, true] {
-                let mut entries = vec![
-                    MenuItem::action("All barcode types", move |this, _, cx| {
-                        this.generate_inactive_source_barcodes(collection, id, None, force, cx);
-                    }),
-                    MenuItem::action("Selected barcode types…", move |this, window, cx| {
-                        this.open_inactive_source_barcode_selection(collection, id, force, window, cx);
-                    }),
-                ];
+                let mut entries = vec![MenuItem::action("All barcode types", move |this, _, cx| {
+                    this.generate_inactive_source_barcodes(collection, id, None, force, cx);
+                })];
                 for mode in crate::settings::BarcodeImportRules::MODES {
                     entries.push(MenuItem::action(mode.label(), move |this, _, cx| {
                         this.generate_inactive_source_barcodes(collection, id, Some(mode), force, cx);

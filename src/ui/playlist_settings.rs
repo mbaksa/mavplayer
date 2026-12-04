@@ -815,7 +815,20 @@ impl PlayerView {
             );
         }
         if menu.playlist_settings && !menu.playlist_properties {
-            body = body.child(heading("ITEM ORDER", t)).child(self.playlist_order_controls(cx));
+            body = body
+                .child(self.timeline_panel_toggle(
+                    "playlist-panel-scrub-bitrate",
+                    "Bitrate while scrubbing",
+                    self.settings.playlist_scrub_bitrate,
+                    true,
+                    "Show video and audio bitrate from saved analysis beside the playlist.",
+                    |_, _, window, cx| {
+                        window.dispatch_action(Box::new(super::actions::TogglePlaylistScrubBitrate), cx);
+                    },
+                    cx,
+                ))
+                .child(heading("ITEM ORDER", t))
+                .child(self.playlist_order_controls(cx));
         }
         let management_target = menu.playlist_management;
         let management_valid = management_target.is_none_or(|id| {

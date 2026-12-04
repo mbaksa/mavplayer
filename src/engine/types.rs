@@ -739,6 +739,8 @@ pub struct EngineConfig {
     pub decoder_threads: u32,
     pub dvd_region: u32,
     pub user_agent: String,
+    /// Optional cache of packet indexes for exact local video seeking.
+    pub keyframe_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -765,6 +767,7 @@ impl Default for EngineConfig {
             decoder_threads: 0,
             dvd_region: 0,
             user_agent: format!("MavPlayer/{}", env!("CARGO_PKG_VERSION")),
+            keyframe_cache_dir: None,
         }
     }
 }

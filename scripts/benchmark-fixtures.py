@@ -12,8 +12,28 @@ def run(command, **kwargs):
     return subprocess.run(command, check=True, **kwargs)
 
 
-def validate(report, kind):
-    assert report['schema_version'] == 3
+CACHE_FIELDS = tuple(f'{stage}_{unit}' for stage in
+                     ('jpeg_encode', 'jpeg_decode', 'index_read', 'payload_read', 'cache_write')
+                     for unit in ('calls', 'ms'))
+
+
+def validate_cache_metrics(miss, hit, cache_path):
+    n = miss['samples']
+    for row, is_hit in ((miss, False), (hit, True)):
+        m = row['cache_metrics']
+        expected = {'jpeg_encode': 0 if is_hit else n,
+                    'jpeg_decode': n if cache_path == 'decoded' else 0,
+                    'index_read': int(is_hit), 'payload_read': n if is_hit else 0,
+                    'cache_write': int(not is_hit)}
+        if m is None or any(m[k + '_calls'] != v or not (0 <= m[k + '_ms'] < float('inf'))
+                            for k, v in expected.items()):
+            raise ValueError('Inconsistent cache metrics')
+
+
+def validate(report, kind, cache_path):
+    assert report['schema_version'] == 6
+    assert report['cache_path'] == cache_path
+    assert report['cache_hit_policy'] == 'cache_only'
     assert report['benchmark'] == kind + '_generator'
     assert report['fixture_kind'] == 'synthetic'
     assert report['build_profile'] == 'release'
@@ -33,6 +53,19 @@ def validate(report, kind):
         assert miss['samples'] == hit['samples'] == (20 if kind == 'filmstrip' else 4096)
         assert miss['output_bytes'] == hit['output_bytes'] > 0
         assert miss['elapsed_ms'] >= 0 and hit['elapsed_ms'] >= 0
+        m = miss['extraction']
+        assert hit['extraction'] is None
+        if m is not None:
+            assert m['published_frames'] == miss['samples']
+            assert m['targets'] == m['seek_calls'] + m['carry_on_targets'] + m['chapter_skips']
+            assert m['received_frames'] == (m['published_frames'] + m['duplicate_frames']
+                                            + m['rejected_frames'] + m['conversion_failures'])
+            assert m['seek_failures'] <= m['seek_calls']
+        assert (m is not None) == (kind == 'filmstrip')
+        if kind == 'filmstrip':
+            validate_cache_metrics(miss, hit, cache_path)
+        else:
+            assert miss['cache_metrics'] is None and hit['cache_metrics'] is None
 
 
 def main():
@@ -75,12 +108,15 @@ def main():
             env[key] = str(bool(value)).lower() if key.endswith('DIRTY') else value
         except (OSError, subprocess.CalledProcessError):
             pass
-    for kind in ('filmstrip', 'waveform'):
-        report_path = output / (kind + '.json')
-        env.update(MAV_BENCH_KIND=kind, MAV_BENCH_OUTPUT=str(report_path))
+    for kind, cache_path, stem in (('filmstrip', 'decoded', 'filmstrip'),
+                                    ('filmstrip', 'compressed', 'filmstrip-compressed'),
+                                    ('waveform', 'waveform', 'waveform')):
+        report_path = output / (stem + '.json')
+        env.update(MAV_BENCH_KIND=kind, MAV_BENCH_OUTPUT=str(report_path),
+                   MAV_BENCH_CACHE_PATH='decoded' if kind == 'waveform' else cache_path)
         run(['cargo', 'test', '--locked', '--release', 'benchmark_media_cache', '--',
              '--ignored', '--nocapture', '--test-threads=1'], cwd=root, env=env)
-        validate(json.loads(report_path.read_text(encoding='utf-8')), kind)
+        validate(json.loads(report_path.read_text(encoding='utf-8')), kind, cache_path)
     print(f'Synthetic smoke checks passed: {output}')
 
 

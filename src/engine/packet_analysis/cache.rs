@@ -1,0 +1,401 @@
+//! Disposable packet analysis reports shared across callers.
+
+use super::{
+    BitrateReport, BitrateStatistics, KeyframeReport, MediaKind, ff, scan_bitrate, scan_keyframes, validate_bin_width,
+};
+use crate::engine::thumbnails::cache::{CACHE_LOCK, create_private_dir};
+use anyhow::Context;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub(crate) const DIRECTORY: &str = "bitrate-v1";
+pub(crate) const MAGIC: &[u8; 8] = b"MAVBRT01";
+pub(crate) const KEYFRAME_DIRECTORY: &str = "keyframes-v1";
+pub(crate) const KEYFRAME_MAGIC: &[u8; 8] = b"MAVKEY01";
+const BITRATE_REVISION: u32 = 1;
+const KEYFRAME_REVISION: u32 = 1;
+const MAX_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct Recipe {
+    path: PathBuf,
+    stream: usize,
+    width_ms: Option<u32>,
+    ffmpeg_format_version: u32,
+    revision: u32,
+}
+
+impl Recipe {
+    fn new(path: PathBuf, stream: usize, width_ms: Option<u32>) -> Self {
+        let revision = if width_ms.is_some() { BITRATE_REVISION } else { KEYFRAME_REVISION };
+        Self { path, stream, width_ms, ffmpeg_format_version: unsafe { ff::avformat_version() }, revision }
+    }
+
+    fn file(&self, directory: &Path) -> anyhow::Result<PathBuf> {
+        let id = fingerprint(&serde_json::to_vec(self)?);
+        let subdirectory = if self.width_ms.is_some() { DIRECTORY } else { KEYFRAME_DIRECTORY };
+        Ok(directory.join(subdirectory).join(format!("{id:016x}.bin")))
+    }
+
+    fn magic(&self) -> &[u8; 8] {
+        if self.width_ms.is_some() { MAGIC } else { KEYFRAME_MAGIC }
+    }
+}
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        let metadata = path.metadata()?;
+        anyhow::ensure!(metadata.is_file(), "not a regular media file");
+        Ok(Self { size: metadata.len(), modified: metadata.modified()? })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry<R> {
+    recipe: Recipe,
+    stamp: Stamp,
+    report: R,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CacheStatus {
+    Hit,
+    Stored,
+    Uncached,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CachedReport {
+    pub(crate) cache_status: CacheStatus,
+    #[serde(flatten)]
+    pub(crate) report: BitrateReport,
+    pub(crate) statistics: Option<BitrateStatistics>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CachedKeyframeReport {
+    cache_status: CacheStatus,
+    #[serde(flatten)]
+    pub(super) report: KeyframeReport,
+}
+
+impl CachedReport {
+    fn new(report: BitrateReport, cache_status: CacheStatus) -> Self {
+        let statistics = report.statistics();
+        Self { cache_status, report, statistics }
+    }
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3))
+}
+
+fn load<R: DeserializeOwned>(file: &Path, magic: &[u8; 8]) -> anyhow::Result<Entry<R>> {
+    anyhow::ensure!(file.symlink_metadata()?.file_type().is_file(), "invalid analysis cache file");
+    let mut reader = File::open(file)?;
+    let mut header = [0; 8];
+    reader.read_exact(&mut header)?;
+    anyhow::ensure!(&header == magic, "invalid analysis cache header");
+    let mut checksum = [0; 8];
+    reader.read_exact(&mut checksum)?;
+    let mut payload = Vec::new();
+    reader.take(MAX_PAYLOAD_BYTES + 1).read_to_end(&mut payload)?;
+    anyhow::ensure!(payload.len() as u64 <= MAX_PAYLOAD_BYTES, "analysis cache entry too large");
+    anyhow::ensure!(u64::from_le_bytes(checksum) == fingerprint(&payload), "damaged analysis cache entry");
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+fn load_matching<R: DeserializeOwned>(
+    file: &Path,
+    recipe: &Recipe,
+    stamp: &Stamp,
+    validate: impl FnOnce(&R) -> bool,
+) -> Option<R> {
+    let entry = load(file, recipe.magic()).ok()?;
+    (entry.recipe == *recipe && entry.stamp == *stamp && validate(&entry.report)).then_some(entry.report)
+}
+
+fn matches_bitrate(report: &BitrateReport, stream: usize, width_ms: u32) -> bool {
+    report.schema_version == 1
+        && report.packets.schema_version == 1
+        && report.width_ms == width_ms
+        && report.packets.stream_index == stream
+}
+
+fn touch(file: &Path) {
+    if let Ok(handle) = OpenOptions::new().write(true).open(file) {
+        let _ = handle.set_modified(SystemTime::now());
+    }
+}
+
+/// Read a matching report without opening the media in FFmpeg.
+pub(crate) fn load_cached(
+    path: &Path,
+    stream: usize,
+    width_ms: u32,
+    directory: &Path,
+) -> anyhow::Result<Option<BitrateReport>> {
+    validate_bin_width(width_ms)?;
+    let recipe = Recipe::new(path.canonicalize()?, stream, Some(width_ms));
+    read_cached_report(recipe, directory, |report| matches_bitrate(report, stream, width_ms))
+}
+
+fn read_cached_report<R: DeserializeOwned>(
+    recipe: Recipe,
+    directory: &Path,
+    validate: impl FnOnce(&R) -> bool,
+) -> anyhow::Result<Option<R>> {
+    let stamp = Stamp::read(&recipe.path)?;
+    let file = recipe.file(directory)?;
+    let Some(report) = load_matching(&file, &recipe, &stamp, validate) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(Stamp::read(&recipe.path)? == stamp, "source changed during analysis cache read");
+    touch(&file);
+    Ok(Some(report))
+}
+
+fn matches_keyframes(report: &KeyframeReport, stream: usize) -> bool {
+    report.schema_version == 1
+        && report.packets.schema_version == 1
+        && report.packets.stream_index == stream
+        && matches!(report.packets.media_type, MediaKind::Video)
+        && report.keyframe_index.matches_count(report.packets.counts.key_flagged_packets)
+}
+
+/// Binds hints to the source revision the caller opened.
+pub(crate) struct KeyframeHintSource {
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+impl KeyframeHintSource {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let path = path.canonicalize().ok()?;
+        let stamp = Stamp::read(&path).ok()?;
+        Some(Self { path, stamp })
+    }
+
+    pub(crate) fn load(&self, stream: usize, directory: &Path) -> Option<super::KeyframeSeekHints> {
+        let recipe = Recipe::new(self.path.clone(), stream, None);
+        let file = recipe.file(directory).ok()?;
+        let report = load_matching(&file, &recipe, &self.stamp, |report| matches_keyframes(report, stream))?;
+        if Stamp::read(&self.path).ok()? != self.stamp {
+            return None;
+        }
+        touch(&file);
+        report.keyframe_index.seek_hints(report.packets.time_base)
+    }
+}
+
+/// Read only already-published hints. Extraction never triggers a full scan.
+pub(crate) fn load_keyframe_seek_hints(
+    path: &Path,
+    stream: usize,
+    directory: &Path,
+) -> Option<super::KeyframeSeekHints> {
+    KeyframeHintSource::read(path)?.load(stream, directory)
+}
+
+fn save(
+    file: &Path,
+    entry: &Entry<impl Serialize>,
+    can_publish: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let payload = serde_json::to_vec(entry)?;
+    anyhow::ensure!(payload.len() as u64 <= MAX_PAYLOAD_BYTES, "analysis cache entry too large");
+    let parent = file.parent().context("missing analysis cache directory")?;
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    create_private_dir(parent)?;
+    let temp = parent.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut writer = options.open(&temp)?;
+    let result = (|| {
+        writer.write_all(entry.recipe.magic())?;
+        writer.write_all(&fingerprint(&payload).to_le_bytes())?;
+        writer.write_all(&payload)?;
+        writer.flush()?;
+        drop(writer);
+        can_publish()?;
+        fs::rename(&temp, file)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub(crate) fn load_or_scan(
+    path: &Path,
+    stream: usize,
+    width_ms: u32,
+    directory: &Path,
+    force: bool,
+    checkpoint: impl Fn() -> bool,
+) -> anyhow::Result<CachedReport> {
+    validate_bin_width(width_ms)?;
+    let recipe = Recipe::new(path.to_path_buf(), stream, Some(width_ms));
+    let (report, status) = load_or_scan_report(
+        recipe,
+        directory,
+        force,
+        &checkpoint,
+        |path| scan_bitrate(path, stream, width_ms, &checkpoint),
+        |report| matches_bitrate(report, stream, width_ms),
+    )?;
+    Ok(CachedReport::new(report, status))
+}
+
+pub(crate) fn load_or_scan_keyframes(
+    path: &Path,
+    stream: usize,
+    directory: &Path,
+    checkpoint: impl Fn() -> bool,
+) -> anyhow::Result<CachedKeyframeReport> {
+    let recipe = Recipe::new(path.to_path_buf(), stream, None);
+    let (report, cache_status) = load_or_scan_report(
+        recipe,
+        directory,
+        false,
+        &checkpoint,
+        |path| scan_keyframes(path, stream, &checkpoint),
+        |report| matches_keyframes(report, stream),
+    )?;
+    Ok(CachedKeyframeReport { report, cache_status })
+}
+
+fn load_or_scan_report<R: Serialize + DeserializeOwned>(
+    mut recipe: Recipe,
+    directory: &Path,
+    force: bool,
+    checkpoint: &impl Fn() -> bool,
+    scan: impl FnOnce(&Path) -> anyhow::Result<R>,
+    validate: impl FnOnce(&R) -> bool,
+) -> anyhow::Result<(R, CacheStatus)> {
+    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+    recipe.path = recipe.path.canonicalize().context("resolve packet analysis source path")?;
+    let path = recipe.path.clone();
+    let Ok(stamp) = Stamp::read(&path) else {
+        return Ok((scan(&path)?, CacheStatus::Uncached));
+    };
+    let file = recipe.file(directory)?;
+    let validate_source = |stamp: &Stamp| -> anyhow::Result<()> {
+        anyhow::ensure!(&Stamp::read(&path)? == stamp, "source changed during packet analysis");
+        Ok(())
+    };
+    if !force && let Some(report) = load_matching(&file, &recipe, &stamp, validate) {
+        anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+        validate_source(&stamp)?;
+        touch(&file);
+        return Ok((report, CacheStatus::Hit));
+    }
+
+    let report = scan(&path)?;
+    let entry = Entry { recipe, stamp, report };
+    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+    validate_source(&entry.stamp)?;
+    let cache_status = match save(&file, &entry, || validate_source(&entry.stamp)) {
+        Ok(()) => CacheStatus::Stored,
+        Err(err) => {
+            log::debug!("could not store packet analysis cache: {err:#}");
+            CacheStatus::Uncached
+        }
+    };
+    validate_source(&entry.stamp)?;
+    Ok((entry.report, cache_status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_wav(path: &Path, frames: u32) -> std::io::Result<()> {
+        let payload = frames * 2;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + payload).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes()); // Linear PCM
+        bytes.extend(1u16.to_le_bytes()); // Mono
+        bytes.extend(8_000u32.to_le_bytes());
+        bytes.extend(16_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(payload.to_le_bytes());
+        bytes.resize(44 + payload as usize, 0);
+        fs::write(path, bytes)
+    }
+
+    #[test]
+    fn bitrate_cache_reuses_invalidates_repairs_and_clears_reports() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("mavplayer-bitrate-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| -> anyhow::Result<()> {
+            let source = root.join("source.wav");
+            let cache = root.join("cache");
+            write_wav(&source, 8_000)?;
+            let audio_error = load_or_scan_keyframes(&source, 0, &cache, || true).err().unwrap().to_string();
+            assert!(audio_error.contains("requires a non-cover video stream"));
+            assert!(load_cached(&source, 0, 1000, &cache)?.is_none());
+            assert!(!cache.exists());
+            let scan = |width_ms| load_or_scan(&source, 0, width_ms, &cache, false, || true);
+            let initial = scan(1000)?;
+            assert!(initial.cache_status == CacheStatus::Stored);
+            assert_eq!(initial.report.packets.counts.payload_bytes, 16_000);
+            let hit = scan(1000)?;
+            assert!(hit.cache_status == CacheStatus::Hit);
+            let forced = load_or_scan(&source, 0, 1000, &cache, true, || true)?;
+            assert!(forced.cache_status == CacheStatus::Stored);
+            assert!(scan(1000)?.cache_status == CacheStatus::Hit);
+            let cached = load_cached(&source, 0, 1000, &cache)?.context("missing read-only cache result")?;
+            assert_eq!(cached.playback_bins().collect::<Vec<_>>(), initial.report.playback_bins().collect::<Vec<_>>());
+            assert_eq!(serde_json::to_value(&initial.statistics)?, serde_json::to_value(&hit.statistics)?);
+            let stats = hit.statistics.context("missing statistics on cache hit")?;
+            assert_eq!(stats.mean_bits_per_second, 128_000.0);
+            assert_eq!(stats.peak_to_mean_ratio, Some(1.0));
+            assert!(load_or_scan(&source, 0, 1000, &cache, false, || false).is_err());
+            let file = fs::read_dir(cache.join(DIRECTORY))?.next().context("missing cached report")??.path();
+            let mut damaged = fs::read(&file)?;
+            *damaged.last_mut().expect("nonempty cache entry") ^= 1;
+            fs::write(&file, damaged)?;
+            assert!(scan(1000)?.cache_status == CacheStatus::Stored);
+            assert!(scan(500)?.cache_status == CacheStatus::Stored);
+            write_wav(&source, 16_000)?;
+            assert!(load_cached(&source, 0, 1000, &cache)?.is_none());
+            let changed = scan(1000)?;
+            assert!(changed.cache_status == CacheStatus::Stored);
+            assert_eq!(changed.report.packets.counts.payload_bytes, 32_000);
+
+            use crate::engine::thumbnails::cache::{Policy, maintain};
+            let policy = Policy { directory: cache, days: 0, mb: 0 };
+            assert_eq!(maintain(&policy, false)?.count, 2);
+            assert_eq!(maintain(&policy, true)?.count, 0);
+            assert!(source.is_file());
+
+            let unusable_cache = root.join("unusable-cache");
+            fs::write(&unusable_cache, b"not a directory")?;
+            let fallback = load_or_scan(&source, 0, 1000, &unusable_cache, false, || true)?;
+            assert!(fallback.cache_status == CacheStatus::Uncached);
+            assert_eq!(fallback.report.packets.counts.payload_bytes, 32_000);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+}

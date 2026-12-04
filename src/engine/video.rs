@@ -341,6 +341,7 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
                         precise: true,
                         direction: 0,
                         origin: 0.0,
+                        backstep: None,
                     });
                 }
                 graph = None;
@@ -358,6 +359,7 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
         if !info.attached_pic
             && let Some((target, s)) = *ctx.seek_target.lock()
             && s == serial
+            && !ctx.backstep_target.lock().is_some_and(|step| step.serial == serial)
             && pts.is_finite()
             && pts + frame_dur.max(0.001) * 0.5 < target
         {

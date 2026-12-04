@@ -1,6 +1,7 @@
 //! User settings and small bits of persistent state (recent files, resume
 //! positions), stored as JSON in the platform config directory.
 
+use crate::engine::thumbnails::FrameSampling;
 use crate::engine::thumbnails::{ThumbnailFrequency, ThumbnailPolicy, ThumbnailResolution};
 use crate::engine::{
     Anime4KMode, Anime4KQuality, AudioFx, ChannelMode, Deinterlace, EngineConfig, HwDecode, MediaSource, ScaleQuality,
@@ -140,15 +141,23 @@ pub enum TimelineVisualization {
     FrameDifference,
     Waveform,
     FilmstripWaveform,
+    Bitrate,
 }
 
 impl TimelineVisualization {
     pub fn uses_video(self) -> bool {
-        !matches!(self, Self::None | Self::Waveform)
+        !matches!(self, Self::None | Self::Waveform | Self::Bitrate)
     }
 
     pub fn uses_audio(self) -> bool {
         matches!(self, Self::Waveform | Self::FilmstripWaveform)
+    }
+
+    pub fn is_single_row_barcode(self) -> bool {
+        matches!(
+            self,
+            Self::BarcodeAverage | Self::Luma | Self::Saturation | Self::VisualComplexity | Self::FrameDifference
+        )
     }
 
     pub fn available(self, video: bool, audio: bool) -> Self {
@@ -178,8 +187,16 @@ impl TimelineVisualization {
             Self::FrameDifference => "Frame difference",
             Self::Waveform => "Audio waveform",
             Self::FilmstripWaveform => "Filmstrip + waveform",
+            Self::Bitrate => "Bitrate",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimelineBitrateStyle {
+    #[default]
+    Barcode,
+    Bars,
 }
 
 /// Independent automatic generation options for persistent source-frame barcodes.
@@ -220,7 +237,7 @@ impl BarcodeImportRules {
             V::Saturation => self.saturation,
             V::VisualComplexity => self.visual_complexity,
             V::FrameDifference => self.frame_difference,
-            V::None | V::Filmstrip | V::Waveform | V::FilmstripWaveform => false,
+            V::None | V::Filmstrip | V::Waveform | V::FilmstripWaveform | V::Bitrate => false,
         }
     }
 
@@ -235,7 +252,7 @@ impl BarcodeImportRules {
             V::Saturation => self.saturation = enabled,
             V::VisualComplexity => self.visual_complexity = enabled,
             V::FrameDifference => self.frame_difference = enabled,
-            V::None | V::Filmstrip | V::Waveform | V::FilmstripWaveform => {}
+            V::None | V::Filmstrip | V::Waveform | V::FilmstripWaveform | V::Bitrate => {}
         }
     }
 
@@ -325,7 +342,7 @@ impl SourceBarcodeRecipe {
         use TimelineVisualization as V;
         let height = match mode {
             V::BarcodeCompressed | V::DominantColors | V::LumaRange => self.height.pixels(),
-            V::BarcodeAverage | V::Luma | V::Saturation | V::VisualComplexity | V::FrameDifference => 1,
+            mode if mode.is_single_row_barcode() => 1,
             _ => return None,
         };
         Some((self.width.pixels(), height))
@@ -346,6 +363,9 @@ pub struct SourceBarcodeProfiles {
     pub saturation: Option<SourceBarcodeRecipe>,
     pub visual_complexity: Option<SourceBarcodeRecipe>,
     pub frame_difference: Option<SourceBarcodeRecipe>,
+    /// Shared frame-selection preference for filmstrips and source analysis.
+    #[serde(rename = "include_non_keyframes", skip_serializing_if = "FrameSampling::is_fast")]
+    pub frame_sampling: FrameSampling,
 }
 
 impl SourceBarcodeProfiles {
@@ -705,6 +725,10 @@ pub struct Settings {
     pub timeline_filmstrip: bool, // legacy setting, used when the new modes are unset
     pub timeline_windowed_visualization: Option<TimelineVisualization>,
     pub timeline_fullscreen_visualization: Option<TimelineVisualization>,
+    pub timeline_barcode_bars: bool,
+    pub timeline_bitrate_style: TimelineBitrateStyle,
+    pub timeline_bitrate_audio_overlay: bool,
+    pub bitrate_auto_playback: bool,
     pub timeline_fullscreen_hover: Option<bool>,
     pub timeline_opacity: u32,
     pub timeline_fullscreen_opacity: Option<u32>,
@@ -713,6 +737,7 @@ pub struct Settings {
     pub playlist_item_sort: PlaylistItemSort,
     pub playlist_sort_descending: bool,
     pub playlist_thumbnails: PlaylistThumbnails,
+    pub playlist_scrub_bitrate: bool,
     pub playlist_compact_prefer_title: bool,
     pub playlist_inline_labels: PlaylistLabels,
     pub playlist_thumbnail_times: HashMap<String, f64>,
@@ -851,6 +876,10 @@ impl Default for Settings {
             timeline_filmstrip: true,
             timeline_windowed_visualization: None,
             timeline_fullscreen_visualization: None,
+            timeline_barcode_bars: false,
+            timeline_bitrate_style: TimelineBitrateStyle::default(),
+            timeline_bitrate_audio_overlay: false,
+            bitrate_auto_playback: false,
             timeline_fullscreen_hover: None,
             timeline_opacity: 100,
             timeline_fullscreen_opacity: None,
@@ -859,6 +888,7 @@ impl Default for Settings {
             playlist_item_sort: PlaylistItemSort::Manual,
             playlist_sort_descending: false,
             playlist_thumbnails: PlaylistThumbnails::InlineSide,
+            playlist_scrub_bitrate: false,
             playlist_compact_prefer_title: true,
             playlist_inline_labels: PlaylistLabels::Both,
             playlist_thumbnail_times: HashMap::new(),
@@ -1031,6 +1061,7 @@ impl Settings {
             network_cache_secs: self.network_cache_secs,
             decoder_threads: self.decoder_threads,
             dvd_region: self.dvd_region,
+            keyframe_cache_dir: Some(self.thumbnail_cache_dir()),
             ..EngineConfig::default()
         }
     }
@@ -1138,6 +1169,7 @@ impl Settings {
         let mut settings = self.clone();
         settings.playlist_thumbnail_overrides.frequency = Some(policy.frequency);
         settings.playlist_thumbnail_overrides.resolution = Some(policy.resolution);
+        settings.source_barcode_profiles.frame_sampling = policy.frame_sampling;
         settings
     }
 
@@ -1146,7 +1178,11 @@ impl Settings {
     }
 
     pub fn global_thumbnail_policy(&self) -> ThumbnailPolicy {
-        ThumbnailPolicy { frequency: self.thumbnail_frequency, resolution: self.thumbnail_resolution }
+        ThumbnailPolicy {
+            frequency: self.thumbnail_frequency,
+            resolution: self.thumbnail_resolution,
+            frame_sampling: self.source_barcode_profiles.frame_sampling,
+        }
     }
 
     /// Shared target for retained decoded thumbnail sets; not a hard process-wide memory limit.
@@ -1394,6 +1430,7 @@ mod tests {
         use TimelineVisualization as V;
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         let defaults = SourceBarcodeRecipe::default();
+        assert_eq!(settings.thumbnail_policy().frame_sampling, FrameSampling::Fast);
         assert_eq!(settings.source_barcode_profiles.recipe_for(V::BarcodeAverage), Some(defaults));
         assert_eq!(defaults.sampling.count(), 240);
         assert_eq!(defaults.dimensions(V::BarcodeAverage), Some((1920, 1)));
@@ -1403,11 +1440,17 @@ mod tests {
             height: SourceBarcodeHeight::High,
         };
         settings.source_barcode_profiles.compressed_frames = Some(custom);
+        settings.source_barcode_profiles.frame_sampling = FrameSampling::BetweenKeyframes;
         let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.thumbnail_policy().spec(0, 90.0).unwrap().frame_sampling, FrameSampling::BetweenKeyframes);
         assert_eq!(restored.source_barcode_profiles.recipe_for(V::BarcodeCompressed), Some(custom));
         assert_eq!(restored.source_barcode_profiles.recipe_for(V::BarcodeAverage), Some(defaults));
         assert_eq!(restored.source_barcode_profiles.recipe_for(V::Waveform), None);
         assert_eq!(restored.import_rules().barcodes.enabled_modes().count(), 0);
+        assert_eq!(serde_json::to_value(restored.source_barcode_profiles).unwrap()["include_non_keyframes"], true);
+        settings.source_barcode_profiles.frame_sampling = FrameSampling::Auto;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.thumbnail_policy().frame_sampling, FrameSampling::Auto);
     }
 
     #[test]

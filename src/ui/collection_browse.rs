@@ -3,6 +3,7 @@
 use super::player::{Drag, PlayerView};
 use super::thumbnails::Preview;
 use super::widgets::{format_time, icon, scrollbar};
+use crate::engine::thumbnails::FrameSampling;
 use crate::engine::{
     MediaSource,
     probe::{self, ProbeResult},
@@ -85,16 +86,17 @@ pub(super) fn packed_thumbnail(
     let stored = pack.browse_selection(row.id, path)?;
     let item = row.item(None, metadata);
     let selection = if let Some(key) = super::playlist_thumbnails::Key::new(&item, settings) {
+        key.selection(key.representative_time(settings, item.duration?, row.choice))
+    } else if let Some(stream) = item.audio_stream.filter(|_| item.video_stream.is_none()) {
         Selection {
             path: path.clone(),
-            stream: key.stream,
-            count: key.count,
-            width: key.spec().width,
-            height: key.spec().height,
-            target: key.representative_time(settings, item.duration?, row.choice),
+            stream,
+            count: 0,
+            width: 240,
+            height: 135,
+            frame_sampling: FrameSampling::Fast,
+            target: 0.,
         }
-    } else if let Some(stream) = item.audio_stream.filter(|_| item.video_stream.is_none()) {
-        Selection { path: path.clone(), stream, count: 0, width: 240, height: 135, target: 0. }
     } else {
         if let Some(stream) = item.video_stream {
             if stored.count == 0 || stored.stream != stream {
@@ -166,14 +168,7 @@ fn load_media_cached_thumbnail(
         let target = key.representative_time(settings, item.duration?, row.choice);
         let directory = settings.thumbnail_cache_dir();
         let spec = key.spec();
-        let selection = Selection {
-            path: path.clone(),
-            stream: key.stream,
-            count: key.count,
-            width: key.spec().width,
-            height: key.spec().height,
-            target,
-        };
+        let selection = key.selection(target);
         let version = persist.then(|| SourceVersion::read(&directory, &selection).ok()).flatten();
         let (actual, jpeg, mut image) =
             compatible_representative_jpeg(path, spec, &directory, target, &AtomicBool::new(false)).ok()?;
@@ -187,7 +182,15 @@ fn load_media_cached_thumbnail(
     }
     let stream = item.audio_stream.filter(|_| item.video_stream.is_none())?;
     let directory = settings.thumbnail_cache_dir();
-    let selection = Selection { path: path.clone(), stream, count: 0, width: 240, height: 135, target: 0. };
+    let selection = Selection {
+        path: path.clone(),
+        stream,
+        count: 0,
+        width: 240,
+        height: 135,
+        frame_sampling: FrameSampling::Fast,
+        target: 0.,
+    };
     let version = persist.then(|| SourceVersion::read(&directory, &selection).ok()).flatten();
     let (thumbnail, payload) =
         super::cache_badges::browse_cached_audio_thumbnail(path, stream, &directory, color, version.is_some())?;
@@ -880,7 +883,15 @@ mod tests {
             let mut pack = Pack::open(&root, playlist)?;
             pack.append(
                 second.id,
-                Selection { path, stream: 0, count: 20, width: 240, height: 135, target: 5. },
+                Selection {
+                    path,
+                    stream: 0,
+                    count: 20,
+                    width: 240,
+                    height: 135,
+                    frame_sampling: FrameSampling::Fast,
+                    target: 5.,
+                },
                 4.9,
                 &jpeg,
             )?;
@@ -907,10 +918,24 @@ mod tests {
             let playlist = PlaylistId::new();
             let video = PlaylistItemId::new();
             let audio = PlaylistItemId::new();
-            let video_selection =
-                Selection { path: root.join("offline.mp4"), stream: 0, count: 20, width: 240, height: 135, target: 5. };
-            let audio_selection =
-                Selection { path: root.join("offline.flac"), stream: 0, count: 0, width: 240, height: 135, target: 0. };
+            let video_selection = Selection {
+                path: root.join("offline.mp4"),
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                frame_sampling: FrameSampling::Fast,
+                target: 5.,
+            };
+            let audio_selection = Selection {
+                path: root.join("offline.flac"),
+                stream: 0,
+                count: 0,
+                width: 240,
+                height: 135,
+                frame_sampling: FrameSampling::Fast,
+                target: 0.,
+            };
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
                 .encode_image(&image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])))?;
@@ -959,7 +984,15 @@ mod tests {
                 source: MediaSource::File(path.clone()),
                 choice: ThumbnailSelection::frame(0, 5.),
             };
-            let selection = Selection { path, stream: 0, count: 20, width: 240, height: 135, target: 5. };
+            let selection = Selection {
+                path,
+                stream: 0,
+                count: 20,
+                width: 240,
+                height: 135,
+                frame_sampling: FrameSampling::Fast,
+                target: 5.,
+            };
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
                 .encode_image(&image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])))?;

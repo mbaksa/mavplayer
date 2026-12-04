@@ -4,8 +4,10 @@ use super::background_tasks::{
     ControlStatus, GenerationQueue, PersistedGeneration, TaskControl, TaskId, TaskInfo, TaskKind, TaskRegistry,
     TaskState,
 };
+use crate::engine::thumbnails::FrameSampling;
 use crate::engine::thumbnails::{
     GenerationProgress, Thumbnail, ThumbnailPolicy, ThumbnailSpec,
+    barcode_cache::Barcode,
     cache::{GenerationControl, HoverCache, Policy, Stats, generate_compressed, maintain, with_compatible_cache},
 };
 use crate::engine::{MediaSource, PlaybackState, Player, Status, TrackId};
@@ -525,13 +527,14 @@ struct SourceBarcodeRequest {
     directory: PathBuf,
     mode: TimelineVisualization,
     recipe: crate::settings::SourceBarcodeRecipe,
+    frame_sampling: FrameSampling,
 }
 
 #[derive(Default)]
 struct SourceBarcodeDisplay {
     request: Option<SourceBarcodeRequest>,
-    receiver: Option<Receiver<Option<image::RgbaImage>>>,
-    image: Option<Arc<image::RgbaImage>>,
+    receiver: Option<Receiver<Option<Barcode>>>,
+    image: Option<Arc<Barcode>>,
     attempted: bool,
 }
 
@@ -565,16 +568,22 @@ impl SourceBarcodeDisplay {
                 .spawn(move || {
                     super::background_priority::lower();
                     use crate::engine::thumbnails::barcode_cache::{SourceKey, load_source};
-                    let image = SourceKey::for_recipe(&request.path, request.stream, request.mode, request.recipe)
-                        .and_then(|key| load_source(&request.directory, &key))
-                        .ok()
-                        .map(|mut image| {
-                            // Source analysis is RGBA; GPUI expects BGRA.
-                            for pixel in image.pixels_mut() {
-                                pixel.0.swap(0, 2);
-                            }
-                            image
-                        });
+                    let image = SourceKey::for_recipe(
+                        &request.path,
+                        request.stream,
+                        request.mode,
+                        request.recipe,
+                        request.frame_sampling,
+                    )
+                    .and_then(|key| load_source(&request.directory, &key))
+                    .ok()
+                    .map(|mut barcode| {
+                        // Source analysis is RGBA; GPUI expects BGRA.
+                        for pixel in barcode.image.pixels_mut() {
+                            pixel.0.swap(0, 2);
+                        }
+                        barcode
+                    });
                     let _ = tx.send(image);
                 })
                 .is_ok()
@@ -585,7 +594,7 @@ impl SourceBarcodeDisplay {
         changed
     }
 
-    fn image_for(&self, mode: TimelineVisualization) -> Option<Arc<image::RgbaImage>> {
+    fn image_for(&self, mode: TimelineVisualization) -> Option<Arc<Barcode>> {
         self.request.as_ref().filter(|r| r.mode == mode)?;
         self.image.clone()
     }
@@ -594,6 +603,7 @@ impl SourceBarcodeDisplay {
 #[derive(Default)]
 pub(super) struct TimelineThumbnails {
     pub(super) waveform: super::waveform::Waveform,
+    pub(super) bitrate: super::bitrate_timeline::TimelineBitrate,
     request: Option<Request>,
     worker: Option<Worker>,
     attempted: bool,
@@ -604,10 +614,10 @@ pub(super) struct TimelineThumbnails {
     adaptive_filmstrip: AdaptiveFilmstrip,
     adaptive_chapters: AdaptiveFilmstrip,
     filmstrip_selection: FilmstripSelection,
-    barcodes: Vec<(TimelineVisualization, Arc<image::RgbaImage>)>,
+    barcodes: Vec<(TimelineVisualization, Arc<Barcode>)>,
     barcode_display: Rc<RefCell<BarcodeDisplay>>,
     source_barcode: SourceBarcodeDisplay,
-    barcode_worker: Option<(TimelineVisualization, Arc<AtomicBool>, Receiver<image::RgbaImage>)>,
+    barcode_worker: Option<(TimelineVisualization, Arc<AtomicBool>, Receiver<Barcode>)>,
     barcode_fingerprint: Arc<OnceLock<u64>>,
     barcode_failed: Vec<TimelineVisualization>,
     barcode_requested: Option<TimelineVisualization>,
@@ -665,6 +675,7 @@ impl TimelineThumbnails {
         // Keep the worker until it acknowledges cancellation, so the playlist
         // queue cannot start a second extractor for the same file and stream.
         self.request = None;
+        self.bitrate.reset();
         self.source_barcode = SourceBarcodeDisplay::default();
         self.attempted = false;
         self.deferred_generation = false;
@@ -851,6 +862,11 @@ impl TimelineThumbnails {
         } else {
             Vec::new()
         };
+        changed |= if settings.timeline_visualization(fullscreen) == TimelineVisualization::Bitrate {
+            player.with_state(|state| self.bitrate.update(Some((state, settings))))
+        } else {
+            self.bitrate.update(None)
+        };
         let source_request = self.request.as_ref().and_then(|request| {
             let mode = settings.timeline_visualization(fullscreen);
             Some(SourceBarcodeRequest {
@@ -859,6 +875,7 @@ impl TimelineThumbnails {
                 directory: request.directory.clone(),
                 mode,
                 recipe: settings.source_barcode_profiles.recipe_for(mode)?,
+                frame_sampling: request.spec.frame_sampling,
             })
         });
         if self.source_barcode.update(source_request) {
@@ -1026,6 +1043,7 @@ impl TimelineThumbnails {
                     | TimelineVisualization::Filmstrip
                     | TimelineVisualization::Waveform
                     | TimelineVisualization::FilmstripWaveform
+                    | TimelineVisualization::Bitrate
             )
             && !self.barcodes.iter().any(|(existing, _)| *existing == mode)
         {
@@ -1067,9 +1085,10 @@ impl TimelineThumbnails {
                     let Some(key) = super::barcode::cache_key(mode, id, duration) else {
                         return;
                     };
-                    let image = match barcode_cache::load(&directory, &key) {
-                        Ok(image) => image,
-                        Err(_) => {
+                    let cached = barcode_cache::load(&directory, &key).ok();
+                    let image = match cached {
+                        Some(image) if image.analysis.is_some() => image,
+                        legacy => {
                             let image = if let Some(cache) = &compressed {
                                 super::barcode::build_incremental_checked(
                                     mode,
@@ -1085,13 +1104,18 @@ impl TimelineThumbnails {
                                     &worker_stop,
                                 )
                             };
-                            let Some(image) = image else { return };
-                            if !worker_stop.load(Ordering::Relaxed)
-                                && let Err(err) = barcode_cache::save(&directory, &key, &image, &worker_stop)
-                            {
-                                log::debug!("barcode cache: {err}");
+                            if let Some(image) = image {
+                                if !worker_stop.load(Ordering::Relaxed)
+                                    && let Err(err) = barcode_cache::save(&directory, &key, &image, &worker_stop)
+                                {
+                                    log::debug!("barcode cache: {err}");
+                                }
+                                image
+                            } else if let Some(legacy) = legacy {
+                                legacy
+                            } else {
+                                return;
                             }
-                            image
                         }
                     };
                     if worker_stop.load(Ordering::Relaxed) {
@@ -1237,6 +1261,10 @@ impl TimelineThumbnails {
     ) -> TimelineVisualization {
         let mode = settings.timeline_visualization(fullscreen);
         let displayed = &self.displayed[usize::from(fullscreen)];
+        if mode == TimelineVisualization::Bitrate {
+            displayed.set(None);
+            return if self.bitrate.ready(st, settings) { mode } else { TimelineVisualization::None };
+        }
         if mode == TimelineVisualization::None {
             displayed.set(None);
             return mode;
@@ -1300,15 +1328,31 @@ impl TimelineThumbnails {
         std::mem::take(&mut self.barcode_display.borrow_mut().retired)
     }
 
+    fn barcode_for(&self, mode: TimelineVisualization) -> Option<(Arc<Barcode>, bool)> {
+        self.source_barcode.image_for(mode).map(|barcode| (barcode, true)).or_else(|| {
+            self.barcodes.iter().find(|(existing, _)| *existing == mode).map(|(_, barcode)| (barcode.clone(), false))
+        })
+    }
+
+    pub(super) fn current_barcode(
+        &self,
+        mode: TimelineVisualization,
+        state: &PlaybackState,
+        settings: &Settings,
+    ) -> Option<(Arc<Barcode>, bool)> {
+        let request = Request::from_state(state, settings)?;
+        (self.request.as_ref() == Some(&request)).then(|| self.barcode_for(mode)).flatten()
+    }
+
     pub(super) fn visualization(
         &self,
         mode: TimelineVisualization,
         duration: f64,
         height: f32,
-        opacity: f32,
         resizing: bool,
+        barcode_bars: Option<super::theme::Theme>,
     ) -> AnyElement {
-        let element = match mode {
+        match mode {
             TimelineVisualization::Filmstrip => self.filmstrip(duration, height),
             TimelineVisualization::Waveform => self.waveform.element(height, 0.0, resizing),
             TimelineVisualization::FilmstripWaveform => div()
@@ -1317,17 +1361,25 @@ impl TimelineThumbnails {
                 .child(self.filmstrip(duration, height * 0.6))
                 .child(self.waveform.element(height * 0.4, height * 0.6, resizing))
                 .into_any_element(),
-            TimelineVisualization::None => div().into_any_element(),
+            TimelineVisualization::None | TimelineVisualization::Bitrate => div().into_any_element(),
             _ => {
-                let image = self
-                    .source_barcode
-                    .image_for(mode)
-                    .or_else(|| self.barcodes.iter().find(|(m, _)| *m == mode).map(|(_, image)| image.clone()));
+                let barcode = self.barcode_for(mode).map(|(barcode, _)| barcode);
+                if let Some(theme) = barcode_bars
+                    && mode.is_single_row_barcode()
+                    && let Some(barcode) = barcode.as_ref().filter(|barcode| barcode.image.height() == 1)
+                {
+                    return super::barcode::bar_graph(
+                        barcode.clone(),
+                        height,
+                        mode == TimelineVisualization::BarcodeAverage,
+                        theme,
+                    );
+                }
                 let display = self.barcode_display.clone();
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let Some(source) = &image else {
+                        let Some(source) = &barcode else {
                             return;
                         };
                         let w = f32::from(bounds.size.width);
@@ -1347,7 +1399,7 @@ impl TimelineThumbnails {
                             .is_none_or(|(m, w, h, _)| *m != mode || (!resizing && (*w != width || *h != height)))
                         {
                             display.invalidate();
-                            let raster = super::barcode::display_raster(source, width, height);
+                            let raster = super::barcode::display_raster(&source.image, width, height);
                             display.image = Some((
                                 mode,
                                 width,
@@ -1368,8 +1420,7 @@ impl TimelineThumbnails {
                 .h(px(height))
                 .into_any_element()
             }
-        };
-        div().absolute().top_0().left_0().w_full().h(px(height)).opacity(opacity).child(element).into_any_element()
+        }
     }
 
     fn filmstrip(&self, duration: f64, filmstrip_height: f32) -> AnyElement {
@@ -1824,11 +1875,12 @@ mod tests {
             directory: PathBuf::from("cache"),
             mode,
             recipe: Default::default(),
+            frame_sampling: FrameSampling::Fast,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let mut display =
             SourceBarcodeDisplay { request: Some(request.clone()), receiver: Some(rx), attempted: true, image: None };
-        tx.send(Some(image::RgbaImage::new(1, 1))).unwrap();
+        tx.send(Some(Barcode { image: image::RgbaImage::new(1, 1), analysis: None })).unwrap();
         assert!(display.update(Some(request)));
         assert!(display.image_for(mode).is_some());
         assert!(display.image_for(TimelineVisualization::Luma).is_none());
@@ -1836,7 +1888,7 @@ mod tests {
         display.receiver = Some(stale_rx);
         assert!(display.update(None));
         assert!(display.image_for(mode).is_none());
-        assert!(stale_tx.send(Some(image::RgbaImage::new(1, 1))).is_err());
+        assert!(stale_tx.send(Some(Barcode { image: image::RgbaImage::new(1, 1), analysis: None })).is_err());
     }
 
     #[test]

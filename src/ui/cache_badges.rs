@@ -1,5 +1,6 @@
 //! Cache availability for visible playlist rows, independent of preview decoding.
 use super::thumbnails::Preview;
+use crate::engine::thumbnails::FrameSampling;
 use crate::engine::{
     MediaSource,
     thumbnails::{ThumbnailSpec, cache},
@@ -118,7 +119,15 @@ fn load_audio(
     refresh: bool,
 ) -> Option<(Arc<waveform::Peaks>, image::GrayImage, bool)> {
     let stream = entry.audio?;
-    let selection = Selection { path: entry.path.clone(), stream, count: 0, width: 240, height: 135, target: 0.0 };
+    let selection = Selection {
+        path: entry.path.clone(),
+        stream,
+        count: 0,
+        width: 240,
+        height: 135,
+        frame_sampling: FrameSampling::Fast,
+        target: 0.0,
+    };
     let mut slot = shared.lock();
     if let Some(id) = playlist {
         if !slot.as_ref().is_some_and(|(dir, old, _)| dir == &entry.directory && *old == id) {
@@ -186,7 +195,15 @@ fn populate_audio(entry: &Entry, playlist: PlaylistId, shared: &SharedPack) {
     let Some(stream) = entry.audio else {
         return;
     };
-    let selection = Selection { path: entry.path.clone(), stream, count: 0, width: 240, height: 135, target: 0.0 };
+    let selection = Selection {
+        path: entry.path.clone(),
+        stream,
+        count: 0,
+        width: 240,
+        height: 135,
+        frame_sampling: FrameSampling::Fast,
+        target: 0.0,
+    };
     {
         let mut slot = shared.lock();
         if !slot.as_ref().is_some_and(|(dir, id, _)| dir == &entry.directory && *id == playlist) {
@@ -588,7 +605,8 @@ mod tests {
     #[test]
     fn compatible_cache_badge_preserves_actual_spec_and_rejects_stale_request() {
         let mut badges = CacheBadges::default();
-        let requested = ThumbnailSpec { stream: 0, count: 240, width: 240, height: 135 };
+        let requested =
+            ThumbnailSpec { stream: 0, count: 240, width: 240, height: 135, frame_sampling: FrameSampling::Fast };
         let stored = ThumbnailSpec { count: 480, width: 320, height: 180, ..requested };
         let mut entry = Entry {
             id: 1,

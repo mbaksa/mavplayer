@@ -365,7 +365,15 @@ mod tests {
             let mut writer = Pack::open(&root, playlist)?;
             writer.append(
                 row.id,
-                Selection { path, stream: 0, count: 20, width: 240, height: 135, target: 5. },
+                Selection {
+                    path,
+                    stream: 0,
+                    count: 20,
+                    width: 240,
+                    height: 135,
+                    frame_sampling: crate::engine::thumbnails::FrameSampling::Fast,
+                    target: 5.,
+                },
                 4.9,
                 &jpeg,
             )?;

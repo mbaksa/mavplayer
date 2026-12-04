@@ -120,6 +120,9 @@ commands! {
         SavePlaylist, "Save playlist", ["secondary-s"];
         ExportPlaylist, "Export playlist…", [];
         ShowMediaInfo, "Media information", ["i", "secondary-i"];
+        ShowBitrateAnalysis, "Bitrate analysis", ["secondary-shift-i"];
+        ShowBarcodeStatistics, "Barcode statistics", ["secondary-alt-s"];
+        ShowBitrateTimeline, "Show bitrate on the timeline", ["secondary-alt-i"];
     ]
     "Management" => [
         PlaylistUndoReorder, "Undo", ["secondary-z"];
@@ -127,6 +130,11 @@ commands! {
     ]
     "Window" => [
         TogglePlaylist, "Show / hide playlist", ["secondary-l"];
+        ToggleTimelineBitrateStyle, "Switch timeline bitrate between bars and barcode", ["secondary-alt-shift-i"];
+        ToggleTimelineBarcodeBars, "Switch single-row video barcodes between bars and strips", ["secondary-alt-shift-b"];
+        ToggleTimelineBitrateAudio, "Toggle timeline audio bitrate overlay", ["secondary-alt-shift-a"];
+        ToggleAutomaticVideoBitrate, "Analyze video bitrate automatically on playback", [];
+        TogglePlaylistScrubBitrate, "Show bitrate while scrubbing playlist items", ["secondary-alt-b"];
         PlaylistFilter, "Filter playlist", ["f3"];
         ToggleMenubar, "Show / hide menu bar", ["secondary-m"];
         ShowPreferences, "Preferences", ["secondary-,", "secondary-p"];
@@ -197,12 +205,19 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, Vec<String>>) {
                 && (matches!(
                     c.group,
                     "Playback" | "Seeking" | "Audio" | "Subtitles" | "Video" | "Window" | "Management"
-                ) || c.id == "ShowMediaInfo")
+                ) || matches!(
+                    c.id,
+                    "ShowMediaInfo" | "ShowBitrateAnalysis" | "ShowBitrateTimeline" | "ShowBarcodeStatistics"
+                ))
             {
                 bindings.push((c.bind)(k, Some("BrowsingPlaylist")));
             }
             if c.id == "ShowMediaInfo" {
                 bindings.push((c.bind)(k, Some("MediaInfo")));
+            } else if matches!(c.id, "ShowBitrateAnalysis" | "ShowBitrateTimeline") {
+                bindings.push((c.bind)(k, Some("BitrateAnalysis")));
+            } else if c.id == "ShowBarcodeStatistics" {
+                bindings.push((c.bind)(k, Some("BarcodeStatistics")));
             } else if c.id == "PlaylistFilter" {
                 bindings.push((c.bind)(k, Some(PLAYLIST_CTX)));
                 bindings.push((c.bind)(k, Some("EditingText")));
@@ -211,6 +226,19 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, Vec<String>>) {
         current.insert(c.id, keys);
     }
     bindings.push(KeyBinding::new("escape", CloseOverlay, Some("Overlay")));
+    bindings.push(KeyBinding::new("g", GenerateBarcodeStatistics, Some("BarcodeStatistics")));
+    let bitrate = Some("BitrateAnalysis");
+    bindings.extend([
+        KeyBinding::new("up", BitratePreviousStream, bitrate),
+        KeyBinding::new("down", BitrateNextStream, bitrate),
+        KeyBinding::new("left", BitrateCursorLeft, bitrate),
+        KeyBinding::new("right", BitrateCursorRight, bitrate),
+        KeyBinding::new("enter", BitrateSeek, bitrate),
+        KeyBinding::new("=", BitrateZoomIn, bitrate),
+        KeyBinding::new("+", BitrateZoomIn, bitrate),
+        KeyBinding::new("-", BitrateZoomOut, bitrate),
+        KeyBinding::new("r", BitrateRefresh, bitrate),
+    ]);
     // Fixed navigation keys, scoped to the focused playlist rather than playback.
     let playlist = Some(PLAYLIST_CTX);
     bindings.extend([

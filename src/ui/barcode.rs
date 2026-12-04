@@ -1,8 +1,15 @@
 //! Timeline visualizations derived from cached BGRA samples, not full video analysis.
+use super::player::PlayerView;
+use super::theme::Theme;
 use crate::engine::thumbnails::Thumbnail;
+use crate::engine::thumbnails::barcode_cache::{Analysis, Barcode, Sample, brightness};
 use crate::settings::TimelineVisualization as Mode;
+use gpui::{AnyElement, Bounds, canvas, div, fill, point, prelude::*, px, rgb, size};
 use image::{Rgba, RgbaImage};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 32;
@@ -28,7 +35,7 @@ pub(super) fn cache_key(
 }
 
 fn luma(p: &Rgba<u8>) -> u8 {
-    ((722 * u32::from(p[0]) + 7152 * u32::from(p[1]) + 2126 * u32::from(p[2]) + 5000) / 10000) as u8
+    brightness([p[2], p[1], p[0]])
 }
 
 fn gray(v: u8) -> Rgba<u8> {
@@ -168,7 +175,7 @@ fn column(mode: Mode, image: &RgbaImage, previous: Option<&RgbaImage>) -> RgbaIm
             });
             out.put_pixel(0, 0, gray(value));
         }
-        Mode::None | Mode::Filmstrip | Mode::Waveform | Mode::FilmstripWaveform => {}
+        Mode::None | Mode::Filmstrip | Mode::Waveform | Mode::FilmstripWaveform | Mode::Bitrate => {}
     }
     out
 }
@@ -179,7 +186,7 @@ pub(super) fn build_incremental(
     samples: impl Iterator<Item = Thumbnail>,
     duration: f64,
     stop: &AtomicBool,
-) -> Option<RgbaImage> {
+) -> Option<Barcode> {
     build_incremental_checked(mode, samples.map(Ok), duration, stop)
 }
 
@@ -188,7 +195,7 @@ pub(super) fn build_incremental_checked(
     samples: impl Iterator<Item = anyhow::Result<Thumbnail>>,
     duration: f64,
     stop: &AtomicBool,
-) -> Option<RgbaImage> {
+) -> Option<Barcode> {
     let mut columns = Vec::new();
     let mut previous = None;
     for sample in samples {
@@ -215,7 +222,15 @@ pub(super) fn build_incremental_checked(
             }
         }
     }
-    Some(out)
+    let samples = columns
+        .iter()
+        .enumerate()
+        .map(|(index, (time, column))| {
+            let [b, g, r, _] = column.get_pixel(0, 0).0;
+            Sample::from_pixel(mode, *time, [r, g, b], index != 0)
+        })
+        .collect();
+    Some(Barcode { image: out, analysis: Some(Analysis::new(samples)) })
 }
 
 #[cfg(test)]
@@ -227,11 +242,148 @@ fn build(mode: Mode, thumbnails: &[Thumbnail], duration: f64) -> RgbaImage {
         &AtomicBool::new(false),
     )
     .unwrap()
+    .image
 }
 
 /// Scale the display raster without mixing neighboring analysis samples.
 pub(super) fn display_raster(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     image::imageops::resize(image, width, height, image::imageops::FilterType::Nearest)
+}
+
+// Keep the peak and its color together when several cache columns share a bar.
+fn bar_samples(image: &RgbaImage, count: u32) -> impl Iterator<Item = Option<(u8, Rgba<u8>)>> + '_ {
+    let columns = image.width();
+    (0..count).map(move |index| {
+        let start = index * columns / count;
+        let end = (index + 1) * columns / count;
+        (start..end)
+            .map(|column| *image.get_pixel(column, 0))
+            .filter(|pixel| pixel[3] != 0)
+            .map(|pixel| (luma(&pixel), pixel))
+            .max_by_key(|(level, _)| *level)
+    })
+}
+
+pub(super) fn bar_graph(barcode: Arc<Barcode>, height: f32, keep_color: bool, theme: Theme) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let image = &barcode.image;
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            if width <= 0.0 || height <= 0.0 || image.width() == 0 {
+                return;
+            }
+            let count = ((width / 5.0) as u32).clamp(1, image.width());
+            let pitch = width / count as f32;
+            let bar_width = (pitch - 1.).max(pitch * 0.5);
+            let samples: Vec<_> = bar_samples(image, count).collect();
+            let peak = samples.iter().flatten().map(|(level, _)| *level).max().unwrap_or(0).max(1);
+            window.paint_quad(fill(bounds, theme.surface));
+            for (index, sample) in samples.into_iter().enumerate() {
+                let Some((level, Rgba([blue, green, red, _]))) = sample else { continue };
+                if level == 0 {
+                    continue;
+                }
+                let bar_height = (height * f32::from(level) / f32::from(peak)).max(1.0).min(height);
+                let origin = point(
+                    bounds.left() + px(index as f32 * pitch + (pitch - bar_width) / 2.),
+                    bounds.bottom() - px(bar_height),
+                );
+                let color = if keep_color {
+                    rgb((u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)).into()
+                } else {
+                    theme.accent
+                };
+                window.paint_quad(fill(Bounds::new(origin, size(px(bar_width), px(bar_height))), color));
+                if keep_color {
+                    // A small cap keeps dark sample colors visible against the plot.
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(px(bar_width), px(bar_height.min(1.0)))),
+                        theme.text_dim.opacity(0.55),
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .w_full()
+    .h(px(height))
+    .into_any_element()
+}
+
+impl PlayerView {
+    pub(super) fn barcode_statistics_generation_target(
+        &self,
+        mode: Mode,
+    ) -> Option<(std::path::PathBuf, Option<usize>)> {
+        self.player.with_state(|state| {
+            use crate::engine::{MediaSource, TrackId};
+            if !crate::settings::BarcodeImportRules::MODES.contains(&mode)
+                || !self.thumbnails.can_regenerate(state, &self.settings)
+                || self
+                    .thumbnails
+                    .current_barcode(mode, state, &self.settings)
+                    .is_some_and(|(barcode, _)| barcode.analysis.is_some())
+            {
+                return None;
+            }
+            let (Some(MediaSource::File(path)), Some(TrackId::Stream(stream))) = (&state.source, state.selected.video)
+            else {
+                return None;
+            };
+            Some((path.clone(), Some(stream)))
+        })
+    }
+
+    pub(super) fn barcode_statistics_body(&self, mode: Mode) -> AnyElement {
+        let body = div().p_4().flex().flex_col().gap_2();
+        if !crate::settings::BarcodeImportRules::MODES.contains(&mode) {
+            return body
+                .child("Choose a video barcode in Timeline Settings to view its statistics.")
+                .into_any_element();
+        }
+        let body = body.child(mode.label());
+        let Some((barcode, source)) =
+            self.player.with_state(|state| self.thumbnails.current_barcode(mode, state, &self.settings))
+        else {
+            return body
+                .child("Barcode data will appear here when the selected timeline barcode is ready.")
+                .into_any_element();
+        };
+        let body = body.child(div().text_color(self.theme.text_dim).child(if source {
+            "Source frames"
+        } else {
+            "Filmstrip thumbnails"
+        }));
+        let Some(analysis) = &barcode.analysis else {
+            return body
+                .child("This saved barcode predates sample statistics. Generate from source to measure its samples.")
+                .into_any_element();
+        };
+        let row = |label: &'static str, value: String| div().flex().justify_between().gap_2().child(label).child(value);
+        let body = body.child(row("Analyzed frames", analysis.samples.len().to_string()));
+        if !mode.is_single_row_barcode() {
+            return body.child("Scalar statistics are available for single-row barcodes.").into_any_element();
+        }
+        let Some(stats) = &analysis.statistics else {
+            return body.child("A frame-difference value needs two comparable frames.").into_any_element();
+        };
+        let scale = if mode == Mode::BarcodeAverage {
+            "Sample color brightness · 0–255"
+        } else {
+            "Analysis value · 0–255"
+        };
+        body.child(div().text_color(self.theme.text_dim).child(scale))
+            .child(row("Measured values", stats.count.to_string()))
+            .child(row("Minimum", stats.min.to_string()))
+            .child(row("Maximum", stats.max.to_string()))
+            .child(row("Mean", format!("{:.2}", stats.mean)))
+            .child(row("Median", format!("{:.2}", stats.median)))
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -271,7 +423,9 @@ mod tests {
             assert_eq!(build(mode, &samples, 1.0), expected);
             let stop = AtomicBool::new(false);
             let checked = samples.iter().map(|t| Ok(Thumbnail { time: t.time, image: t.image.clone() }));
-            assert_eq!(build_incremental_checked(mode, checked, 1.0, &stop), Some(expected));
+            let actual = build_incremental_checked(mode, checked, 1.0, &stop).unwrap();
+            assert_eq!(actual.image, expected);
+            assert_eq!(actual.analysis.unwrap().samples.len(), samples.len());
             let broken = std::iter::once(Err(anyhow::anyhow!("bad JPEG")));
             assert!(build_incremental_checked(mode, broken, 1.0, &stop).is_none());
         }
@@ -293,6 +447,41 @@ mod tests {
         assert_eq!(*scaled.get_pixel(0, 0), colors[0]);
         assert_eq!(*scaled.get_pixel(4, 6), colors[1]);
         assert!(scaled.pixels().all(|p| colors.contains(p)));
+    }
+
+    #[test]
+    fn barcode_bars_preserve_peaks_and_the_corresponding_bgra_sample() {
+        let blue = Rgba([255, 0, 0, 255]);
+        let red = Rgba([0, 0, 255, 255]);
+        let transparent = Rgba([255, 255, 255, 0]);
+        let pixels = [blue, red, transparent, transparent, gray(180), gray(50), gray(250)];
+        let image = RgbaImage::from_fn(pixels.len() as u32, 1, |x, _| pixels[x as usize]);
+        assert_eq!(bar_samples(&image, 3).collect::<Vec<_>>(), [Some((54, red)), None, Some((250, gray(250)))],);
+        assert_eq!(bar_samples(&image, 7).next(), Some(Some((18, blue))));
+    }
+
+    #[test]
+    fn barcode_bars_support_exactly_the_single_row_cache_modes() {
+        use crate::settings::{BarcodeImportRules, SourceBarcodeRecipe};
+        let frame = RgbaImage::from_pixel(1, 1, gray(42));
+        for mode in BarcodeImportRules::MODES {
+            let single_row = mode.is_single_row_barcode();
+            assert_eq!(column(mode, &frame, None).height() == 1, single_row);
+            assert_eq!(SourceBarcodeRecipe::default().dimensions(mode).unwrap().1 == 1, single_row);
+        }
+    }
+
+    #[test]
+    fn barcode_statistics_weight_each_analyzed_thumbnail_equally() {
+        let samples = [(0.0, 0), (1.0, 10), (99.0, 100)]
+            .into_iter()
+            .map(|(time, level)| Thumbnail { time, image: RgbaImage::from_pixel(1, 1, gray(level)) });
+        let barcode = build_incremental(Mode::Luma, samples, 100.0, &AtomicBool::new(false)).unwrap();
+        let analysis = barcode.analysis.unwrap();
+        assert_eq!(analysis.samples.iter().map(|sample| sample.time_seconds).collect::<Vec<_>>(), [0., 1., 99.]);
+        let stats = analysis.statistics.unwrap();
+        assert_eq!((stats.count, stats.min, stats.max, stats.median), (3, 0, 100, 10.0));
+        assert_eq!(stats.mean, 110.0 / 3.0);
     }
 
     #[test]

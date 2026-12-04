@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod benchmarks;
+mod commands;
 mod engine;
 #[cfg(target_os = "linux")]
 mod font_prefetch;
@@ -48,6 +49,12 @@ OPTIONS:
         --list-collections    List collection UUIDs and names, then exit
         --create-collection=NAME
                               Create an empty collection, print its UUID, then exit
+        --scan-packets STREAM FILE
+                              Analyze one audio or video stream and print JSON
+        --scan-bitrate STREAM FILE [BIN_MS]
+                              Print bitrate bins as JSON (default 1000 ms)
+        --scan-keyframes STREAM FILE
+                              Print cached key-flagged video packet times and gap statistics as JSON
         --background          Start in the system tray without a window, so
                               the first file opened plays almost instantly
         --integrate           Add this AppImage to the desktop's application menu
@@ -88,7 +95,8 @@ fn parse_args() -> Args {
     };
     let mut paths: Vec<PathBuf> = vec![];
     let mut only_files = false;
-    for a in std::env::args().skip(1) {
+    let mut argv = std::env::args().skip(1);
+    while let Some(a) = argv.next() {
         if !only_files && a.starts_with('-') && a.len() > 1 {
             match a.as_str() {
                 "--" => only_files = true,
@@ -123,14 +131,82 @@ fn parse_args() -> Args {
                 }
                 "--list-collections" => {
                     let _workspace = workspace_access_or_exit();
-                    exit_with(Library::list_collections(&settings::config_dir()).map_err(Into::into))
+                    let context = commands::CommandContext { config: &settings::config_dir() };
+                    exit_with(commands::dispatch(&context, commands::ListCollections).map(|collections| {
+                        collections
+                            .into_iter()
+                            .map(|collection| {
+                                let suffix = if collection.is_default { " (default)" } else { "" };
+                                format!("{}  {}{suffix}", collection.id, collection.name)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }))
+                }
+                "--scan-packets" | "--scan-bitrate" | "--scan-keyframes" => {
+                    let result = (|| {
+                        let bitrate = a == "--scan-bitrate";
+                        let suffix = if bitrate { " [BIN_MS]" } else { "" };
+                        let usage = format!("Expected {a} STREAM FILE{suffix}");
+                        let stream = argv.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+                        let file = argv.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+                        let width_ms = if bitrate {
+                            let parsed = argv
+                                .next()
+                                .map(|value| value.parse().map_err(|_| anyhow::anyhow!("Invalid bin width {value}")))
+                                .transpose()?;
+                            Some(parsed.unwrap_or(engine::packet_analysis::DEFAULT_BIN_MS))
+                        } else {
+                            None
+                        };
+                        anyhow::ensure!(argv.next().is_none() && paths.is_empty(), "{usage}");
+                        let stream_index =
+                            stream.parse().map_err(|_| anyhow::anyhow!("Invalid stream index {stream}"))?;
+                        engine::init(args.verbose);
+                        let context = commands::CommandContext { config: &settings::config_dir() };
+                        let path = std::path::Path::new(&file);
+                        if let Some(width_ms) = width_ms {
+                            let cache_directory = settings::Settings::load().thumbnail_cache_dir();
+                            let report = commands::dispatch(
+                                &context,
+                                commands::ScanBitrate {
+                                    path,
+                                    stream_index,
+                                    width_ms,
+                                    cache_directory: &cache_directory,
+                                    force: false,
+                                    checkpoint: &|| true,
+                                },
+                            )?;
+                            Ok(serde_json::to_string_pretty(&report)?)
+                        } else if a == "--scan-keyframes" {
+                            let cache_directory = settings::Settings::load().thumbnail_cache_dir();
+                            let report = commands::dispatch(
+                                &context,
+                                commands::ScanKeyframes {
+                                    path,
+                                    stream_index,
+                                    cache_directory: &cache_directory,
+                                    checkpoint: &|| true,
+                                },
+                            )?;
+                            Ok(serde_json::to_string_pretty(&report)?)
+                        } else {
+                            let report = commands::dispatch(&context, commands::ScanPackets { path, stream_index })?;
+                            Ok(serde_json::to_string_pretty(&report)?)
+                        }
+                    })();
+                    exit_with(result);
                 }
                 _ if a.starts_with("--create-collection=") => {
                     let _workspace = workspace_access_or_exit();
+                    let context = commands::CommandContext { config: &settings::config_dir() };
                     exit_with(
-                        Library::create_collection(&settings::config_dir(), &a["--create-collection=".len()..])
-                            .map(|id| id.to_string())
-                            .map_err(Into::into),
+                        commands::dispatch(
+                            &context,
+                            commands::CreateCollection { name: &a["--create-collection=".len()..] },
+                        )
+                        .map(|id| id.to_string()),
                     )
                 }
                 _ if a.starts_with("--collection=") || a.starts_with("--read-only-collection=") => {

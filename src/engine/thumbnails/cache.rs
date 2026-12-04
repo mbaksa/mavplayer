@@ -1,3 +1,4 @@
+use super::FrameSampling;
 use super::{GenerationProgress, Thumbnail, ThumbnailFrequency, ThumbnailResolution, ThumbnailSpec, generate_each};
 use crate::engine::EngineConfig;
 use anyhow::Context;
@@ -25,6 +26,8 @@ struct Key {
     count: u32,
     width: u32,
     height: u32,
+    #[serde(default, rename = "include_non_keyframes", skip_serializing_if = "FrameSampling::is_fast")]
+    frame_sampling: FrameSampling,
 }
 
 impl Key {
@@ -41,11 +44,18 @@ impl Key {
             count: spec.count,
             width: spec.width,
             height: spec.height,
+            frame_sampling: spec.frame_sampling,
         })
     }
 
     fn spec(&self) -> ThumbnailSpec {
-        ThumbnailSpec { stream: self.stream, count: self.count, width: self.width, height: self.height }
+        ThumbnailSpec {
+            stream: self.stream,
+            count: self.count,
+            width: self.width,
+            height: self.height,
+            frame_sampling: self.frame_sampling,
+        }
     }
 
     /// Recipe compatibility alone is insufficient: never reuse another
@@ -89,8 +99,7 @@ fn compatible_specs(requested: ThumbnailSpec) -> Vec<ThumbnailSpec> {
         for frequency in frequencies {
             for resolution in resolutions {
                 let (width, height) = resolution.dimensions();
-                let candidate =
-                    ThumbnailSpec { stream: requested.stream, count: frequency.count(duration), width, height };
+                let candidate = ThumbnailSpec { count: frequency.count(duration), width, height, ..requested };
                 if candidate.satisfies(requested) {
                     specs.push(candidate);
                 }
@@ -239,12 +248,12 @@ pub fn load_or_generate(
     force: bool,
     control: GenerationControl<'_>,
 ) -> anyhow::Result<Vec<Thumbnail>> {
-    load_or_generate_selected(path, cfg, spec, directory, force, control, None, super::DECODED_SET_BUDGET)
+    load_or_generate_selected(path, cfg, spec, directory, force, control, None, &|| super::DECODED_SET_BUDGET)
         .map(|(images, _)| images)
 }
 
 /// When a generated filmstrip is safely stored, decode only its representative.
-/// If persistence fails, retain the in-memory fallback only within the supplied budget.
+/// If persistence fails, decode the in-memory fallback while its full set fits the live budget.
 pub fn generate_for_playlist(
     path: &Path,
     cfg: &EngineConfig,
@@ -252,9 +261,15 @@ pub fn generate_for_playlist(
     directory: &Path,
     control: GenerationControl<'_>,
     target: f64,
-    decoded_budget: u64,
+    decoded_budget: &dyn Fn() -> u64,
 ) -> anyhow::Result<(Vec<Thumbnail>, bool)> {
     load_or_generate_selected(path, cfg, spec, directory, true, control, Some(target), decoded_budget)
+}
+
+fn generation_checkpoint(stop: &AtomicBool, checkpoint: &dyn Fn() -> bool) -> anyhow::Result<()> {
+    super::cancelled(stop)?;
+    anyhow::ensure!(checkpoint(), "thumbnail generation cancelled");
+    super::cancelled(stop)
 }
 
 fn load_or_generate_selected(
@@ -265,11 +280,11 @@ fn load_or_generate_selected(
     force: bool,
     control: GenerationControl<'_>,
     target: Option<f64>,
-    decoded_budget: u64,
+    decoded_budget: &dyn Fn() -> u64,
 ) -> anyhow::Result<(Vec<Thumbnail>, bool)> {
     let GenerationControl { stop, generating, progress, checkpoint } = control;
     spec.validate()?;
-    super::cancelled(stop)?;
+    generation_checkpoint(stop, checkpoint)?;
     if target.is_none() {
         super::validate_decoded_set(spec.width, spec.height, spec.count as usize)?;
     }
@@ -278,7 +293,7 @@ fn load_or_generate_selected(
         if !force
             && let Some(key) = &key
             && let Ok(file) = key.file(directory)
-            && let Ok(thumbnails) = load_selected(&file, key, target, stop)
+            && let Ok(thumbnails) = load_selected(&file, key, target, stop, checkpoint)
         {
             super::cancelled(stop)?;
             if Key::new(path, spec).ok().as_ref() == Some(key) {
@@ -300,11 +315,14 @@ fn load_or_generate_selected(
         GenerationControl { stop, generating, progress, checkpoint },
     )?;
     if persisted && let Some(target) = target {
-        return Ok((vec![decode_nearest_record(records, spec, target)?], true));
+        generation_checkpoint(stop, checkpoint)?;
+        let representative = decode_nearest_record(records, spec, target)?;
+        generation_checkpoint(stop, checkpoint)?;
+        return Ok((vec![representative], true));
     }
     // Existing consumers still expect decoded images. Consume compressed records
     // as we decode, rather than retaining both complete representations.
-    let decoded = decode_records(records, spec, stop, decoded_budget);
+    let decoded = decode_records(records, spec, stop, decoded_budget, checkpoint);
     if target.is_some() && !persisted {
         return decoded
             .context("could not save filmstrip cache or retain the complete preview set in memory")
@@ -328,18 +346,37 @@ fn generate_compressed_records(
     super::cancelled(stop)?;
     generating.store(true, Ordering::Relaxed);
     anyhow::ensure!(checkpoint(), "thumbnail generation cancelled");
-    let mut records = Vec::new();
-    let mut encoded_bytes = 0u64;
-    generate_each(path, cfg, spec, stop, progress, |thumbnail| {
-        anyhow::ensure!(checkpoint(), "thumbnail generation cancelled");
-        super::cancelled(stop)?;
-        let record = encode_thumbnail(thumbnail)?;
-        encoded_bytes += record.1.len() as u64;
-        anyhow::ensure!(encoded_bytes <= MAX_BYTES, "thumbnail JPEG set too large");
-        records.push(record);
-        Ok(())
-    })?;
-    anyhow::ensure!(checkpoint(), "thumbnail generation cancelled");
+    let collect = |spec| -> anyhow::Result<_> {
+        let mut records = Vec::new();
+        let mut encoded_bytes = 0u64;
+        let hints = super::cached_seek_hints(path, spec, directory);
+        let regular_count = generate_each(path, cfg, spec, hints.as_ref(), stop, progress, |thumbnail| {
+            generation_checkpoint(stop, checkpoint)?;
+            let record = encode_thumbnail(thumbnail)?;
+            encoded_bytes += record.1.len() as u64;
+            anyhow::ensure!(encoded_bytes <= MAX_BYTES, "thumbnail JPEG set too large");
+            records.push(record);
+            Ok(())
+        })?;
+        Ok((records, regular_count))
+    };
+    progress.start_sampling(spec.frame_sampling);
+    let (mut records, regular_count) = collect(spec)?;
+    if spec.frame_sampling.should_retry(spec.count, regular_count) {
+        generation_checkpoint(stop, checkpoint)?;
+        progress.start_retry();
+        let more = collect(ThumbnailSpec { frame_sampling: FrameSampling::BetweenKeyframes, ..spec });
+        generation_checkpoint(stop, checkpoint)?;
+        match more {
+            Ok((more, _)) if more.len() > records.len() => records = more,
+            Err(err) if records.is_empty() => return Err(err),
+            Err(err) => log::debug!("thumbnail sampling retry: {err:#}"),
+            _ => {}
+        }
+    }
+    progress.finish_sampling();
+    generation_checkpoint(stop, checkpoint)?;
+    anyhow::ensure!(!records.is_empty(), "no thumbnails decoded");
     // Chapter samples can arrive after the regular samples, out of order.
     records.sort_by(|a, b| a.0.total_cmp(&b.0));
     super::cancelled(stop)?;
@@ -391,16 +428,21 @@ fn decode_records(
     records: Vec<(f64, Vec<u8>)>,
     spec: ThumbnailSpec,
     stop: &AtomicBool,
-    decoded_budget: u64,
+    decoded_budget: &dyn Fn() -> u64,
+    checkpoint: &dyn Fn() -> bool,
 ) -> anyhow::Result<Vec<Thumbnail>> {
-    super::validate_decoded_set_with_budget(spec.width, spec.height, records.len(), decoded_budget)?;
-    records
-        .into_iter()
-        .map(|(time, jpeg)| {
-            super::cancelled(stop)?;
-            decode_jpeg_dimensions(jpeg, spec.width, spec.height, time)
-        })
-        .collect()
+    let count = records.len();
+    let check = || {
+        generation_checkpoint(stop, checkpoint)?;
+        super::validate_decoded_set_with_budget(spec.width, spec.height, count, decoded_budget())
+    };
+    check()?;
+    let mut decoded = Vec::with_capacity(count);
+    for (time, jpeg) in records {
+        decoded.push(decode_jpeg_dimensions(jpeg, spec.width, spec.height, time)?);
+        check()?;
+    }
+    Ok(decoded)
 }
 
 fn read_u32(r: &mut impl Read) -> anyhow::Result<u32> {
@@ -441,7 +483,7 @@ pub(crate) fn load_cached_cancellable(
     spec.validate()?;
     let key = Key::new(path, spec)?;
     let file = key.file(directory)?;
-    let result = load_selected(&file, &key, target, stop)?;
+    let result = load_selected(&file, &key, target, stop, &|| true)?;
     anyhow::ensure!(Key::new(path, spec)? == key, "source changed during cache read");
     if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
         let _ = handle.set_modified(SystemTime::now());
@@ -480,6 +522,21 @@ fn decode_jpeg(jpeg: Vec<u8>, key: &Key, time: f64) -> anyhow::Result<Thumbnail>
 }
 
 fn decode_jpeg_dimensions(jpeg: Vec<u8>, width: u32, height: u32, time: f64) -> anyhow::Result<Thumbnail> {
+    #[cfg(test)]
+    let started = super::metrics::start();
+    let result = decode_jpeg_dimensions_inner(jpeg, width, height, time);
+    #[cfg(test)]
+    if result.is_ok() {
+        let elapsed = super::metrics::elapsed_ms(started);
+        super::metrics::record(|m| {
+            m.cache.jpeg_decode_calls += 1;
+            m.cache.jpeg_decode_ms += elapsed;
+        });
+    }
+    result
+}
+
+fn decode_jpeg_dimensions_inner(jpeg: Vec<u8>, width: u32, height: u32, time: f64) -> anyhow::Result<Thumbnail> {
     let mut reader = image::ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(width);
@@ -499,6 +556,21 @@ struct IndexEntry {
 }
 
 fn read_index(r: &mut BufReader<fs::File>, key: &Key) -> anyhow::Result<Vec<IndexEntry>> {
+    #[cfg(test)]
+    let started = super::metrics::start();
+    let result = read_index_inner(r, key);
+    #[cfg(test)]
+    if result.is_ok() {
+        let elapsed = super::metrics::elapsed_ms(started);
+        super::metrics::record(|m| {
+            m.cache.index_read_calls += 1;
+            m.cache.index_read_ms += elapsed;
+        });
+    }
+    result
+}
+
+fn read_index_inner(r: &mut BufReader<fs::File>, key: &Key) -> anyhow::Result<Vec<IndexEntry>> {
     let file_len = r.get_ref().metadata()?.len();
     anyhow::ensure!(file_len <= MAX_BYTES, "oversized cache file");
     let mut magic = [0; 8];
@@ -581,6 +653,21 @@ pub(crate) fn decode_representative(jpeg: Vec<u8>, spec: ThumbnailSpec, time: f6
 }
 
 fn jpeg_at(r: &mut BufReader<fs::File>, entry: IndexEntry) -> anyhow::Result<Vec<u8>> {
+    #[cfg(test)]
+    let started = super::metrics::start();
+    let result = jpeg_at_inner(r, entry);
+    #[cfg(test)]
+    if result.is_ok() {
+        let elapsed = super::metrics::elapsed_ms(started);
+        super::metrics::record(|m| {
+            m.cache.payload_read_calls += 1;
+            m.cache.payload_read_ms += elapsed;
+        });
+    }
+    result
+}
+
+fn jpeg_at_inner(r: &mut BufReader<fs::File>, entry: IndexEntry) -> anyhow::Result<Vec<u8>> {
     r.seek(SeekFrom::Start(entry.offset))?;
     let mut jpeg = vec![0; entry.size as usize];
     r.read_exact(&mut jpeg)?;
@@ -598,8 +685,14 @@ fn nearest_index(index: &[IndexEntry], target: f64) -> usize {
     }
 }
 
-fn load_selected(file: &Path, key: &Key, target: Option<f64>, stop: &AtomicBool) -> anyhow::Result<Vec<Thumbnail>> {
-    super::cancelled(stop)?;
+fn load_selected(
+    file: &Path,
+    key: &Key,
+    target: Option<f64>,
+    stop: &AtomicBool,
+    checkpoint: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<Thumbnail>> {
+    generation_checkpoint(stop, checkpoint)?;
     let mut r = BufReader::new(fs::File::open(file)?);
     let index = read_index(&mut r, key)?;
     let selected = match target {
@@ -609,12 +702,11 @@ fn load_selected(file: &Path, key: &Key, target: Option<f64>, stop: &AtomicBool)
     super::validate_decoded_set(key.width, key.height, selected.len())?;
     let mut result = Vec::with_capacity(selected.len());
     for entry in selected {
-        super::cancelled(stop)?;
         let jpeg = jpeg_at(&mut r, *entry)?;
-        super::cancelled(stop)?;
+        generation_checkpoint(stop, checkpoint)?;
         result.push(decode_jpeg(jpeg, key, entry.time)?);
+        generation_checkpoint(stop, checkpoint)?;
     }
-    super::cancelled(stop)?;
     Ok(result)
 }
 
@@ -626,10 +718,10 @@ pub(crate) struct HoverCache {
     jpegs: Vec<Vec<u8>>,
 }
 
-pub(crate) struct HoverWindow {
+pub(crate) struct HoverWindow<T = Thumbnail> {
     pub lower: f64,
     pub upper: f64,
-    pub images: Vec<Thumbnail>,
+    pub images: Vec<T>,
     pub cache: std::sync::Arc<HoverCache>,
 }
 
@@ -747,6 +839,36 @@ impl HoverCache {
         initial: bool,
         budget: u64,
     ) -> anyhow::Result<HoverWindow> {
+        self.window_with(target, stop, initial, budget, |index, _| self.decode_at(index, stop))
+    }
+
+    /// Previous images must be ordered by timestamp and come from this same cache.
+    pub(crate) fn window_reusing<T: Clone>(
+        self: &std::sync::Arc<Self>,
+        target: f64,
+        stop: &AtomicBool,
+        budget: u64,
+        previous: &[T],
+        time_of: impl Fn(&T) -> f64,
+        mut prepare: impl FnMut(Thumbnail) -> T,
+    ) -> anyhow::Result<HoverWindow<T>> {
+        self.window_with(target, stop, false, budget, |index, time| {
+            if let Ok(index) = previous.binary_search_by(|image| time_of(image).total_cmp(&time)) {
+                Ok(previous[index].clone())
+            } else {
+                Ok(prepare(self.decode_at(index, stop)?))
+            }
+        })
+    }
+
+    fn window_with<T>(
+        self: &std::sync::Arc<Self>,
+        target: f64,
+        stop: &AtomicBool,
+        initial: bool,
+        budget: u64,
+        mut image_at: impl FnMut(usize, f64) -> anyhow::Result<T>,
+    ) -> anyhow::Result<HoverWindow<T>> {
         anyhow::ensure!(target.is_finite(), "invalid hover time");
         let index = &self.index;
         let center = nearest_index(index, target);
@@ -758,14 +880,19 @@ impl HoverCache {
         let upper = if end == index.len() { f64::INFINITY } else { midpoint(end - 1, end) };
         let mut images = Vec::with_capacity(end - start);
         for i in start..end {
-            images.push(self.decode_at(i, stop)?);
+            super::cancelled(stop)?;
+            images.push(image_at(i, index[i].time)?);
         }
         super::cancelled(stop)?;
         Ok(HoverWindow { lower, upper, images, cache: self.clone() })
     }
 
     pub(crate) fn fits_decoded_budget(&self, budget: u64) -> bool {
-        u64::from(self.spec.width) * u64::from(self.spec.height) * 4 * self.sample_times().len() as u64 <= budget
+        self.decoded_pixel_bytes() <= budget
+    }
+
+    pub(crate) fn decoded_pixel_bytes(&self) -> u64 {
+        u64::from(self.spec.width) * u64::from(self.spec.height) * 4 * self.index.len() as u64
     }
 }
 
@@ -830,6 +957,21 @@ fn write_blob(w: &mut impl Write, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 fn encode_thumbnail(thumb: Thumbnail) -> anyhow::Result<(f64, Vec<u8>)> {
+    #[cfg(test)]
+    let started = super::metrics::start();
+    let result = encode_thumbnail_inner(thumb);
+    #[cfg(test)]
+    if result.is_ok() {
+        let elapsed = super::metrics::elapsed_ms(started);
+        super::metrics::record(|m| {
+            m.cache.jpeg_encode_calls += 1;
+            m.cache.jpeg_encode_ms += elapsed;
+        });
+    }
+    result
+}
+
+fn encode_thumbnail_inner(thumb: Thumbnail) -> anyhow::Result<(f64, Vec<u8>)> {
     let rgb = image::DynamicImage::ImageRgba8(thumb.image).into_rgb8();
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&rgb)?;
@@ -847,6 +989,21 @@ fn save(file: &Path, key: &Key, thumbnails: &[Thumbnail], stop: &AtomicBool) -> 
 }
 
 fn write_indexed(file: &Path, key: &Key, records: &[(f64, Vec<u8>)], stop: &AtomicBool) -> anyhow::Result<()> {
+    #[cfg(test)]
+    let started = super::metrics::start();
+    let result = write_indexed_inner(file, key, records, stop);
+    #[cfg(test)]
+    if result.is_ok() {
+        let elapsed = super::metrics::elapsed_ms(started);
+        super::metrics::record(|m| {
+            m.cache.cache_write_calls += 1;
+            m.cache.cache_write_ms += elapsed;
+        });
+    }
+    result
+}
+
+fn write_indexed_inner(file: &Path, key: &Key, records: &[(f64, Vec<u8>)], stop: &AtomicBool) -> anyhow::Result<()> {
     let metadata = serde_json::to_vec(key)?;
     let mut offset = 16 + metadata.len() as u64 + records.len() as u64 * 20;
     anyhow::ensure!(
@@ -920,6 +1077,11 @@ pub fn maintain(policy: &Policy, clear: bool) -> anyhow::Result<Stats> {
         ("waveform-v1", crate::engine::waveform::MAGIC),
         ("barcode-v1", super::barcode_cache::MAGIC),
         ("barcode-source-v1", super::barcode_cache::SOURCE_MAGIC),
+        (crate::engine::packet_analysis::cache::DIRECTORY, crate::engine::packet_analysis::cache::MAGIC),
+        (
+            crate::engine::packet_analysis::cache::KEYFRAME_DIRECTORY,
+            crate::engine::packet_analysis::cache::KEYFRAME_MAGIC,
+        ),
     ] {
         let dir = policy.directory.join(version);
         match fs::symlink_metadata(&dir) {
@@ -979,9 +1141,13 @@ mod tests {
             count: 240,
             width: 240,
             height: 135,
+            frame_sampling: FrameSampling::Fast,
         };
         let mut candidate = Key { path: requested.path.clone(), count: 960, width: 640, height: 360, ..requested };
         assert!(candidate.satisfies(&requested));
+        candidate.frame_sampling = FrameSampling::BetweenKeyframes;
+        assert!(!candidate.satisfies(&requested));
+        candidate.frame_sampling = FrameSampling::Fast;
         candidate.stream += 1;
         assert!(!candidate.satisfies(&requested));
         candidate.stream = requested.stream;
@@ -1006,7 +1172,8 @@ mod tests {
             let source = root.join("media.mp4");
             fs::write(&source, b"media")?;
             let stop = AtomicBool::new(false);
-            let requested = ThumbnailSpec { stream: 0, count: 240, width: 240, height: 135 };
+            let requested =
+                ThumbnailSpec { stream: 0, count: 240, width: 240, height: 135, frame_sampling: FrameSampling::Fast };
             let denser = ThumbnailSpec { count: 480, ..requested };
             let larger = ThumbnailSpec { width: 320, height: 180, ..requested };
             let richest = ThumbnailSpec { count: 960, width: 640, height: 360, ..requested };
@@ -1025,6 +1192,16 @@ mod tests {
             write(representative)?;
             assert!(lookup(requested).is_err());
             write(richest)?;
+            assert_eq!(lookup(requested)?, richest);
+            let between = ThumbnailSpec { frame_sampling: FrameSampling::BetweenKeyframes, ..requested };
+            assert!(lookup(between).is_err());
+            let automatic = ThumbnailSpec { frame_sampling: FrameSampling::Auto, ..requested };
+            let between_larger = ThumbnailSpec { frame_sampling: FrameSampling::BetweenKeyframes, ..larger };
+            write(between_larger)?;
+            assert!(lookup(automatic).is_err());
+            write(automatic)?;
+            assert_eq!(lookup(automatic)?, automatic);
+            assert_eq!(lookup(between)?, between_larger);
             assert_eq!(lookup(requested)?, richest);
             let reused = load_compatible_representative(&source, requested, &root, 0.0, &stop)?;
             assert_eq!(reused.image.dimensions(), (640, 360));
@@ -1109,7 +1286,8 @@ mod tests {
 
     #[test]
     fn compatible_cache_candidates_include_exact_custom_recipe_and_no_duplicates() {
-        let requested = ThumbnailSpec { stream: 7, count: 77, width: 240, height: 135 };
+        let requested =
+            ThumbnailSpec { stream: 7, count: 77, width: 240, height: 135, frame_sampling: FrameSampling::Fast };
         let candidates = compatible_specs(requested);
         assert_eq!(candidates.first(), Some(&requested));
         assert!(candidates.iter().all(|spec| spec.satisfies(requested)));
@@ -1121,8 +1299,49 @@ mod tests {
     }
 
     #[test]
+    fn hover_window_reuses_overlap_without_changing_samples() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        let stop = AtomicBool::new(false);
+        let spec = ThumbnailSpec { stream: 0, count: 16, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
+        let records = (0..16)
+            .map(|i| {
+                encode_thumbnail(Thumbnail {
+                    time: f64::from(i),
+                    image: image::RgbaImage::from_pixel(8, 8, image::Rgba([i * 12, 50, 70, 255])),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let cache = Arc::new(HoverCache::from_records(spec, records)?);
+        let previous: Vec<_> = cache.window(4.0, &stop, true, 0)?.images.into_iter().map(Arc::new).collect();
+        let expected = cache.window(9.0, &stop, false, 0)?;
+        let mut decoded = 0;
+        let result = cache.window_reusing(
+            9.0,
+            &stop,
+            0,
+            &previous,
+            |p| p.time,
+            |image| {
+                decoded += 1;
+                Arc::new(image)
+            },
+        )?;
+        assert_eq!((result.lower, result.upper), (expected.lower, expected.upper));
+        assert_eq!(decoded, 5);
+        assert!(Arc::ptr_eq(&result.images[0], &previous[5]));
+        assert_eq!(result.images.len(), expected.images.len());
+        for (actual, expected) in result.images.iter().zip(expected.images) {
+            assert_eq!(actual.time, expected.time);
+            assert_eq!(actual.image, expected.image);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(cache.window_reusing(4.0, &stop, 0, &previous, |p| p.time, Arc::new).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn incremental_jpeg_records_roundtrip_and_cancel() -> anyhow::Result<()> {
-        let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
+        let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
         let make_records = || -> anyhow::Result<Vec<(f64, Vec<u8>)>> {
             let mut records = Vec::new();
             for time in [20., 0., 10.] {
@@ -1173,12 +1392,28 @@ mod tests {
         assert!(compressed.fits_decoded_budget(768));
         assert_eq!(compressed.into_decoded(&stop, super::super::DECODED_SET_BUDGET)?.len(), 3);
         assert!(HoverCache::from_records(spec, Vec::new()).is_err());
-        assert!(decode_records(make_records()?, spec, &stop, 767).is_err());
-        let images = decode_records(make_records()?, spec, &stop, 768)?;
+        assert!(decode_records(make_records()?, spec, &stop, &|| 767, &|| true).is_err());
+        let images = decode_records(make_records()?, spec, &stop, &|| 768, &|| true)?;
         assert_eq!(images.iter().map(|thumb| thumb.time).collect::<Vec<_>>(), vec![0., 10., 20.]);
         assert!(images.iter().all(|thumb| thumb.image.dimensions() == (8, 8)));
+        let checks = std::cell::Cell::new(0);
+        let shrinking_budget = || {
+            checks.set(checks.get() + 1);
+            if checks.get() < 3 { 768 } else { 767 }
+        };
+        let error = decode_records(make_records()?, spec, &stop, &shrinking_budget, &|| true).unwrap_err();
+        assert!(error.to_string().contains("exceeds memory budget"));
+        assert_eq!(checks.get(), 3);
+        let checkpoints = std::cell::Cell::new(0);
+        let cancel_after_first_jpeg = || {
+            checkpoints.set(checkpoints.get() + 1);
+            checkpoints.get() < 2
+        };
+        let error = decode_records(make_records()?, spec, &stop, &|| 768, &cancel_after_first_jpeg).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(checkpoints.get(), 2);
         stop.store(true, Ordering::Relaxed);
-        assert!(decode_records(make_records()?, spec, &stop, 768).is_err());
+        assert!(decode_records(make_records()?, spec, &stop, &|| 768, &|| true).is_err());
         Ok(())
     }
 
@@ -1201,7 +1436,7 @@ mod tests {
         let root = PathBuf::from(root);
         let variant: u8 = std::env::var("MAV_TEST_FILMSTRIP_CONCURRENT_VARIANT")?.parse()?;
         anyhow::ensure!([2, 3].contains(&variant), "invalid test variant");
-        let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
+        let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
         let key = Key::new(&root.join("video.mp4"), spec)?;
         let file = key.file(&root)?;
         let records = concurrent_filmstrip_records(variant)?;
@@ -1220,7 +1455,7 @@ mod tests {
         let result = (|| -> anyhow::Result<()> {
             let source = root.join("video.mp4");
             fs::write(&source, b"media")?;
-            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
+            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
             let key = Key::new(&source, spec)?;
             let file = key.file(&root)?;
             let variants =
@@ -1290,7 +1525,7 @@ mod tests {
         let result = (|| -> anyhow::Result<()> {
             let source = root.join("video.mp4");
             fs::write(&source, b"media")?;
-            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
+            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
             let key = Key::new(&source, spec)?;
             let file = key.file(&root)?;
             let make_record = |color| {
@@ -1345,7 +1580,7 @@ mod tests {
         let result = (|| -> anyhow::Result<()> {
             let source = root.join("test.mp4");
             fs::write(&source, b"test media fingerprint")?;
-            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
+            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
             let key = Key::new(&source, spec)?;
             let images: Vec<_> = [0., 10., 20.]
                 .into_iter()
@@ -1392,7 +1627,7 @@ mod tests {
         let result = (|| -> anyhow::Result<()> {
             let source = root.join("test.mp4");
             fs::write(&source, b"media")?;
-            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
+            let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8, frame_sampling: FrameSampling::Fast };
             let key = Key::new(&source, spec)?;
             let file = key.file(&root)?;
             let stop = AtomicBool::new(false);

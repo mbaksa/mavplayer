@@ -18,4 +18,9 @@ pub(super) fn lower() {
         // THREAD_PRIORITY_BELOW_NORMAL; failure is non-fatal.
         let _ = SetThreadPriority(GetCurrentThread(), -1);
     }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // Darwin permits a thread to lower its own CPU and I/O scheduling priority.
+        let _ = libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+    }
 }

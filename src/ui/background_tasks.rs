@@ -14,6 +14,7 @@ pub(super) enum TaskKind {
     Filmstrip,
     Waveform,
     SourceBarcodes,
+    StreamBitrate,
 }
 
 impl TaskKind {
@@ -22,6 +23,7 @@ impl TaskKind {
             Self::PlaylistThumbnail | Self::Filmstrip => GenerationQueue::Thumbnails,
             Self::Waveform => GenerationQueue::Waveforms,
             Self::SourceBarcodes => GenerationQueue::Barcodes,
+            Self::StreamBitrate => GenerationQueue::Bitrate,
         }
     }
 }
@@ -32,22 +34,25 @@ pub(super) enum GenerationQueue {
     Thumbnails,
     Waveforms,
     Barcodes,
+    Bitrate,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct GenerationPauses {
     pub thumbnails: bool,
     pub waveforms: bool,
     pub barcodes: bool,
+    pub bitrate: bool,
 }
 
 impl GenerationPauses {
     pub(super) fn all(paused: bool) -> Self {
-        Self { thumbnails: paused, waveforms: paused, barcodes: paused }
+        Self { thumbnails: paused, waveforms: paused, barcodes: paused, bitrate: paused }
     }
 
     pub(super) fn any(self) -> bool {
-        self.thumbnails || self.waveforms || self.barcodes
+        self.thumbnails || self.waveforms || self.barcodes || self.bitrate
     }
 
     pub(super) fn is_paused(self, queue: GenerationQueue) -> bool {
@@ -55,6 +60,7 @@ impl GenerationPauses {
             GenerationQueue::Thumbnails => self.thumbnails,
             GenerationQueue::Waveforms => self.waveforms,
             GenerationQueue::Barcodes => self.barcodes,
+            GenerationQueue::Bitrate => self.bitrate,
         }
     }
 
@@ -63,6 +69,7 @@ impl GenerationPauses {
             GenerationQueue::Thumbnails => self.thumbnails = paused,
             GenerationQueue::Waveforms => self.waveforms = paused,
             GenerationQueue::Barcodes => self.barcodes = paused,
+            GenerationQueue::Bitrate => self.bitrate = paused,
         }
     }
 
@@ -71,6 +78,7 @@ impl GenerationPauses {
             thumbnails: self.thumbnails || other.thumbnails,
             waveforms: self.waveforms || other.waveforms,
             barcodes: self.barcodes || other.barcodes,
+            bitrate: self.bitrate || other.bitrate,
         }
     }
 }
@@ -90,6 +98,10 @@ pub(super) enum TaskState {
 impl TaskState {
     pub(super) fn terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Pausing | Self::Cancelling)
     }
 
     fn allows(self, next: Self) -> bool {
@@ -130,6 +142,7 @@ pub(super) struct TaskRegistry {
     generation_pauses: GenerationPauses,
     next_id: u64,
     unfinished: usize,
+    active: usize,
     tasks: BTreeMap<TaskId, TaskSnapshot>,
 }
 
@@ -142,6 +155,10 @@ impl TaskRegistry {
 
     pub(super) fn unfinished_count(&self) -> usize {
         self.unfinished
+    }
+
+    pub(super) fn has_active_work(&self) -> bool {
+        self.active > 0
     }
 
     pub(super) fn generation_paused(&self) -> bool {
@@ -172,6 +189,15 @@ impl TaskRegistry {
         id
     }
 
+    pub(super) fn set_description(&mut self, id: TaskId, description: String) {
+        if let Some(task) = self.tasks.get_mut(&id)
+            && task.info.description != description
+        {
+            task.info.description = description;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn transition(&mut self, id: TaskId, next: TaskState, error: Option<String>) -> bool {
         let Some(task) = self.tasks.get_mut(&id) else { return false };
         if !task.state.allows(next) || (next == TaskState::Failed) != error.is_some() {
@@ -181,6 +207,7 @@ impl TaskRegistry {
         if next.terminal() {
             self.unfinished -= 1;
         }
+        self.active = self.active - usize::from(task.state.active()) + usize::from(next.active());
         task.state = next;
         task.error = error;
         if next == TaskState::Completed {
@@ -506,24 +533,38 @@ mod tests {
         let b = registry.insert(info());
         assert_ne!(a, b);
         assert_eq!(registry.unfinished_count(), 2);
+        assert!(!registry.has_active_work());
         assert!(!registry.transition(a, TaskState::Completed, None));
         assert!(registry.transition(a, TaskState::Running, None));
+        assert!(registry.has_active_work());
         assert!(registry.progress(a, 70));
         assert!(registry.progress(a, 20));
         assert_eq!(registry.snapshots().next().unwrap().percent, Some(70));
         assert!(registry.transition(a, TaskState::Pausing, None));
+        assert!(registry.has_active_work());
         assert!(registry.transition(a, TaskState::Paused, None));
+        assert!(!registry.has_active_work());
         assert!(registry.transition(a, TaskState::Running, None));
+        assert!(registry.has_active_work());
         assert!(registry.progress(a, 100));
         assert_eq!(registry.snapshots().next().unwrap().percent, Some(99));
         assert!(registry.transition(a, TaskState::Completed, None));
+        assert!(!registry.has_active_work());
         assert_eq!(registry.snapshots().next().unwrap().percent, Some(100));
         assert!(!registry.transition(a, TaskState::Running, None));
         assert_eq!(registry.unfinished_count(), 1);
         registry.clear_finished();
         assert_eq!(registry.unfinished_count(), 1);
         assert_eq!(registry.snapshots().next().unwrap().id, b);
-        assert!(registry.insert(info()) > b);
+        let c = registry.insert(info());
+        assert!(c > b);
+        assert!(registry.transition(b, TaskState::Running, None));
+        assert!(registry.transition(c, TaskState::Running, None));
+        assert!(registry.transition(b, TaskState::Cancelling, None));
+        assert!(registry.transition(c, TaskState::Completed, None));
+        assert!(registry.has_active_work());
+        assert!(registry.transition(b, TaskState::Cancelled, None));
+        assert!(!registry.has_active_work());
     }
 
     #[test]
@@ -602,6 +643,11 @@ pub(super) enum PersistedGeneration {
         profiles: crate::settings::SourceBarcodeProfiles,
         force: bool,
     },
+    Bitrate {
+        path: PathBuf,
+        stream: usize,
+        force: bool,
+    },
 }
 
 const GENERATION_CHECKPOINT_VERSION: u32 = 1;
@@ -642,7 +688,9 @@ impl GenerationCheckpoint {
         }
         for job in &self.jobs {
             let path = match job {
-                PersistedGeneration::Thumbnail { path, .. } | PersistedGeneration::Waveform { path, .. } => path,
+                PersistedGeneration::Thumbnail { path, .. }
+                | PersistedGeneration::Waveform { path, .. }
+                | PersistedGeneration::Bitrate { path, .. } => path,
                 PersistedGeneration::SourceBarcodes { path, rules, .. } => {
                     if rules.enabled_modes().next().is_none() {
                         return Err(Error::new(ErrorKind::InvalidData, "Empty barcode generation request"));
@@ -947,7 +995,11 @@ mod checkpoint_tests {
         let root = std::env::temp_dir().join(format!("mavplayer-generation-test-{}", uuid::Uuid::new_v4()));
         let file = root.join("generation.json");
         let media = root.join("video.mp4");
-        let policy = ThumbnailPolicy { frequency: ThumbnailFrequency::High, resolution: ThumbnailResolution::Ultra };
+        let policy = ThumbnailPolicy {
+            frequency: ThumbnailFrequency::High,
+            resolution: ThumbnailResolution::Ultra,
+            ..ThumbnailPolicy::default()
+        };
         let mut profiles = SourceBarcodeProfiles::default();
         profiles.default.sampling = SourceBarcodeSampling::Ultra;
         let jobs = vec![

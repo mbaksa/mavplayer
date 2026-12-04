@@ -193,8 +193,11 @@ impl FrameQueue {
         f(g.front(), g.get(1))
     }
 
-    pub fn pop(&self) -> Option<VideoFrame> {
+    pub fn pop_serial(&self, serial: i32) -> Option<VideoFrame> {
         let mut g = self.inner.lock();
+        if g.front().is_none_or(|frame| frame.serial != serial) {
+            return None;
+        }
         let f = g.pop_front();
         drop(g);
         self.cv.notify_all();
