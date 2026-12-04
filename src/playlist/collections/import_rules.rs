@@ -16,6 +16,10 @@ pub(crate) struct ImportOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waveform_video: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate_video: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub average_color: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compressed_frames: Option<bool>,
@@ -44,6 +48,8 @@ impl ImportOverrides {
             filmstrip: self.filmstrip.unwrap_or(parent.filmstrip),
             waveform_audio: self.waveform_audio.unwrap_or(parent.waveform_audio),
             waveform_video: self.waveform_video.unwrap_or(parent.waveform_video),
+            bitrate_video: self.bitrate_video.unwrap_or(parent.bitrate_video),
+            bitrate_audio: self.bitrate_audio.unwrap_or(parent.bitrate_audio),
             barcodes: BarcodeImportRules {
                 average_color: self.average_color.unwrap_or(parent.barcodes.average_color),
                 compressed_frames: self.compressed_frames.unwrap_or(parent.barcodes.compressed_frames),
@@ -81,13 +87,32 @@ mod tests {
             filmstrip: false,
             waveform_audio: true,
             waveform_video: false,
+            bitrate_video: false,
+            bitrate_audio: false,
             barcodes: BarcodeImportRules::default(),
         };
-        let collection = ImportOverrides { filmstrip: Some(true), average_color: Some(true), ..Default::default() };
-        let playlist = ImportOverrides { filmstrip: Some(false), frame_difference: Some(true), ..Default::default() };
+        let collection = ImportOverrides {
+            filmstrip: Some(true),
+            average_color: Some(true),
+            bitrate_video: Some(true),
+            bitrate_audio: Some(true),
+            ..Default::default()
+        };
+        let playlist = ImportOverrides {
+            filmstrip: Some(false),
+            frame_difference: Some(true),
+            bitrate_audio: Some(false),
+            ..Default::default()
+        };
         let effective = playlist.resolve(collection.resolve(global));
         assert!(!effective.filmstrip);
         assert!(effective.representative_thumbnail);
+        assert!(effective.bitrate_video);
+        assert!(!effective.bitrate_audio);
+        assert_eq!(effective.bitrate_streams(Some(0), Some(1)).collect::<Vec<_>>(), vec![0]);
+        let audio_and_waveform = collection.resolve(global);
+        assert_eq!(audio_and_waveform.bitrate_streams(Some(0), Some(1)).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(audio_and_waveform.bitrate_streams(None, Some(0)).count(), 0);
         assert!(effective.barcodes.average_color);
         assert!(effective.barcodes.frame_difference);
         assert!(!effective.barcodes.saturation);

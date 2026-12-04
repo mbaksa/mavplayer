@@ -17,6 +17,7 @@ const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const MIN_FRAMES: usize = 25;
 /// Read-ahead for files and discs, in seconds (streams use the network cache setting).
 const LOCAL_READ_AHEAD_SECS: f64 = 3.0;
+const SUBTITLE_SEEK_PREROLL_SECS: f64 = 10.0;
 
 pub(super) unsafe extern "C" fn interrupt_cb(opaque: *mut c_void) -> c_int {
     let ctx = unsafe { &*(opaque as *const SessionCtx) };
@@ -600,10 +601,12 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                         }
                         TrackKind::Subtitle => {
                             ctx.sq.flush();
-                            ctx.subs.clear_embedded();
                         }
                     }
                     c.stop();
+                    if kind == TrackKind::Subtitle {
+                        ctx.subs.clear_embedded();
+                    }
                 }
                 if let Some(i) = target {
                     match start_component(&ctx, &ic, kind, i, &cfg) {
@@ -683,9 +686,24 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
             } else {
                 None
             };
-            let r = earlier_seek
-                .map(|(stream, anchor)| unsafe { ff::av_seek_frame(ic.0, stream, anchor, ff::AVSEEK_FLAG_BACKWARD) })
+            // Read lead-in subtitle packets before presenting the requested
+            // frame. A cue can start before the video's seek keyframe.
+            let subtitle_preroll = req.precise
+                && req.backstep.is_none()
+                && sub_c.is_some()
+                && matches!(source, MediaSource::File(_))
+                && seek_from > 0.0;
+            let r = subtitle_preroll
+                .then(|| ((start + (seek_from - SUBTITLE_SEEK_PREROLL_SECS).max(0.0)) * ff::AV_TIME_BASE as f64) as i64)
+                .map(|preroll| unsafe { ff::avformat_seek_file(ic.0, -1, i64::MIN, preroll, preroll, 0) })
                 .filter(|&result| result >= 0)
+                .or_else(|| {
+                    earlier_seek
+                        .map(|(stream, anchor)| unsafe {
+                            ff::av_seek_frame(ic.0, stream, anchor, ff::AVSEEK_FLAG_BACKWARD)
+                        })
+                        .filter(|&result| result >= 0)
+                })
                 .unwrap_or_else(|| unsafe { ff::avformat_seek_file(ic.0, -1, min_ts, ts, max_ts, 0) });
             let r = if r < 0 {
                 // Old demuxers may not support avformat_seek_file. Preserve
@@ -706,6 +724,7 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
                 ctx.vq.flush();
                 ctx.aq.flush();
                 ctx.sq.flush();
+                ctx.subs.reset_embedded_decoder();
                 ctx.abuf.flush(ctx.aq.serial());
                 let serial = ctx.vq.serial().max(ctx.aq.serial());
                 *ctx.seek_target.lock() = if req.precise { Some((start + target, serial)) } else { None };

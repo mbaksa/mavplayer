@@ -2,6 +2,7 @@
 //! measured before playback effects, gain, speed changes and audio delay.
 use super::av::{self, Frame, Packet, ff};
 use super::filters::Graph;
+use super::packet_analysis::{BitrateAccumulator, BitrateReport, DEFAULT_BIN_MS, cache as bitrate_cache};
 use super::{EngineConfig, MediaSource};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -60,8 +61,12 @@ pub fn load_or_generate(
     cancelled(stop)?;
     let key = Key::new(path, stream)?;
     let file = key.file(directory)?;
+    let active = || !stop.load(Ordering::Relaxed) && checkpoint();
     if !force && let Ok(peaks) = load(&file, &key) {
-        cancelled(stop)?;
+        if let Err(err) = bitrate_cache::load_or_scan(path, stream, DEFAULT_BIN_MS, directory, false, active) {
+            log::debug!("audio bitrate cache: {err:#}");
+        }
+        anyhow::ensure!(active(), "waveform generation cancelled");
         anyhow::ensure!(Key::new(path, stream)? == key, "audio source changed");
         if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
             let _ = handle.set_modified(SystemTime::now());
@@ -69,10 +74,14 @@ pub fn load_or_generate(
         return Ok(peaks);
     }
     progress.generating.store(true, Ordering::Relaxed);
-    let peaks = generate(path, cfg, stream, stop, progress, checkpoint)?;
+    let bitrate_write = bitrate_cache::BitrateCacheWrite::prepare(path, stream, directory);
+    let (peaks, bitrate) = generate(path, cfg, stream, stop, progress, checkpoint)?;
     anyhow::ensure!(checkpoint(), "waveform generation cancelled");
     cancelled(stop)?;
     anyhow::ensure!(Key::new(path, stream)? == key, "audio source changed during generation");
+    if let Err(err) = bitrate_write.and_then(|cache| cache.publish(bitrate?, || !stop.load(Ordering::Relaxed))) {
+        log::debug!("audio bitrate cache: {err:#}");
+    }
     match save(&file, &key, &peaks, stop) {
         Ok(()) if force => {
             if let Err(err) = super::thumbnails::cache::mark_regenerated(directory, &key.path, stream, true) {
@@ -277,7 +286,7 @@ fn generate(
     stop: &AtomicBool,
     progress: &Progress,
     checkpoint: &dyn Fn() -> bool,
-) -> anyhow::Result<Peaks> {
+) -> anyhow::Result<(Peaks, anyhow::Result<BitrateReport>)> {
     let source = MediaSource::File(path.to_owned());
     let ic = super::demux::open_input(&source, cfg, None)?;
     let info = super::demux::build_media_info(&ic, &source);
@@ -294,6 +303,7 @@ fn generate(
     }
     let codec = super::decoder::open_codec(stream, 1, None, None)?;
     let tb = unsafe { (*stream).time_base };
+    let mut bitrate = BitrateAccumulator::new(&ic, stream_index);
     let mut analysis = AudioAnalysis {
         envelope: Envelope::new(info.duration),
         graph: None,
@@ -329,6 +339,11 @@ fn generate(
             }
             av::check(r, "waveform read")?;
             if packet.stream_index() == stream_index as i32 {
+                if let Ok(accumulator) = &mut bitrate
+                    && let Err(err) = accumulator.record(&packet)
+                {
+                    bitrate = Err(err);
+                }
                 av::check(unsafe { ff::avcodec_send_packet(codec.ctx.0, packet.0) }, "waveform packet")?;
                 break;
             }
@@ -341,7 +356,7 @@ fn generate(
     cancelled(stop)?;
     anyhow::ensure!(checkpoint(), "waveform generation cancelled");
     anyhow::ensure!(analysis.envelope.filled.iter().any(|v| *v), "no audio samples decoded");
-    Ok(analysis.envelope.peaks)
+    Ok((analysis.envelope.peaks, bitrate.and_then(BitrateAccumulator::finish)))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Streaming packet analysis with timestamps in the selected stream's time base.
 
-use super::av::{self, Packet, ff};
+use super::av::{self, FormatCtx, Packet, ff};
 use super::demux;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -343,16 +343,7 @@ fn validate_bin_width(width_ms: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn scan_impl(
-    path: &Path,
-    stream_index: usize,
-    width_ms: Option<u32>,
-    mut keyframes: Option<&mut keyframes::KeyframeCollector>,
-    checkpoint: impl Fn() -> bool,
-) -> anyhow::Result<(PacketReport, Option<BinAccumulator>)> {
-    anyhow::ensure!(path.is_file(), "packet analysis requires a regular media file");
-    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
-    let input = demux::open_packet_input(path)?;
+fn packet_report(input: &FormatCtx, stream_index: usize) -> anyhow::Result<PacketReport> {
     anyhow::ensure!(stream_index < input.nb_streams(), "stream index {stream_index} is out of range");
     let stream = unsafe { &*input.stream(stream_index) };
     let params = unsafe { &*stream.codecpar };
@@ -363,14 +354,10 @@ fn scan_impl(
         ff::AVMediaType::AVMEDIA_TYPE_AUDIO => MediaKind::Audio,
         _ => anyhow::bail!("stream {stream_index} must be audio or non-cover video"),
     };
-    anyhow::ensure!(
-        keyframes.is_none() || matches!(media_type, MediaKind::Video),
-        "keyframe analysis requires a non-cover video stream"
-    );
     let tb = stream.time_base;
     anyhow::ensure!(tb.num > 0 && tb.den > 0, "invalid stream time base");
     let timestamp = |ticks| (ticks != av::NOPTS).then_some(ticks);
-    let mut report = PacketReport {
+    Ok(PacketReport {
         schema_version: 1,
         stream_index,
         stream_id: stream.id,
@@ -381,7 +368,48 @@ fn scan_impl(
         stream_start_ticks: timestamp(stream.start_time),
         timestamp_policy: TimestampPolicy::PtsElseDts,
         counts: PacketCounts::default(),
-    };
+    })
+}
+
+pub(super) struct BitrateAccumulator {
+    report: PacketReport,
+    bins: BinAccumulator,
+}
+
+impl BitrateAccumulator {
+    pub(super) fn new(input: &FormatCtx, stream: usize) -> anyhow::Result<Self> {
+        let report = packet_report(input, stream)?;
+        let bins = BinAccumulator::new(&report, DEFAULT_BIN_MS);
+        Ok(Self { report, bins })
+    }
+
+    pub(super) fn record(&mut self, packet: &Packet) -> anyhow::Result<()> {
+        let sample = PacketSample::from_packet(packet);
+        self.report.counts.record(sample)?;
+        self.bins.record(sample)
+    }
+
+    pub(super) fn finish(self) -> anyhow::Result<BitrateReport> {
+        anyhow::ensure!(self.report.counts.packets > 0, "no packets found for bitrate analysis");
+        Ok(self.bins.finish(self.report))
+    }
+}
+
+fn scan_impl(
+    path: &Path,
+    stream_index: usize,
+    width_ms: Option<u32>,
+    mut keyframes: Option<&mut keyframes::KeyframeCollector>,
+    checkpoint: impl Fn() -> bool,
+) -> anyhow::Result<(PacketReport, Option<BinAccumulator>)> {
+    anyhow::ensure!(path.is_file(), "packet analysis requires a regular media file");
+    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+    let input = demux::open_packet_input(path)?;
+    let mut report = packet_report(&input, stream_index)?;
+    anyhow::ensure!(
+        keyframes.is_none() || matches!(report.media_type, MediaKind::Video),
+        "keyframe analysis requires a non-cover video stream"
+    );
     let mut bins = width_ms.map(|width| BinAccumulator::new(&report, width));
     let mut packet = Packet::new();
     loop {

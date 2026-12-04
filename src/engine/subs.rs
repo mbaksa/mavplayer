@@ -161,6 +161,12 @@ impl SubStore {
         self.embedded.lock().clear();
     }
 
+    pub(super) fn reset_embedded_decoder(&self) {
+        // A seek resets the codec, but timed text already decoded from this
+        // track is still valid. Bitmap cues can depend on earlier packets.
+        self.embedded.lock().retain(|e| matches!(e.content, SubContent::Text(_)) && e.end.is_finite());
+    }
+
     pub fn select_external(&self, i: Option<usize>) {
         *self.active_external.lock() = i;
         for tr in self.external.lock().iter_mut() {
@@ -170,6 +176,15 @@ impl SubStore {
 
     pub(super) fn add_event(&self, ev: SubEvent) {
         let mut g = self.embedded.lock();
+        if let SubContent::Text(text) = &ev.content
+            && g.iter().rev().any(|old| {
+                old.start == ev.start
+                    && old.end == ev.end
+                    && matches!(&old.content, SubContent::Text(old_text) if old_text == text)
+            })
+        {
+            return;
+        }
         // Bitmap formats (PGS, DVD, DVB) replace the previous picture.
         if matches!(ev.content, SubContent::Bitmap(_)) {
             for old in g.iter_mut().rev().take(8) {
@@ -483,7 +498,7 @@ pub fn run_decoder(
         let Some(qp) = q.get(&stop) else { break };
         if qp.serial != serial {
             serial = qp.serial;
-            ctx.subs.clear_embedded();
+            ctx.subs.reset_embedded_decoder();
             unsafe { ff::avcodec_flush_buffers(codec.ctx.0) };
         }
         if qp.pkt.is_empty() {
@@ -491,12 +506,19 @@ pub fn run_decoder(
         }
         let canvas = canvas_of(codec.ctx.0, &ctx);
         let (cue, clear) = unsafe { decode_packet(codec.ctx.0, &qp.pkt, tb, &mut |r: &IndexedRect| r.to_bgra(canvas)) };
+        if q.serial() != serial || stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let changed = clear.is_some() || cue.is_some();
         if let Some(t) = clear {
             ctx.subs.end_bitmaps_at(t);
         }
         if let Some(cue) = cue {
             ctx.subs.prune_bitmaps(ctx.position() + ctx.start_time.get());
             ctx.subs.add_event(cue.into_event());
+        }
+        if changed && ctx.paused() {
+            ctx.emit(PlayerEvent::SubtitlesChanged);
         }
     }
 }
@@ -756,6 +778,25 @@ mod tests {
         }
         // Long runs cost 2 bytes per 129 pixels.
         assert_eq!(packed(&[0; 129 * 10], 129).pixels.len(), 20);
+    }
+
+    #[test]
+    fn embedded_text_remains_active_after_seek_without_duplicate_cues() {
+        let store = SubStore::new();
+        let cue = SubEvent { start: 5.0, end: 9.0, content: SubContent::Text("Subtitle".into()) };
+        store.add_event(cue.clone());
+        store.reset_embedded_decoder();
+        let mut out = Vec::new();
+        store.active_at(6.0, 0.0, &mut out);
+        assert_eq!(out.len(), 1);
+        store.add_event(cue);
+        out.clear();
+        store.active_at(8.0, 0.0, &mut out);
+        assert_eq!(out.len(), 1);
+        store.clear_embedded();
+        out.clear();
+        store.active_at(8.0, 0.0, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

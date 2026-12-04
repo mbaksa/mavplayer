@@ -361,12 +361,27 @@ pub(super) struct VisualizationSelection {
     pub(super) barcodes: crate::settings::BarcodeImportRules,
     pub(super) filmstrip: bool,
     pub(super) waveform: bool,
-    pub(super) bitrate: bool,
+    pub(super) bitrate_video: bool,
+    pub(super) bitrate_audio: bool,
 }
 
 impl VisualizationSelection {
     pub(super) fn any(self) -> bool {
-        self.barcodes.enabled_modes().next().is_some() || self.filmstrip || self.waveform || self.bitrate
+        self.barcodes.enabled_modes().next().is_some()
+            || self.filmstrip
+            || self.waveform
+            || self.bitrate_video
+            || self.bitrate_audio
+    }
+
+    fn bitrate_streams(self, [video, audio]: [Option<usize>; 2]) -> impl Iterator<Item = usize> {
+        [video.filter(|_| self.bitrate_video), audio.filter(|_| self.bitrate_audio && !self.waveform)]
+            .into_iter()
+            .flatten()
+    }
+
+    fn needs_bitrate_scan(self) -> bool {
+        self.bitrate_video || (self.bitrate_audio && !self.waveform)
     }
 }
 
@@ -1429,6 +1444,7 @@ impl PlayerView {
                 }
                 PlayerEvent::Warning(w) => self.osd(w, cx),
                 PlayerEvent::TracksChanged => self.ensure_subtitle(),
+                PlayerEvent::SubtitlesChanged => {}
                 PlayerEvent::ScreenshotSaved(p) => self.osd(format!("Screenshot saved: {}", p.display()), cx),
             }
         }
@@ -1764,7 +1780,7 @@ impl PlayerView {
             self.playlist_previews.refresh_pack_rows(&key.path, rows, regenerated);
             self.finish_import_pack_targets(&key, duration);
             if regenerated {
-                self.collection_panel.invalidate_media_previews();
+                self.collection_panel.refresh_media_previews(&key.path);
                 self.cache_badges.invalidate_media(&key.path);
                 changed = true;
             }
@@ -2272,9 +2288,15 @@ impl PlayerView {
         }
         waveform_changed |=
             self.thumbnails.waveform.update(&self.player, &self.settings, fullscreen, &mut self.background_tasks);
-        while let Some(path) = self.thumbnails.waveform.take_generated_path() {
-            self.cache_badges.invalidate_media(&path);
-            self.collection_panel.invalidate_media_previews();
+        while let Some((path, stream, generated)) = self.thumbnails.waveform.take_completed() {
+            if let Some(stream) = stream {
+                self.thumbnails.bitrate.cache_updated(&path, stream);
+                self.playlist_bitrate.cache_updated(&path, stream);
+            }
+            if generated {
+                self.cache_badges.invalidate_media(&path);
+                self.collection_panel.refresh_media_previews(&path);
+            }
             waveform_changed = true;
         }
         if self.thumbnails.waveform.take_maintenance() {
@@ -2320,7 +2342,7 @@ impl PlayerView {
                     .collect();
                 self.playlist_previews.refresh_pack_rows(&path, rows, true);
                 self.cache_badges.invalidate_media(&path);
-                self.collection_panel.invalidate_media_previews();
+                self.collection_panel.refresh_media_previews(&path);
             }
             let st = self.player.state();
             if let Some(index) = self.playlist.current
@@ -2520,7 +2542,7 @@ impl PlayerView {
         if selection.waveform {
             self.generate_playlist_waveforms(Some(ids), !force, cx);
         }
-        if selection.bitrate {
+        if selection.needs_bitrate_scan() {
             let playing = self.playback_visualization_source();
             let jobs = self
                 .playlist
@@ -2537,7 +2559,7 @@ impl PlayerView {
                     Some((path.clone(), streams))
                 })
                 .collect();
-            self.enqueue_manual_bitrate_jobs(jobs, force, cx);
+            self.enqueue_manual_bitrate_jobs(jobs, selection, force, cx);
         }
     }
 
@@ -2557,7 +2579,7 @@ impl PlayerView {
             self.generate_playlist_visualizations(&ids, selection, force, cx);
             return;
         }
-        if selection.bitrate
+        if selection.needs_bitrate_scan()
             && let Some(snapshot) = self.playlist_library.playlist_browse_snapshot(id)
         {
             let jobs = snapshot
@@ -2568,7 +2590,7 @@ impl PlayerView {
                     Some((path.clone(), None))
                 })
                 .collect();
-            self.enqueue_manual_bitrate_jobs(jobs, force, cx);
+            self.enqueue_manual_bitrate_jobs(jobs, selection, force, cx);
         }
         if selection.barcodes.enabled_modes().next().is_some() {
             self.generate_inactive_source_barcode_rules(collection, id, selection.barcodes, force, cx);
@@ -2584,6 +2606,7 @@ impl PlayerView {
     fn enqueue_manual_bitrate_jobs(
         &mut self,
         mut jobs: Vec<(PathBuf, Option<[Option<usize>; 2]>)>,
+        selection: VisualizationSelection,
         force: bool,
         cx: &mut Context<Self>,
     ) {
@@ -2614,7 +2637,7 @@ impl PlayerView {
                         if this.settings.thumbnail_cache_dir() != directory || this.generation_request_epoch != epoch {
                             return false;
                         }
-                        for stream in streams.into_iter().flatten() {
+                        for stream in selection.bitrate_streams(streams) {
                             this.bitrate_generation.enqueue(
                                 super::bitrate_generation::Request {
                                     path: path.clone(),
@@ -6806,10 +6829,17 @@ impl PlayerView {
     }
 
     pub(super) fn visualization_options(&self) -> VisualizationSelection {
-        let mut options =
-            VisualizationSelection { filmstrip: true, waveform: true, bitrate: true, ..Default::default() };
+        let mut options = VisualizationSelection {
+            filmstrip: true,
+            waveform: true,
+            bitrate_video: true,
+            bitrate_audio: true,
+            ..Default::default()
+        };
         let barcodes = match &self.visualization_target {
             Some(VisualizationTarget::Playback(source)) => {
+                options.bitrate_video = source.video.is_some();
+                options.bitrate_audio = source.audio.is_some();
                 options.filmstrip = source.video.is_some() && self.settings.timeline_thumbnails;
                 options.waveform =
                     self.player.with_state(|state| self.thumbnails.waveform.can_regenerate(state, &self.settings));
@@ -6846,9 +6876,9 @@ impl PlayerView {
                         cx,
                     );
                 }
-                if selection.bitrate {
+                if selection.needs_bitrate_scan() {
                     let streams = source.streams();
-                    self.enqueue_manual_bitrate_jobs(vec![(source.path, Some(streams))], force, cx);
+                    self.enqueue_manual_bitrate_jobs(vec![(source.path, Some(streams))], selection, force, cx);
                 }
             }
             Some(VisualizationTarget::PlaylistItems { owner, playlist, ids })
@@ -7393,8 +7423,19 @@ impl PlayerView {
         if !result.source_validated || !result.duration.is_finite() || result.duration <= 0.0 {
             return;
         }
+        for stream in rules.bitrate_streams(result.video_stream, result.audio_stream) {
+            self.bitrate_generation.enqueue(
+                super::bitrate_generation::Request {
+                    path: path.clone(),
+                    stream,
+                    directory: self.settings.thumbnail_cache_dir(),
+                },
+                false,
+                &mut self.background_tasks,
+            );
+        }
         if let Some(stream) = result.audio_stream
-            && if result.video_stream.is_some() { rules.waveform_video } else { rules.waveform_audio }
+            && rules.waveform_for(result.video_stream.is_some())
         {
             self.thumbnails.waveform.enqueue(path.clone(), Some(stream), &self.settings, false);
             self.thumbnails.waveform.protect_import_generation(path);
@@ -7685,12 +7726,25 @@ impl PlayerView {
                             if let Some(rules) = rules.filter(|_| imported_ids.contains(&original_id))
                                 && r.source_validated
                                 && let MediaSource::File(path) = &it.source
-                                && let Some(stream) = it.audio_stream
                                 && it.duration.is_some_and(|d| d.is_finite() && d > 0.0)
-                                && (if it.video_stream.is_some() { rules.waveform_video } else { rules.waveform_audio })
                             {
-                                v.thumbnails.waveform.enqueue(path.clone(), Some(stream), &v.settings, false);
-                                v.thumbnails.waveform.protect_import_generation(path);
+                                for stream in rules.bitrate_streams(it.video_stream, it.audio_stream) {
+                                    v.bitrate_generation.enqueue(
+                                        super::bitrate_generation::Request {
+                                            path: path.clone(),
+                                            stream,
+                                            directory: directory.clone(),
+                                        },
+                                        false,
+                                        &mut v.background_tasks,
+                                    );
+                                }
+                                if let Some(stream) = it.audio_stream
+                                    && rules.waveform_for(it.video_stream.is_some())
+                                {
+                                    v.thumbnails.waveform.enqueue(path.clone(), Some(stream), &v.settings, false);
+                                    v.thumbnails.waveform.protect_import_generation(path);
+                                }
                             }
                             if let Some(rules) = rules.filter(|_| imported_ids.contains(&original_id))
                                 && r.source_validated

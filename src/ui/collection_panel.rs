@@ -4,6 +4,7 @@ use super::collection_browse::{RowKey, first_cached_thumbnail, media_cached_thum
 use super::player::{Drag, PlayerView};
 use super::thumbnails::Preview;
 use super::widgets::{format_time, icon, scrollbar, tooltip};
+use crate::engine::MediaSource;
 use crate::engine::thumbnails::{Thumbnail, ThumbnailPolicy};
 use crate::fuzzy::{SearchField, SearchQuery};
 use crate::icons::Icon;
@@ -17,7 +18,7 @@ use gpui::{
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -162,6 +163,7 @@ fn scrub_index(fraction: f32, count: usize) -> Option<usize> {
 struct CachedArtwork {
     key: ArtworkKey,
     preview: Option<Preview>,
+    stale: bool,
 }
 
 #[derive(Default)]
@@ -266,6 +268,24 @@ impl CollectionPanel {
         self.artwork.clear();
         self.browse.clear_cache();
         self.invalidate_scrub_image();
+    }
+
+    pub(super) fn refresh_media_previews(&mut self, path: &Path) {
+        let matches = |row: &RowKey| matches!(&row.source, MediaSource::File(file) if file == path);
+        for entry in self.artwork.entries.values_mut() {
+            if let ArtworkKey::Automatic { rows, .. } = &entry.key
+                && rows.iter().any(matches)
+            {
+                entry.stale = true;
+            }
+        }
+        if self.artwork.pending.is_some() {
+            self.artwork.generation = self.artwork.generation.wrapping_add(1);
+        }
+        self.browse.refresh_media_previews(path);
+        if self.scrub.target.as_ref().is_some_and(|target| matches(&target.row)) {
+            self.invalidate_scrub_image();
+        }
     }
 
     pub(super) fn clear_order_drag(&mut self) {
@@ -1229,8 +1249,11 @@ impl PlayerView {
         if artwork.pending.is_some() {
             return;
         }
-        let requests: Vec<_> =
-            keys.into_iter().filter(|(id, _)| !artwork.entries.contains_key(id)).take(ARTWORK_BATCH).collect();
+        let requests: Vec<_> = keys
+            .into_iter()
+            .filter(|(id, _)| artwork.entries.get(id).is_none_or(|entry| entry.stale))
+            .take(ARTWORK_BATCH)
+            .collect();
         if requests.is_empty() {
             return;
         }
@@ -1261,7 +1284,10 @@ impl PlayerView {
                     for (id, key, thumbnail) in results {
                         artwork.evict(id);
                         artwork.order.push_back(id);
-                        artwork.entries.insert(id, CachedArtwork { key, preview: thumbnail.map(Preview::from_bgra) });
+                        artwork.entries.insert(
+                            id,
+                            CachedArtwork { key, preview: thumbnail.map(Preview::from_bgra), stale: false },
+                        );
                     }
                     artwork.trim();
                 }
@@ -2018,11 +2044,15 @@ mod tests {
         let visible = PlaylistId::new();
         cache.visible.insert(visible);
         cache.order.push_back(visible);
-        cache.entries.insert(visible, CachedArtwork { key: ArtworkKey::Custom(art.clone()), preview: None });
+        cache
+            .entries
+            .insert(visible, CachedArtwork { key: ArtworkKey::Custom(art.clone()), preview: None, stale: false });
         for _ in 0..ARTWORK_CACHE_LIMIT {
             let id = PlaylistId::new();
             cache.order.push_back(id);
-            cache.entries.insert(id, CachedArtwork { key: ArtworkKey::Custom(art.clone()), preview: None });
+            cache
+                .entries
+                .insert(id, CachedArtwork { key: ArtworkKey::Custom(art.clone()), preview: None, stale: false });
         }
         cache.trim();
         assert_eq!(cache.entries.len(), ARTWORK_CACHE_LIMIT);

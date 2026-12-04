@@ -425,7 +425,24 @@ pub struct ImportRules {
     pub filmstrip: bool,
     pub waveform_audio: bool,
     pub waveform_video: bool,
+    pub bitrate_video: bool,
+    pub bitrate_audio: bool,
     pub barcodes: BarcodeImportRules,
+}
+
+impl ImportRules {
+    pub fn waveform_for(self, has_video: bool) -> bool {
+        if has_video { self.waveform_video } else { self.waveform_audio }
+    }
+
+    pub fn bitrate_streams(self, video: Option<usize>, audio: Option<usize>) -> impl Iterator<Item = usize> {
+        [
+            video.filter(|_| self.bitrate_video),
+            audio.filter(|_| self.bitrate_audio && !self.waveform_for(video.is_some())),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -714,6 +731,8 @@ pub struct Settings {
     pub timeline_waveform: bool,
     pub waveform_auto_audio: bool,
     pub waveform_auto_video: bool,
+    pub bitrate_import_video: bool,
+    pub bitrate_import_audio: bool,
     pub waveform_playback_audio: Option<bool>,
     pub waveform_playback_video: Option<bool>,
     pub filmstrip_auto_video: bool,
@@ -870,6 +889,8 @@ impl Default for Settings {
             filmstrip_auto_video: false,
             filmstrip_auto_playback: false,
             playlist_thumbnail_auto_video: true,
+            bitrate_import_video: false,
+            bitrate_import_audio: false,
             barcode_import_rules: BarcodeImportRules::default(),
             source_barcode_profiles: SourceBarcodeProfiles::default(),
             timeline_hover_playhead: true,
@@ -972,6 +993,8 @@ impl Settings {
             filmstrip: self.filmstrip_auto_video,
             waveform_audio: self.waveform_auto_audio,
             waveform_video: self.waveform_auto_video,
+            bitrate_video: self.bitrate_import_video,
+            bitrate_audio: self.bitrate_import_audio,
             barcodes: self.barcode_import_rules,
         }
     }

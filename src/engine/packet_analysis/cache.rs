@@ -238,6 +238,31 @@ fn save(
     result
 }
 
+pub(in crate::engine) struct BitrateCacheWrite {
+    recipe: Recipe,
+    stamp: Stamp,
+    file: PathBuf,
+}
+
+impl BitrateCacheWrite {
+    pub(in crate::engine) fn prepare(path: &Path, stream: usize, directory: &Path) -> anyhow::Result<Self> {
+        let path = path.canonicalize()?;
+        let stamp = Stamp::read(&path)?;
+        let recipe = Recipe::new(path, stream, Some(super::DEFAULT_BIN_MS));
+        let file = recipe.file(directory)?;
+        Ok(Self { recipe, stamp, file })
+    }
+
+    pub(in crate::engine) fn publish(self, report: BitrateReport, checkpoint: impl Fn() -> bool) -> anyhow::Result<()> {
+        let entry = Entry { recipe: self.recipe, stamp: self.stamp, report };
+        save(&self.file, &entry, || {
+            anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+            anyhow::ensure!(Stamp::read(&entry.recipe.path)? == entry.stamp, "source changed during packet analysis");
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn load_or_scan(
     path: &Path,
     stream: usize,
@@ -338,6 +363,50 @@ mod tests {
         bytes.extend(payload.to_le_bytes());
         bytes.resize(44 + payload as usize, 0);
         fs::write(path, bytes)
+    }
+
+    #[test]
+    fn waveform_writes_the_same_bitrate_report_as_a_packet_scan() -> anyhow::Result<()> {
+        use crate::engine::{EngineConfig, waveform};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!("mavplayer-waveform-bitrate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| -> anyhow::Result<()> {
+            let source = root.join("source.wav");
+            write_wav(&source, 16_000)?;
+            let width = super::super::DEFAULT_BIN_MS;
+            let expected = serde_json::to_value(scan_bitrate(&source, 0, width, || true)?)?;
+            let generate = |progress: &waveform::Progress| {
+                waveform::load_or_generate(
+                    &source,
+                    &EngineConfig::default(),
+                    0,
+                    &root,
+                    false,
+                    &AtomicBool::new(false),
+                    progress,
+                    &|| true,
+                )
+            };
+            let report = || -> anyhow::Result<serde_json::Value> {
+                Ok(serde_json::to_value(load_cached(&source, 0, width, &root)?.context("missing bitrate report")?)?)
+            };
+            let progress = waveform::Progress::default();
+            let peaks = generate(&progress)?;
+            assert!(progress.generating.load(Ordering::Relaxed));
+            assert_eq!(report()?, expected);
+            fs::remove_dir_all(root.join(DIRECTORY))?;
+            let progress = waveform::Progress::default();
+            assert_eq!(generate(&progress)?, peaks);
+            assert!(!progress.generating.load(Ordering::Relaxed));
+            assert_eq!(report()?, expected);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root);
+        result?;
+        cleanup?;
+        Ok(())
     }
 
     #[test]

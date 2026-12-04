@@ -466,6 +466,8 @@ pub enum PlayerEvent {
     Warning(String),
     /// A track changed (e.g. after a switch).
     TracksChanged,
+    /// A cue arrived or ended while playback was paused.
+    SubtitlesChanged,
     ScreenshotSaved(PathBuf),
 }
 

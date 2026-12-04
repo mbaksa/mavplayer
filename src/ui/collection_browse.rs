@@ -28,7 +28,7 @@ use gpui::{
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -281,6 +281,26 @@ impl BrowsePanel {
         self.retired.extend(self.cache.drain().filter_map(|(_, row)| row.preview.map(|p| p.image.id)));
         self.order.clear();
         self.visible.clear();
+        self.pack = None;
+        self.pack_attempted = false;
+    }
+
+    pub fn refresh_media_previews(&mut self, path: &Path) {
+        let rows: Vec<_> = self
+            .cache
+            .iter()
+            .filter_map(|(&id, row)| matches!(&row.key.source, MediaSource::File(file) if file == path).then_some(id))
+            .collect();
+        if rows.is_empty() && self.pending.is_none() {
+            return;
+        }
+        for id in rows {
+            self.evict(id);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(cancel) = &self.pending {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.pack = None;
         self.pack_attempted = false;
     }

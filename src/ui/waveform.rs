@@ -154,7 +154,7 @@ pub(super) struct Waveform {
     display_image: Rc<RefCell<DisplayImage>>,
     attempted: bool,
     maintenance: bool,
-    generated_paths: std::collections::VecDeque<PathBuf>,
+    completed: std::collections::VecDeque<(PathBuf, Option<usize>, bool)>,
     manual_done: usize,
     queue_total: Arc<AtomicUsize>,
     directory: Option<PathBuf>,
@@ -402,8 +402,8 @@ impl Waveform {
         self.queue_total.store(0, Ordering::Relaxed);
         self.attempted = true;
     }
-    pub(super) fn take_generated_path(&mut self) -> Option<PathBuf> {
-        self.generated_paths.pop_front()
+    pub(super) fn take_completed(&mut self) -> Option<(PathBuf, Option<usize>, bool)> {
+        self.completed.pop_front()
     }
     pub(super) fn take_maintenance(&mut self) -> bool {
         std::mem::take(&mut self.maintenance)
@@ -551,9 +551,11 @@ impl Waveform {
                     if !worker.stop.load(Ordering::Relaxed) {
                         match result {
                             Ok((request, peaks)) => {
-                                if worker.progress.generating.load(Ordering::Relaxed) {
-                                    self.generated_paths.push_back(request.path.clone());
-                                }
+                                self.completed.push_back((
+                                    request.path.clone(),
+                                    request.stream,
+                                    worker.progress.generating.load(Ordering::Relaxed),
+                                ));
                                 if self.request.as_ref() == Some(&request) {
                                     self.peaks = Some(Arc::new(peaks));
                                     self.display_image.borrow_mut().invalidate();

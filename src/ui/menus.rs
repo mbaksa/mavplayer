@@ -118,7 +118,6 @@ impl PlayerView {
             v.extend([
                 act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),
                 act("Media Information", ShowMediaInfo).icon(Icon::Info).enabled(playing),
-                act("Bitrate Analysis…", ShowBitrateAnalysis).enabled(playing),
             ]);
             return v;
         }
@@ -136,7 +135,6 @@ impl PlayerView {
             M::Separator,
             act("Fullscreen", ToggleFullscreen).icon(Icon::Fullscreen),
             act("Media Information", ShowMediaInfo).icon(Icon::Info).enabled(playing),
-            act("Bitrate Analysis…", ShowBitrateAnalysis).enabled(playing),
             act("Preferences…", ShowPreferences).icon(Icon::Settings),
         ]);
         if let Some(d) = disc {

@@ -3160,8 +3160,13 @@ impl PlayerView {
         );
         for (index, (label, enabled, available)) in [
             ("Filmstrip thumbnails", selection.filmstrip, options.filmstrip),
-            ("Audio waveforms", selection.waveform, options.waveform),
-            ("Stream bitrate", selection.bitrate, options.bitrate),
+            ("Audio waveform and bitrate", selection.waveform, options.waveform),
+            ("Video bitrate", selection.bitrate_video, options.bitrate_video),
+            (
+                "Audio bitrate",
+                selection.bitrate_audio || selection.waveform,
+                options.bitrate_audio && !selection.waveform,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -3184,7 +3189,8 @@ impl PlayerView {
                             let enabled = match index {
                                 0 => &mut selection.filmstrip,
                                 1 => &mut selection.waveform,
-                                _ => &mut selection.bitrate,
+                                2 => &mut selection.bitrate_video,
+                                _ => &mut selection.bitrate_audio,
                             };
                             *enabled = !*enabled;
                             cx.notify();
@@ -4100,6 +4106,9 @@ impl PlayerView {
                         .child(self.section("Audio waveforms"))
                         .child(rule!(waveform_audio, "Audio files", parent.waveform_audio))
                         .child(rule!(waveform_video, "Video files", parent.waveform_video))
+                        .child(self.section("Bitrate analysis"))
+                        .child(rule!(bitrate_video, "Video bitrate", parent.bitrate_video))
+                        .child(rule!(bitrate_audio, "Audio bitrate", parent.bitrate_audio))
                         .child(self.section("Source-resolution barcodes"))
                         .child(rule!(average_color, "Average color", parent.barcodes.average_color))
                         .child(rule!(compressed_frames, "Compressed frames", parent.barcodes.compressed_frames))
@@ -4195,6 +4204,9 @@ impl PlayerView {
                         .child(self.section("Audio waveforms"))
                         .child(rule!(waveform_audio, "Audio files", parent.waveform_audio))
                         .child(rule!(waveform_video, "Video files", parent.waveform_video))
+                        .child(self.section("Bitrate analysis"))
+                        .child(rule!(bitrate_video, "Video bitrate", parent.bitrate_video))
+                        .child(rule!(bitrate_audio, "Audio bitrate", parent.bitrate_audio))
                         .child(self.section("Source-resolution barcodes"))
                         .child(rule!(average_color, "Average color", parent.barcodes.average_color))
                         .child(rule!(compressed_frames, "Compressed frames", parent.barcodes.compressed_frames))
@@ -5502,6 +5514,17 @@ impl PlayerView {
                         "waveform-auto-video", "Video files", "Analyze the soundtrack of videos added to the playlist.",
                         rules.waveform_video, true, false,
                         |t, _| t.settings.set_waveform_on_import(true, !t.settings.waveform_auto_video), cx,
+                    ))
+                    .child(self.section("Bitrate analysis"))
+                    .child(self.option_toggle(
+                        "bitrate-import-video", "Video bitrate", "Analyze the video stream of imported files.",
+                        rules.bitrate_video, true, false,
+                        |t, _| t.settings.bitrate_import_video = !t.settings.bitrate_import_video, cx,
+                    ))
+                    .child(self.option_toggle(
+                        "bitrate-import-audio", "Audio bitrate", "Analyze the audio stream of imported files even when waveform generation is off.",
+                        rules.bitrate_audio, true, false,
+                        |t, _| t.settings.bitrate_import_audio = !t.settings.bitrate_import_audio, cx,
                     ))
                     .child(self.section("Source-resolution barcodes"))
                     .child(div().text_size(px(12.)).text_color(self.theme.text_dim)
