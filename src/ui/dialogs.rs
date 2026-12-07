@@ -3628,6 +3628,8 @@ impl PlayerView {
             }
             Dialog::OpenDisc => self.disc_dialog(cx),
             Dialog::About => {
+                let built = mavplayer_build_time::build_time!();
+                let built = local_timestamp(built, true).unwrap_or_else(|| utc_timestamp(built, true));
                 let body = div()
                     .p_6()
                     .flex()
@@ -3637,7 +3639,11 @@ impl PlayerView {
                     .text_center()
                     .child(img(ImageSource::Resource(Resource::Embedded("app-icon.svg".into()))).size(px(80.)))
                     .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::SEMIBOLD).child("MavPlayer"))
-                    .child(div().text_color(t.text_dim).child(format!("Version {}", env!("CARGO_PKG_VERSION"))))
+                    .child(
+                        div()
+                            .text_color(t.text_dim)
+                            .child(format!("Version {} · Built {built}", env!("CARGO_PKG_VERSION"))),
+                    )
                     .child(
                         div().mt_2().text_size(px(13.)).child("A fast, native media player for video, music and DVDs."),
                     )
@@ -6549,11 +6555,16 @@ fn trash_deleted_at(seconds: u64) -> String {
     if seconds >= 253_402_300_800 {
         return "Unknown date".into();
     }
-    local_trash_timestamp(seconds).unwrap_or_else(|| trash_deleted_at_utc(seconds))
+    local_timestamp(seconds, false).unwrap_or_else(|| utc_timestamp(seconds, false))
 }
 
 #[cfg(unix)]
-fn local_trash_timestamp(seconds: u64) -> Option<String> {
+fn local_timestamp(seconds: u64, require_seconds: bool) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if require_seconds && let Some(timestamp) = macos_build_timestamp(seconds) {
+        return Some(timestamp);
+    }
+
     let timestamp = libc::time_t::try_from(seconds).ok()?;
     // Use a private locale rather than changing the process-wide C locale.
     unsafe {
@@ -6565,25 +6576,69 @@ fn local_trash_timestamp(seconds: u64) -> Option<String> {
         if locale.is_null() {
             return None;
         }
-        let mut buffer = [0u8; 256];
-        let len = libc::strftime_l(buffer.as_mut_ptr().cast(), buffer.len(), c"%x %X".as_ptr(), &local, locale);
+        let render = |format: &std::ffi::CStr, time: &libc::tm| {
+            let mut buffer = [0u8; 256];
+            let len = libc::strftime_l(buffer.as_mut_ptr().cast(), buffer.len(), format.as_ptr(), time, locale);
+            if len == 0 { None } else { String::from_utf8(buffer[..len].to_vec()).ok() }
+        };
+        let mut result = render(c"%x %X", &local);
+        if require_seconds {
+            // Some locales use a short time format for %X. Keep the date
+            // localized and use a time pattern with seconds in that case.
+            let mut probe = local;
+            probe.tm_sec = (probe.tm_sec + 1) % 60;
+            if result == render(c"%x %X", &probe) {
+                result = render(c"%x %T", &local);
+            }
+        }
         libc::freelocale(locale);
-        if len == 0 {
+        result
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_build_timestamp(seconds: u64) -> Option<String> {
+    use core_foundation::{base::TCFType, string::CFString};
+    use core_foundation_sys::{
+        base::CFRelease,
+        date::kCFAbsoluteTimeIntervalSince1970,
+        date_formatter::{
+            CFDateFormatterCreate, CFDateFormatterCreateStringWithAbsoluteTime, kCFDateFormatterMediumStyle,
+            kCFDateFormatterShortStyle,
+        },
+        locale::CFLocaleCopyCurrent,
+    };
+    use std::ptr::null;
+
+    unsafe {
+        let locale = CFLocaleCopyCurrent();
+        if locale.is_null() {
             return None;
         }
-        String::from_utf8(buffer[..len].to_vec()).ok()
+        let formatter = CFDateFormatterCreate(null(), locale, kCFDateFormatterShortStyle, kCFDateFormatterMediumStyle);
+        CFRelease(locale.cast());
+        if formatter.is_null() {
+            return None;
+        }
+        let date = CFDateFormatterCreateStringWithAbsoluteTime(
+            null(),
+            formatter,
+            seconds as f64 - kCFAbsoluteTimeIntervalSince1970,
+        );
+        CFRelease(formatter.cast());
+        (!date.is_null()).then(|| CFString::wrap_under_create_rule(date).to_string())
     }
 }
 
 #[cfg(windows)]
-fn local_trash_timestamp(seconds: u64) -> Option<String> {
+fn local_timestamp(seconds: u64, require_seconds: bool) -> Option<String> {
     #[repr(C)]
     struct FileTime {
         low: u32,
         high: u32,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Clone, Copy, Default)]
     struct SystemTime {
         year: u16,
         month: u16,
@@ -6635,7 +6690,17 @@ fn local_trash_timestamp(seconds: u64) -> Option<String> {
             return None;
         }
         let d = GetDateFormatEx(null, 1, &local, null, date.as_mut_ptr(), date.len() as i32, null);
-        let t = GetTimeFormatEx(null, 0, &local, null, time.as_mut_ptr(), time.len() as i32);
+        let mut t = GetTimeFormatEx(null, 0, &local, null, time.as_mut_ptr(), time.len() as i32);
+        if require_seconds {
+            let mut probe = local;
+            probe.second = (probe.second + 1) % 60;
+            let mut alternate = [0u16; 128];
+            let alternate_len = GetTimeFormatEx(null, 0, &probe, null, alternate.as_mut_ptr(), alternate.len() as i32);
+            if t == alternate_len && t > 1 && time[..t as usize] == alternate[..t as usize] {
+                let format = [b'H', b'H', b':', b'm', b'm', b':', b's', b's', 0].map(u16::from);
+                t = GetTimeFormatEx(null, 0, &local, format.as_ptr(), time.as_mut_ptr(), time.len() as i32);
+            }
+        }
         if d <= 1 || t <= 1 {
             return None;
         }
@@ -6648,12 +6713,12 @@ fn local_trash_timestamp(seconds: u64) -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn local_trash_timestamp(_seconds: u64) -> Option<String> {
+fn local_timestamp(_seconds: u64, _require_seconds: bool) -> Option<String> {
     None
 }
 
 // Keep an explicitly labelled UTC fallback when native formatting fails.
-fn trash_deleted_at_utc(seconds: u64) -> String {
+fn utc_timestamp(seconds: u64, require_seconds: bool) -> String {
     // Limit to four-digit Gregorian years, including corrupted/out-of-range timestamps.
     if seconds >= 253_402_300_800 {
         return "Unknown date".into();
@@ -6669,14 +6734,19 @@ fn trash_deleted_at_utc(seconds: u64) -> String {
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
     let hour = seconds / 3_600 % 24;
     let minute = seconds / 60 % 60;
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    if require_seconds {
+        let second = seconds % 60;
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    }
 }
 
 #[cfg(test)]
 mod trash_display_tests {
     use super::{
-        SearchQuery, TrashSelection, trash_deleted_at, trash_deleted_at_utc, trash_entry_matches,
-        trash_playlist_groups, trash_visible_selection,
+        SearchQuery, TrashSelection, trash_deleted_at, trash_entry_matches, trash_playlist_groups,
+        trash_visible_selection, utc_timestamp,
     };
     use crate::engine::MediaSource;
     use crate::playlist::collections::trash::{TrashContent, TrashRecord};
@@ -6773,10 +6843,10 @@ mod trash_display_tests {
 
     #[test]
     fn trash_deletion_timestamp_utc_fallback() {
-        assert_eq!(trash_deleted_at_utc(0), "1970-01-01 00:00 UTC");
-        assert_eq!(trash_deleted_at_utc(951_782_400), "2000-02-29 00:00 UTC");
-        assert_eq!(trash_deleted_at_utc(1_704_067_199), "2023-12-31 23:59 UTC");
-        assert_eq!(trash_deleted_at_utc(253_402_300_799), "9999-12-31 23:59 UTC");
+        assert_eq!(utc_timestamp(0, false), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_timestamp(951_782_400, false), "2000-02-29 00:00 UTC");
+        assert_eq!(utc_timestamp(1_704_067_199, false), "2023-12-31 23:59 UTC");
+        assert_eq!(utc_timestamp(253_402_300_799, false), "9999-12-31 23:59 UTC");
         assert_eq!(trash_deleted_at(u64::MAX), "Unknown date");
     }
 
@@ -6785,7 +6855,7 @@ mod trash_display_tests {
         let displayed = trash_deleted_at(1_704_067_199);
         assert!(!displayed.is_empty());
         assert_ne!(displayed, "Unknown date");
-        if let Some(local) = super::local_trash_timestamp(1_704_067_199) {
+        if let Some(local) = super::local_timestamp(1_704_067_199, false) {
             assert_eq!(displayed, local);
         }
     }

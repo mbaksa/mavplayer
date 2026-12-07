@@ -3402,6 +3402,8 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
+ "core-foundation 0.10.0",
+ "core-foundation-sys",
  "cosmic-text",
  "cpal",
  "crossbeam-channel",
@@ -3415,6 +3417,7 @@ dependencies = [
  "ksni",
  "libc",
  "log",
+ "mavplayer-build-time",
  "memmap2",
  "parking_lot",
  "pipewire",
@@ -3431,7 +3434,12 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "winresource",
+ "zbus",
 ]
+
+[[package]]
+name = "mavplayer-build-time"
+version = "0.1.0"
 
 [[package]]
 name = "maybe-rayon"

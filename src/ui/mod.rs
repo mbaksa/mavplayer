@@ -13,6 +13,7 @@ mod cache_badges;
 mod collection_browse;
 mod collection_panel;
 pub mod dialogs;
+mod display_idle;
 pub mod keymap;
 pub mod media_keys;
 pub mod menu;

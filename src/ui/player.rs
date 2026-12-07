@@ -631,6 +631,7 @@ impl Drop for SourceBarcodeImportQueue {
 
 pub struct PlayerView {
     pub player: Player,
+    display_idle: super::display_idle::DisplayIdle,
     pub settings: Settings,
     pub resume: ResumeStore,
     pub playlist: Playlist,
@@ -1295,6 +1296,7 @@ impl PlayerView {
             pending_fit: None,
             load_counter: 0,
             last_status: Status::Idle,
+            display_idle: Default::default(),
             was_fullscreen: false,
             inputs: HashMap::new(),
             audio_devices: Vec::new(),
@@ -1694,6 +1696,16 @@ impl PlayerView {
         self.resume_deferred_bitrate_panel(cx);
         changed |= self.update_playlist_bitrate(window, cx);
         let current = self.player.state();
+        let watching_video = !self.video_hidden
+            && !self.player.paused()
+            && current.status == Status::Playing
+            && current.video.is_some()
+            && current.media.as_ref().is_some_and(|media| {
+                media
+                    .tracks_of(TrackKind::Video)
+                    .any(|track| Some(track.id) == current.selected.video && !track.is_cover_art)
+            });
+        self.display_idle.update(watching_video, cx.background_executor());
         let playlist_shown = self.playlist_shown();
         changed |= self.cache_badges.update(
             playlist_shown,
@@ -6441,6 +6453,7 @@ impl PlayerView {
     }
 
     pub fn close_state(&mut self) {
+        self.display_idle.release();
         self.save_generation_checkpoint();
         self.save_state();
         if let Err(err) = self.playlist_library.finish_temporary() {
@@ -9070,6 +9083,7 @@ impl PlayerView {
         }
         window.set_window_visible(false);
         self.hidden_to_tray = true;
+        self.display_idle.release();
         // Nothing will be drawn: don't convert pictures meanwhile.
         self.video_hidden = true;
         self.player.set_video_hidden(true);
