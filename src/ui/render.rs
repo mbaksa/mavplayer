@@ -15,6 +15,7 @@ use super::picture::{Chrome, picture_rect};
 use super::player::{Aspect, Drag, PlayerView, SliderFn};
 use super::theme::{Theme, overlay_theme};
 use super::widgets::{format_speed, format_time, frac_to_speed, icon, speed_to_frac, tooltip};
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::{MediaSource, Status, SubContent, TrackKind};
 use crate::icons::Icon;
 use crate::settings::{
@@ -553,8 +554,8 @@ impl PlayerView {
                 self.player
                     .with_state(|s| s.media.as_ref().map(|m| m.title.clone().unwrap_or_else(|| m.source_name.clone())))
             })
-            .map(|n| format!("{n} - MavPlayer"))
-            .unwrap_or_else(|| "MavPlayer".into())
+            .map(super::media_window_title)
+            .unwrap_or_else(|| APP_DISPLAY_NAME.into())
             .into();
         let btn = |id: &'static str, i: Icon, close: bool| {
             div()
@@ -589,7 +590,7 @@ impl PlayerView {
                 }
             })
             .on_mouse_down(MouseButton::Right, |ev, window, _| window.show_window_menu(ev.position))
-            .child(img(ImageSource::Resource(Resource::Embedded("app-icon.svg".into()))).size(px(18.)).flex_none())
+            .child(img(ImageSource::Resource(Resource::Embedded("app-icon-48.png".into()))).size(px(18.)).flex_none())
             .child(div().flex_1().truncate().text_size(px(13.)).text_color(t.text_dim).child(title))
             .when(controls.minimize, |d| {
                 d.child(
@@ -1354,9 +1355,13 @@ impl PlayerView {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(img(ImageSource::Resource(Resource::Embedded("app-icon.svg".into()))).size(px(84.)))
+            .child(img(ImageSource::Resource(Resource::Embedded("app-icon-256.png".into()))).size(px(84.)))
             .child(
-                div().text_size(px(26.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(ot.text).child("MavPlayer"),
+                div()
+                    .text_size(px(26.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ot.text)
+                    .child(APP_DISPLAY_NAME),
             )
             .child(
                 div().text_size(px(14.)).text_color(ot.text_dim).child("Drop files here, or choose something to play"),

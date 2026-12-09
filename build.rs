@@ -10,6 +10,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+#[path = "src/app_icon.rs"]
+#[allow(dead_code)]
+mod app_icon;
+
+#[cfg(windows)]
+#[path = "src/app_name.rs"]
+mod app_name;
+
 /// Freedesktop icon names used by the UI (`<name>-symbolic.svg` in Papirus).
 const ICONS: &[&str] = &[
     "media-playback-start",
@@ -138,22 +147,49 @@ fn embed_icons() {
 fn main() {
     embed_icons();
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=packaging/windows/mavplayer.ico");
 
     link_clang_runtime_on_macos();
     detect_dvdnav();
 
     #[cfg(windows)]
     {
+        println!("cargo:rerun-if-changed=src/app_icon.rs");
+        println!("cargo:rerun-if-changed=src/app_name.rs");
+        println!("cargo:rerun-if-changed=packaging/icons");
+        let icon = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("app-icon.ico");
+        fs::write(&icon, windows_icon()).expect("write generated Windows app icon");
         let mut res = winresource::WindowsResource::new();
-        res.set_icon("packaging/windows/mavplayer.ico");
-        res.set("ProductName", "MavPlayer");
-        res.set("FileDescription", "MavPlayer media player");
+        res.set_icon(&icon.to_string_lossy());
+        res.set("ProductName", app_name::APP_DISPLAY_NAME);
+        res.set("FileDescription", app_name::APP_DISPLAY_NAME);
         res.set("LegalCopyright", "MavPlayer contributors. GNU GPL v3 or later.");
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed Windows resources: {e}");
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_icon() -> Vec<u8> {
+    // ICO stores each PNG as-is. The single-byte dimension 0 represents 256 pixels.
+    let images = &app_icon::PNGS[..app_icon::PNGS.partition_point(|(size, _)| *size <= 256)];
+    let mut icon = vec![0, 0, 1, 0];
+    icon.extend_from_slice(&(images.len() as u16).to_le_bytes());
+    let mut offset = (6 + 16 * images.len()) as u32;
+    for &(size, png) in images {
+        let dimension = size as u8;
+        icon.extend_from_slice(&[dimension, dimension, 0, 0]);
+        icon.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        icon.extend_from_slice(&32u16.to_le_bytes()); // RGBA bit depth
+        let size_bytes = png.len() as u32;
+        icon.extend_from_slice(&size_bytes.to_le_bytes());
+        icon.extend_from_slice(&offset.to_le_bytes());
+        offset += size_bytes;
+    }
+    for &(_, png) in images {
+        icon.extend_from_slice(png);
+    }
+    icon
 }
 
 /// FFmpeg's VideoToolbox code uses `@available(...)`, which compiles to calls

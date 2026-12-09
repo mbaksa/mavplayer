@@ -1,0 +1,319 @@
+{
+  "schema_version": 6,
+  "benchmark": "source_barcode_generator",
+  "fixture_label": "separate",
+  "fixture_kind": "synthetic",
+  "source_bytes": 12546473,
+  "duration_seconds": 59.0,
+  "probed_duration_seconds": 59.0,
+  "duration_overridden": false,
+  "stream_overridden": false,
+  "stream_index": 0,
+  "profile": "separate",
+  "cache_path": "source_barcode",
+  "requested_samples": null,
+  "requested_target_times_seconds": null,
+  "thumbnail_dimensions": null,
+  "barcode_outputs": [
+    {
+      "mode": "BarcodeAverage",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        1
+      ]
+    },
+    {
+      "mode": "BarcodeCompressed",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        32
+      ]
+    },
+    {
+      "mode": "DominantColors",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        32
+      ]
+    },
+    {
+      "mode": "Luma",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        1
+      ]
+    },
+    {
+      "mode": "LumaRange",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        32
+      ]
+    },
+    {
+      "mode": "Saturation",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        1
+      ]
+    },
+    {
+      "mode": "VisualComplexity",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        1
+      ]
+    },
+    {
+      "mode": "FrameDifference",
+      "requested_samples": 240,
+      "dimensions": [
+        1920,
+        1
+      ]
+    }
+  ],
+  "cache_hit_policy": "cache_only",
+  "build_profile": "release",
+  "commit": "4d9163812bcfa875ab3000796bd619219e7cef05",
+  "working_tree_dirty": true,
+  "os": "linux",
+  "architecture": "x86_64",
+  "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+  "logical_cpus_available": 20,
+  "cpu_source": "os",
+  "gpu": null,
+  "ffmpeg_version": "9.0.2",
+  "codec": "mpeg4",
+  "source_resolution": "640x360",
+  "cache_storage": null,
+  "cache_location": "isolated_system_temp",
+  "os_page_cache": "uncontrolled",
+  "cpu_time_ms": 6583.394000000001,
+  "peak_rss_bytes": 120999936,
+  "gpu_memory_bytes": null,
+  "cpu_time_scope": "sum_of_measured_process_cpu_deltas_excludes_warmup",
+  "peak_rss_scope": "process_lifetime_high_water_at_end_of_runs_includes_warmup",
+  "peak_rss_before_runs_bytes": 120999936,
+  "warmup_count": 1,
+  "measured_runs": 3,
+  "cache_miss": {
+    "median_ms": 2210.0431710000003,
+    "p95_ms": null,
+    "min_ms": 2192.824852,
+    "max_ms": 2223.933272
+  },
+  "cache_hit": {
+    "median_ms": 0.75152,
+    "p95_ms": null,
+    "min_ms": 0.742698,
+    "max_ms": 0.770108
+  },
+  "failures": 0,
+  "cancellations": 0,
+  "runs": [
+    {
+      "iteration": 0,
+      "warmup": true,
+      "cache_state": "miss",
+      "elapsed_ms": 2220.5512679999997,
+      "cpu_time_ms": 2203.108,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": {
+        "targets": 1920,
+        "chapter_skips": 0,
+        "precise_targets": 1920,
+        "carry_on_targets": 1080,
+        "seek_calls": 840,
+        "seek_failures": 0,
+        "receive_calls": 20080,
+        "received_frames": 10040,
+        "rejected_frames": 8120,
+        "duplicate_frames": 0,
+        "conversion_failures": 0,
+        "published_frames": 1920,
+        "read_calls": 10040,
+        "send_calls": 10040,
+        "setup_ms": 1.467644,
+        "seek_ms": 2.4384720000000017,
+        "flush_ms": 0.5675210000000003,
+        "receive_ms": 1.3171350000000033,
+        "read_ms": 18.605358000000116,
+        "send_ms": 1138.1825650000055,
+        "convert_ms": 207.44202599999966,
+        "publish_ms": 844.056034000003,
+        "barcode_finalize_ms": 0.702899,
+        "barcode_write_ms": 1.2306320000000002
+      },
+      "cache_metrics": null
+    },
+    {
+      "iteration": 0,
+      "warmup": true,
+      "cache_state": "hit",
+      "elapsed_ms": 0.767194,
+      "cpu_time_ms": 0.7640000000001237,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": null,
+      "cache_metrics": null
+    },
+    {
+      "iteration": 0,
+      "warmup": false,
+      "cache_state": "miss",
+      "elapsed_ms": 2223.933272,
+      "cpu_time_ms": 2197.2059999999997,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": {
+        "targets": 1920,
+        "chapter_skips": 0,
+        "precise_targets": 1920,
+        "carry_on_targets": 1080,
+        "seek_calls": 840,
+        "seek_failures": 0,
+        "receive_calls": 20080,
+        "received_frames": 10040,
+        "rejected_frames": 8120,
+        "duplicate_frames": 0,
+        "conversion_failures": 0,
+        "published_frames": 1920,
+        "read_calls": 10040,
+        "send_calls": 10040,
+        "setup_ms": 1.4241389999999998,
+        "seek_ms": 2.522797999999998,
+        "flush_ms": 0.576764,
+        "receive_ms": 1.2781960000000094,
+        "read_ms": 18.954002000000035,
+        "send_ms": 1140.6591109999988,
+        "convert_ms": 202.87896300000014,
+        "publish_ms": 849.7314410000009,
+        "barcode_finalize_ms": 0.372991,
+        "barcode_write_ms": 1.2586560000000002
+      },
+      "cache_metrics": null
+    },
+    {
+      "iteration": 0,
+      "warmup": false,
+      "cache_state": "hit",
+      "elapsed_ms": 0.75152,
+      "cpu_time_ms": 0.7489999999997963,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": null,
+      "cache_metrics": null
+    },
+    {
+      "iteration": 1,
+      "warmup": false,
+      "cache_state": "miss",
+      "elapsed_ms": 2192.824852,
+      "cpu_time_ms": 2189.5020000000013,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": {
+        "targets": 1920,
+        "chapter_skips": 0,
+        "precise_targets": 1920,
+        "carry_on_targets": 1080,
+        "seek_calls": 840,
+        "seek_failures": 0,
+        "receive_calls": 20080,
+        "received_frames": 10040,
+        "rejected_frames": 8120,
+        "duplicate_frames": 0,
+        "conversion_failures": 0,
+        "published_frames": 1920,
+        "read_calls": 10040,
+        "send_calls": 10040,
+        "setup_ms": 1.4720119999999999,
+        "seek_ms": 2.403601999999999,
+        "flush_ms": 0.5423830000000003,
+        "receive_ms": 1.204623000000015,
+        "read_ms": 18.56118700000002,
+        "send_ms": 1121.0742829999956,
+        "convert_ms": 200.44436199999993,
+        "publish_ms": 841.0689029999994,
+        "barcode_finalize_ms": 0.318334,
+        "barcode_write_ms": 1.2537789999999998
+      },
+      "cache_metrics": null
+    },
+    {
+      "iteration": 1,
+      "warmup": false,
+      "cache_state": "hit",
+      "elapsed_ms": 0.742698,
+      "cpu_time_ms": 0.7429999999994834,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": null,
+      "cache_metrics": null
+    },
+    {
+      "iteration": 2,
+      "warmup": false,
+      "cache_state": "miss",
+      "elapsed_ms": 2210.0431710000003,
+      "cpu_time_ms": 2194.4270000000015,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": {
+        "targets": 1920,
+        "chapter_skips": 0,
+        "precise_targets": 1920,
+        "carry_on_targets": 1080,
+        "seek_calls": 840,
+        "seek_failures": 0,
+        "receive_calls": 20080,
+        "received_frames": 10040,
+        "rejected_frames": 8120,
+        "duplicate_frames": 0,
+        "conversion_failures": 0,
+        "published_frames": 1920,
+        "read_calls": 10040,
+        "send_calls": 10040,
+        "setup_ms": 1.440156,
+        "seek_ms": 2.396550999999997,
+        "flush_ms": 0.5744,
+        "receive_ms": 1.2633150000000173,
+        "read_ms": 18.432849000000033,
+        "send_ms": 1128.5309080000006,
+        "convert_ms": 204.40905800000013,
+        "publish_ms": 846.3362869999995,
+        "barcode_finalize_ms": 0.43252899999999994,
+        "barcode_write_ms": 1.2545609999999998
+      },
+      "cache_metrics": null
+    },
+    {
+      "iteration": 2,
+      "warmup": false,
+      "cache_state": "hit",
+      "elapsed_ms": 0.770108,
+      "cpu_time_ms": 0.7669999999998254,
+      "process_peak_rss_bytes": 120999936,
+      "output_bytes": 777758,
+      "samples": 8,
+      "extraction": null,
+      "cache_metrics": null
+    }
+  ]
+}

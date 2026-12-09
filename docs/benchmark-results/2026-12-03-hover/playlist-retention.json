@@ -1,0 +1,373 @@
+{
+  "schema_version": 1,
+  "benchmark": "playlist_retention_cpu",
+  "os": "linux",
+  "architecture": "x86_64",
+  "fixtures": [
+    {
+      "duration_seconds": 601.0,
+      "images": 480,
+      "dimensions": [
+        640,
+        360
+      ]
+    },
+    {
+      "duration_seconds": 601.0,
+      "images": 480,
+      "dimensions": [
+        640,
+        360
+      ]
+    },
+    {
+      "duration_seconds": 601.0,
+      "images": 480,
+      "dimensions": [
+        640,
+        360
+      ]
+    }
+  ],
+  "traces": [
+    {
+      "budget_mib": 256,
+      "steps": [
+        {
+          "item": 0,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 15.903344,
+          "first_preview_ms": 15.902663,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 0,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 15.285732,
+          "first_preview_ms": 15.28522,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 15.149433,
+          "first_preview_ms": 15.148631,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 0,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 15.315591999999999,
+          "first_preview_ms": 15.314813000000001,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 16.008351,
+          "first_preview_ms": 16.007797,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 16.11179,
+          "first_preview_ms": 16.111535,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 0,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 15.577364,
+          "first_preview_ms": 15.576785,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 15.287614999999999,
+          "first_preview_ms": 15.287218,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 15.574127,
+          "first_preview_ms": 15.573603,
+          "action": "read_window",
+          "retained_pixel_bytes": 0,
+          "retired_image_ids": 9,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        }
+      ]
+    },
+    {
+      "budget_mib": 1024,
+      "steps": [
+        {
+          "item": 0,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 476.803398,
+          "first_preview_ms": 15.407568999999999,
+          "action": "read_full",
+          "retained_pixel_bytes": 442368000,
+          "retired_image_ids": 0,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 472.336239,
+          "first_preview_ms": 9.445340999999999,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 0,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 492.159059,
+          "first_preview_ms": 9.379367,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 0,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 298.63933999999995,
+          "first_preview_ms": 9.106738,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 303.552547,
+          "first_preview_ms": 9.131795,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 306.519,
+          "first_preview_ms": 9.157611,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 0,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 304.134926,
+          "first_preview_ms": 9.087581,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 302.520672,
+          "first_preview_ms": 8.958195,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 300.10414000000003,
+          "first_preview_ms": 9.200745999999999,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 480,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        }
+      ]
+    },
+    {
+      "budget_mib": 2048,
+      "steps": [
+        {
+          "item": 0,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 297.572453,
+          "first_preview_ms": 8.8833,
+          "action": "read_full",
+          "retained_pixel_bytes": 442368000,
+          "retired_image_ids": 0,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 1,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 299.55287000000004,
+          "first_preview_ms": 9.047947,
+          "action": "read_full",
+          "retained_pixel_bytes": 884736000,
+          "retired_image_ids": 0,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 2,
+          "target_seconds": 60.1,
+          "selected_seconds": 60.480000000000004,
+          "elapsed_ms": 327.01627,
+          "first_preview_ms": 9.025975,
+          "action": "read_full",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 2,
+          "jpeg_reads": 480
+        },
+        {
+          "item": 0,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 0.001982,
+          "first_preview_ms": null,
+          "action": "retained",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 0,
+          "jpeg_reads": 0
+        },
+        {
+          "item": 1,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 0.001531,
+          "first_preview_ms": null,
+          "action": "retained",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 0,
+          "jpeg_reads": 0
+        },
+        {
+          "item": 2,
+          "target_seconds": 300.5,
+          "selected_seconds": 300.96,
+          "elapsed_ms": 0.001248,
+          "first_preview_ms": null,
+          "action": "retained",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 0,
+          "jpeg_reads": 0
+        },
+        {
+          "item": 0,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 0.001191,
+          "first_preview_ms": null,
+          "action": "retained",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 0,
+          "jpeg_reads": 0
+        },
+        {
+          "item": 1,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 0.001186,
+          "first_preview_ms": null,
+          "action": "retained",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 0,
+          "jpeg_reads": 0
+        },
+        {
+          "item": 2,
+          "target_seconds": 540.9,
+          "selected_seconds": 541.44,
+          "elapsed_ms": 0.001194,
+          "first_preview_ms": null,
+          "action": "retained",
+          "retained_pixel_bytes": 1327104000,
+          "retired_image_ids": 0,
+          "index_reads": 0,
+          "jpeg_reads": 0
+        }
+      ]
+    }
+  ]
+}

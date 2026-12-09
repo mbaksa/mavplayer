@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::app_name::APP_DISPLAY_NAME;
 use std::path::{Path, PathBuf};
 
 pub const APP_ID: &str = "io.github.drogobo.MavPlayer";
@@ -34,7 +35,7 @@ pub fn desktop_entry(exec: &str, tryexec: &str, extra: &str) -> String {
     format!(
         "[Desktop Entry]\n\
 Type=Application\n\
-Name=MavPlayer\n\
+Name={APP_DISPLAY_NAME}\n\
 GenericName=Media Player\n\
 Comment=Play videos, music and DVDs\n\
 Icon={APP_ID}\n\
@@ -132,9 +133,9 @@ pub fn integrate() -> anyhow::Result<PathBuf> {
     std::fs::write(&df, entry)?;
     let icons = icon_files();
     std::fs::create_dir_all(icons[0].parent().unwrap())?;
-    std::fs::write(&icons[0], include_bytes!("../assets/app-icon.svg"))?;
+    std::fs::write(&icons[0], crate::app_icon::SVG)?;
     std::fs::create_dir_all(icons[1].parent().unwrap())?;
-    std::fs::write(&icons[1], include_bytes!("../packaging/icons/mavplayer-256.png"))?;
+    std::fs::write(&icons[1], crate::app_icon::png_at_least(256))?;
     refresh_caches();
     Ok(df)
 }
@@ -193,8 +194,8 @@ pub fn ensure_window_icon() {
     let entry = format!(
         "[Desktop Entry]\n\
 Type=Application\n\
-Name=MavPlayer\n\
-Comment=Window icon for MavPlayer (created automatically; safe to delete)\n\
+Name={APP_DISPLAY_NAME}\n\
+Comment=Window icon for {APP_DISPLAY_NAME} (created automatically; safe to delete)\n\
 Icon={icon}\n\
 Exec={exec} %U\n\
 NoDisplay=true\n\
@@ -203,12 +204,15 @@ X-MavPlayer-IconOnly=true\n",
         icon = escape_value(&svg.display().to_string()),
         exec = quote_exec(&exe)
     );
-    if user_entry.as_deref() == Some(entry.as_str()) && svg.exists() {
+    let icon_matches = std::fs::read(&svg).is_ok_and(|bytes| bytes == crate::app_icon::SVG);
+    if user_entry.as_deref() == Some(entry.as_str()) && icon_matches {
         return;
     }
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(svg.parent().unwrap())?;
-        std::fs::write(&svg, include_bytes!("../assets/app-icon.svg"))?;
+        if !icon_matches {
+            std::fs::write(&svg, crate::app_icon::SVG)?;
+        }
         std::fs::create_dir_all(df.parent().unwrap())?;
         std::fs::write(&df, &entry)
     };

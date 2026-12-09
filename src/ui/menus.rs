@@ -850,7 +850,7 @@ impl PlayerView {
     }
 
     fn menu_help(&self) -> Vec<M> {
-        vec![act("Keyboard Shortcuts", ShowShortcuts), act("About MavPlayer", ShowAbout).icon(Icon::About)]
+        vec![act("Keyboard Shortcuts", ShowShortcuts), act(&super::about_title(), ShowAbout).icon(Icon::About)]
     }
 
     /// Popup for the subtitle button in the control bar.

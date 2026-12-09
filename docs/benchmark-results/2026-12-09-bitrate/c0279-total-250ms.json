@@ -1,0 +1,1838 @@
+{
+  "schema_version": 1,
+  "stream_indices": [
+    0,
+    1
+  ],
+  "timestamp_policy": "pts_else_dts",
+  "width_ms": 250,
+  "origin": {
+    "kind": "container_start",
+    "microseconds": 0
+  },
+  "packet_count": 5460,
+  "payload_bytes": 1324715845,
+  "packets_without_timestamp": 0,
+  "bytes_without_timestamp": 0,
+  "occupied_bin_range": [
+    0,
+    299
+  ],
+  "bins": [
+    {
+      "index": 0,
+      "payload_bytes": 6339479,
+      "packets": 19,
+      "bits_per_second": 202863328.0
+    },
+    {
+      "index": 1,
+      "payload_bytes": 4263294,
+      "packets": 18,
+      "bits_per_second": 136425408.0
+    },
+    {
+      "index": 2,
+      "payload_bytes": 6264919,
+      "packets": 18,
+      "bits_per_second": 200477408.0
+    },
+    {
+      "index": 3,
+      "payload_bytes": 3576399,
+      "packets": 18,
+      "bits_per_second": 114444768.0
+    },
+    {
+      "index": 4,
+      "payload_bytes": 5531122,
+      "packets": 19,
+      "bits_per_second": 176995904.0
+    },
+    {
+      "index": 5,
+      "payload_bytes": 3855719,
+      "packets": 18,
+      "bits_per_second": 123383008.0
+    },
+    {
+      "index": 6,
+      "payload_bytes": 6082405,
+      "packets": 18,
+      "bits_per_second": 194636960.0
+    },
+    {
+      "index": 7,
+      "payload_bytes": 4078227,
+      "packets": 18,
+      "bits_per_second": 130503264.0
+    },
+    {
+      "index": 8,
+      "payload_bytes": 6956456,
+      "packets": 19,
+      "bits_per_second": 222606592.0
+    },
+    {
+      "index": 9,
+      "payload_bytes": 6522873,
+      "packets": 18,
+      "bits_per_second": 208731936.0
+    },
+    {
+      "index": 10,
+      "payload_bytes": 3227884,
+      "packets": 18,
+      "bits_per_second": 103292288.0
+    },
+    {
+      "index": 11,
+      "payload_bytes": 5895862,
+      "packets": 18,
+      "bits_per_second": 188667584.0
+    },
+    {
+      "index": 12,
+      "payload_bytes": 3833550,
+      "packets": 19,
+      "bits_per_second": 122673600.0
+    },
+    {
+      "index": 13,
+      "payload_bytes": 5444532,
+      "packets": 18,
+      "bits_per_second": 174225024.0
+    },
+    {
+      "index": 14,
+      "payload_bytes": 3481542,
+      "packets": 18,
+      "bits_per_second": 111409344.0
+    },
+    {
+      "index": 15,
+      "payload_bytes": 4872962,
+      "packets": 18,
+      "bits_per_second": 155934784.0
+    },
+    {
+      "index": 16,
+      "payload_bytes": 4011798,
+      "packets": 19,
+      "bits_per_second": 128377536.0
+    },
+    {
+      "index": 17,
+      "payload_bytes": 4463868,
+      "packets": 18,
+      "bits_per_second": 142843776.0
+    },
+    {
+      "index": 18,
+      "payload_bytes": 3826488,
+      "packets": 18,
+      "bits_per_second": 122447616.0
+    },
+    {
+      "index": 19,
+      "payload_bytes": 4486977,
+      "packets": 18,
+      "bits_per_second": 143583264.0
+    },
+    {
+      "index": 20,
+      "payload_bytes": 4185344,
+      "packets": 19,
+      "bits_per_second": 133931008.0
+    },
+    {
+      "index": 21,
+      "payload_bytes": 4942570,
+      "packets": 18,
+      "bits_per_second": 158162240.0
+    },
+    {
+      "index": 22,
+      "payload_bytes": 3644719,
+      "packets": 18,
+      "bits_per_second": 116631008.0
+    },
+    {
+      "index": 23,
+      "payload_bytes": 4502162,
+      "packets": 18,
+      "bits_per_second": 144069184.0
+    },
+    {
+      "index": 24,
+      "payload_bytes": 3945061,
+      "packets": 19,
+      "bits_per_second": 126241952.0
+    },
+    {
+      "index": 25,
+      "payload_bytes": 4570290,
+      "packets": 18,
+      "bits_per_second": 146249280.0
+    },
+    {
+      "index": 26,
+      "payload_bytes": 3511133,
+      "packets": 18,
+      "bits_per_second": 112356256.0
+    },
+    {
+      "index": 27,
+      "payload_bytes": 4620057,
+      "packets": 18,
+      "bits_per_second": 147841824.0
+    },
+    {
+      "index": 28,
+      "payload_bytes": 3808479,
+      "packets": 19,
+      "bits_per_second": 121871328.0
+    },
+    {
+      "index": 29,
+      "payload_bytes": 5877003,
+      "packets": 18,
+      "bits_per_second": 188064096.0
+    },
+    {
+      "index": 30,
+      "payload_bytes": 3523102,
+      "packets": 18,
+      "bits_per_second": 112739264.0
+    },
+    {
+      "index": 31,
+      "payload_bytes": 4642420,
+      "packets": 17,
+      "bits_per_second": 148557440.0
+    },
+    {
+      "index": 32,
+      "payload_bytes": 7199630,
+      "packets": 20,
+      "bits_per_second": 230388160.0
+    },
+    {
+      "index": 33,
+      "payload_bytes": 3484034,
+      "packets": 17,
+      "bits_per_second": 111489088.0
+    },
+    {
+      "index": 34,
+      "payload_bytes": 4708082,
+      "packets": 19,
+      "bits_per_second": 150658624.0
+    },
+    {
+      "index": 35,
+      "payload_bytes": 3620266,
+      "packets": 17,
+      "bits_per_second": 115848512.0
+    },
+    {
+      "index": 36,
+      "payload_bytes": 5082060,
+      "packets": 20,
+      "bits_per_second": 162625920.0
+    },
+    {
+      "index": 37,
+      "payload_bytes": 3518818,
+      "packets": 17,
+      "bits_per_second": 112602176.0
+    },
+    {
+      "index": 38,
+      "payload_bytes": 5683935,
+      "packets": 19,
+      "bits_per_second": 181885920.0
+    },
+    {
+      "index": 39,
+      "payload_bytes": 3506166,
+      "packets": 17,
+      "bits_per_second": 112197312.0
+    },
+    {
+      "index": 40,
+      "payload_bytes": 6218834,
+      "packets": 19,
+      "bits_per_second": 199002688.0
+    },
+    {
+      "index": 41,
+      "payload_bytes": 3428643,
+      "packets": 18,
+      "bits_per_second": 109716576.0
+    },
+    {
+      "index": 42,
+      "payload_bytes": 5059275,
+      "packets": 18,
+      "bits_per_second": 161896800.0
+    },
+    {
+      "index": 43,
+      "payload_bytes": 3508267,
+      "packets": 18,
+      "bits_per_second": 112264544.0
+    },
+    {
+      "index": 44,
+      "payload_bytes": 5336149,
+      "packets": 19,
+      "bits_per_second": 170756768.0
+    },
+    {
+      "index": 45,
+      "payload_bytes": 3456207,
+      "packets": 18,
+      "bits_per_second": 110598624.0
+    },
+    {
+      "index": 46,
+      "payload_bytes": 4985424,
+      "packets": 18,
+      "bits_per_second": 159533568.0
+    },
+    {
+      "index": 47,
+      "payload_bytes": 3704270,
+      "packets": 18,
+      "bits_per_second": 118536640.0
+    },
+    {
+      "index": 48,
+      "payload_bytes": 4946011,
+      "packets": 19,
+      "bits_per_second": 158272352.0
+    },
+    {
+      "index": 49,
+      "payload_bytes": 3515068,
+      "packets": 18,
+      "bits_per_second": 112482176.0
+    },
+    {
+      "index": 50,
+      "payload_bytes": 4757943,
+      "packets": 18,
+      "bits_per_second": 152254176.0
+    },
+    {
+      "index": 51,
+      "payload_bytes": 3957400,
+      "packets": 18,
+      "bits_per_second": 126636800.0
+    },
+    {
+      "index": 52,
+      "payload_bytes": 4736555,
+      "packets": 19,
+      "bits_per_second": 151569760.0
+    },
+    {
+      "index": 53,
+      "payload_bytes": 3526442,
+      "packets": 18,
+      "bits_per_second": 112846144.0
+    },
+    {
+      "index": 54,
+      "payload_bytes": 5674519,
+      "packets": 18,
+      "bits_per_second": 181584608.0
+    },
+    {
+      "index": 55,
+      "payload_bytes": 3152765,
+      "packets": 18,
+      "bits_per_second": 100888480.0
+    },
+    {
+      "index": 56,
+      "payload_bytes": 6852123,
+      "packets": 19,
+      "bits_per_second": 219267936.0
+    },
+    {
+      "index": 57,
+      "payload_bytes": 4917654,
+      "packets": 18,
+      "bits_per_second": 157364928.0
+    },
+    {
+      "index": 58,
+      "payload_bytes": 3374784,
+      "packets": 18,
+      "bits_per_second": 107993088.0
+    },
+    {
+      "index": 59,
+      "payload_bytes": 4693330,
+      "packets": 18,
+      "bits_per_second": 150186560.0
+    },
+    {
+      "index": 60,
+      "payload_bytes": 3946907,
+      "packets": 19,
+      "bits_per_second": 126301024.0
+    },
+    {
+      "index": 61,
+      "payload_bytes": 4895284,
+      "packets": 18,
+      "bits_per_second": 156649088.0
+    },
+    {
+      "index": 62,
+      "payload_bytes": 3396715,
+      "packets": 18,
+      "bits_per_second": 108694880.0
+    },
+    {
+      "index": 63,
+      "payload_bytes": 4711035,
+      "packets": 18,
+      "bits_per_second": 150753120.0
+    },
+    {
+      "index": 64,
+      "payload_bytes": 3941371,
+      "packets": 19,
+      "bits_per_second": 126123872.0
+    },
+    {
+      "index": 65,
+      "payload_bytes": 5829151,
+      "packets": 18,
+      "bits_per_second": 186532832.0
+    },
+    {
+      "index": 66,
+      "payload_bytes": 3484886,
+      "packets": 18,
+      "bits_per_second": 111516352.0
+    },
+    {
+      "index": 67,
+      "payload_bytes": 4737544,
+      "packets": 18,
+      "bits_per_second": 151601408.0
+    },
+    {
+      "index": 68,
+      "payload_bytes": 4456639,
+      "packets": 19,
+      "bits_per_second": 142612448.0
+    },
+    {
+      "index": 69,
+      "payload_bytes": 4579359,
+      "packets": 18,
+      "bits_per_second": 146539488.0
+    },
+    {
+      "index": 70,
+      "payload_bytes": 3810708,
+      "packets": 18,
+      "bits_per_second": 121942656.0
+    },
+    {
+      "index": 71,
+      "payload_bytes": 4490731,
+      "packets": 18,
+      "bits_per_second": 143703392.0
+    },
+    {
+      "index": 72,
+      "payload_bytes": 4294285,
+      "packets": 19,
+      "bits_per_second": 137417120.0
+    },
+    {
+      "index": 73,
+      "payload_bytes": 4557342,
+      "packets": 18,
+      "bits_per_second": 145834944.0
+    },
+    {
+      "index": 74,
+      "payload_bytes": 3377152,
+      "packets": 18,
+      "bits_per_second": 108068864.0
+    },
+    {
+      "index": 75,
+      "payload_bytes": 5848054,
+      "packets": 18,
+      "bits_per_second": 187137728.0
+    },
+    {
+      "index": 76,
+      "payload_bytes": 3903512,
+      "packets": 19,
+      "bits_per_second": 124912384.0
+    },
+    {
+      "index": 77,
+      "payload_bytes": 4986943,
+      "packets": 18,
+      "bits_per_second": 159582176.0
+    },
+    {
+      "index": 78,
+      "payload_bytes": 3213619,
+      "packets": 18,
+      "bits_per_second": 102835808.0
+    },
+    {
+      "index": 79,
+      "payload_bytes": 4986740,
+      "packets": 17,
+      "bits_per_second": 159575680.0
+    },
+    {
+      "index": 80,
+      "payload_bytes": 5675136,
+      "packets": 20,
+      "bits_per_second": 181604352.0
+    },
+    {
+      "index": 81,
+      "payload_bytes": 3565784,
+      "packets": 17,
+      "bits_per_second": 114105088.0
+    },
+    {
+      "index": 82,
+      "payload_bytes": 4932672,
+      "packets": 19,
+      "bits_per_second": 157845504.0
+    },
+    {
+      "index": 83,
+      "payload_bytes": 3592342,
+      "packets": 17,
+      "bits_per_second": 114954944.0
+    },
+    {
+      "index": 84,
+      "payload_bytes": 5330372,
+      "packets": 20,
+      "bits_per_second": 170571904.0
+    },
+    {
+      "index": 85,
+      "payload_bytes": 3572149,
+      "packets": 17,
+      "bits_per_second": 114308768.0
+    },
+    {
+      "index": 86,
+      "payload_bytes": 4693689,
+      "packets": 19,
+      "bits_per_second": 150198048.0
+    },
+    {
+      "index": 87,
+      "payload_bytes": 3652189,
+      "packets": 17,
+      "bits_per_second": 116870048.0
+    },
+    {
+      "index": 88,
+      "payload_bytes": 5152772,
+      "packets": 19,
+      "bits_per_second": 164888704.0
+    },
+    {
+      "index": 89,
+      "payload_bytes": 3630828,
+      "packets": 18,
+      "bits_per_second": 116186496.0
+    },
+    {
+      "index": 90,
+      "payload_bytes": 4608965,
+      "packets": 18,
+      "bits_per_second": 147486880.0
+    },
+    {
+      "index": 91,
+      "payload_bytes": 3450364,
+      "packets": 18,
+      "bits_per_second": 110411648.0
+    },
+    {
+      "index": 92,
+      "payload_bytes": 5517657,
+      "packets": 19,
+      "bits_per_second": 176565024.0
+    },
+    {
+      "index": 93,
+      "payload_bytes": 3469251,
+      "packets": 18,
+      "bits_per_second": 111016032.0
+    },
+    {
+      "index": 94,
+      "payload_bytes": 4627915,
+      "packets": 18,
+      "bits_per_second": 148093280.0
+    },
+    {
+      "index": 95,
+      "payload_bytes": 3556201,
+      "packets": 18,
+      "bits_per_second": 113798432.0
+    },
+    {
+      "index": 96,
+      "payload_bytes": 5038217,
+      "packets": 19,
+      "bits_per_second": 161222944.0
+    },
+    {
+      "index": 97,
+      "payload_bytes": 3486963,
+      "packets": 18,
+      "bits_per_second": 111582816.0
+    },
+    {
+      "index": 98,
+      "payload_bytes": 4716998,
+      "packets": 18,
+      "bits_per_second": 150943936.0
+    },
+    {
+      "index": 99,
+      "payload_bytes": 3490294,
+      "packets": 18,
+      "bits_per_second": 111689408.0
+    },
+    {
+      "index": 100,
+      "payload_bytes": 6143248,
+      "packets": 19,
+      "bits_per_second": 196583936.0
+    },
+    {
+      "index": 101,
+      "payload_bytes": 4613341,
+      "packets": 18,
+      "bits_per_second": 147626912.0
+    },
+    {
+      "index": 102,
+      "payload_bytes": 5919918,
+      "packets": 18,
+      "bits_per_second": 189437376.0
+    },
+    {
+      "index": 103,
+      "payload_bytes": 3436641,
+      "packets": 18,
+      "bits_per_second": 109972512.0
+    },
+    {
+      "index": 104,
+      "payload_bytes": 5847509,
+      "packets": 19,
+      "bits_per_second": 187120288.0
+    },
+    {
+      "index": 105,
+      "payload_bytes": 4609640,
+      "packets": 18,
+      "bits_per_second": 147508480.0
+    },
+    {
+      "index": 106,
+      "payload_bytes": 3596677,
+      "packets": 18,
+      "bits_per_second": 115093664.0
+    },
+    {
+      "index": 107,
+      "payload_bytes": 4607331,
+      "packets": 18,
+      "bits_per_second": 147434592.0
+    },
+    {
+      "index": 108,
+      "payload_bytes": 4128164,
+      "packets": 19,
+      "bits_per_second": 132101248.0
+    },
+    {
+      "index": 109,
+      "payload_bytes": 4735073,
+      "packets": 18,
+      "bits_per_second": 151522336.0
+    },
+    {
+      "index": 110,
+      "payload_bytes": 3623238,
+      "packets": 18,
+      "bits_per_second": 115943616.0
+    },
+    {
+      "index": 111,
+      "payload_bytes": 4611804,
+      "packets": 18,
+      "bits_per_second": 147577728.0
+    },
+    {
+      "index": 112,
+      "payload_bytes": 4104305,
+      "packets": 19,
+      "bits_per_second": 131337760.0
+    },
+    {
+      "index": 113,
+      "payload_bytes": 4768494,
+      "packets": 18,
+      "bits_per_second": 152591808.0
+    },
+    {
+      "index": 114,
+      "payload_bytes": 3628213,
+      "packets": 18,
+      "bits_per_second": 116102816.0
+    },
+    {
+      "index": 115,
+      "payload_bytes": 4555711,
+      "packets": 18,
+      "bits_per_second": 145782752.0
+    },
+    {
+      "index": 116,
+      "payload_bytes": 5521965,
+      "packets": 19,
+      "bits_per_second": 176702880.0
+    },
+    {
+      "index": 117,
+      "payload_bytes": 4793146,
+      "packets": 18,
+      "bits_per_second": 153380672.0
+    },
+    {
+      "index": 118,
+      "payload_bytes": 3524638,
+      "packets": 18,
+      "bits_per_second": 112788416.0
+    },
+    {
+      "index": 119,
+      "payload_bytes": 4866954,
+      "packets": 18,
+      "bits_per_second": 155742528.0
+    },
+    {
+      "index": 120,
+      "payload_bytes": 4059918,
+      "packets": 19,
+      "bits_per_second": 129917376.0
+    },
+    {
+      "index": 121,
+      "payload_bytes": 4714422,
+      "packets": 18,
+      "bits_per_second": 150861504.0
+    },
+    {
+      "index": 122,
+      "payload_bytes": 3618493,
+      "packets": 18,
+      "bits_per_second": 115791776.0
+    },
+    {
+      "index": 123,
+      "payload_bytes": 4707346,
+      "packets": 18,
+      "bits_per_second": 150635072.0
+    },
+    {
+      "index": 124,
+      "payload_bytes": 4176201,
+      "packets": 19,
+      "bits_per_second": 133638432.0
+    },
+    {
+      "index": 125,
+      "payload_bytes": 4626024,
+      "packets": 18,
+      "bits_per_second": 148032768.0
+    },
+    {
+      "index": 126,
+      "payload_bytes": 3586638,
+      "packets": 18,
+      "bits_per_second": 114772416.0
+    },
+    {
+      "index": 127,
+      "payload_bytes": 4734904,
+      "packets": 17,
+      "bits_per_second": 151516928.0
+    },
+    {
+      "index": 128,
+      "payload_bytes": 6668021,
+      "packets": 20,
+      "bits_per_second": 213376672.0
+    },
+    {
+      "index": 129,
+      "payload_bytes": 3362184,
+      "packets": 17,
+      "bits_per_second": 107589888.0
+    },
+    {
+      "index": 130,
+      "payload_bytes": 4774493,
+      "packets": 19,
+      "bits_per_second": 152783776.0
+    },
+    {
+      "index": 131,
+      "payload_bytes": 3524544,
+      "packets": 17,
+      "bits_per_second": 112785408.0
+    },
+    {
+      "index": 132,
+      "payload_bytes": 5062771,
+      "packets": 20,
+      "bits_per_second": 162008672.0
+    },
+    {
+      "index": 133,
+      "payload_bytes": 3609302,
+      "packets": 17,
+      "bits_per_second": 115497664.0
+    },
+    {
+      "index": 134,
+      "payload_bytes": 4648827,
+      "packets": 19,
+      "bits_per_second": 148762464.0
+    },
+    {
+      "index": 135,
+      "payload_bytes": 3649399,
+      "packets": 17,
+      "bits_per_second": 116780768.0
+    },
+    {
+      "index": 136,
+      "payload_bytes": 5119466,
+      "packets": 19,
+      "bits_per_second": 163822912.0
+    },
+    {
+      "index": 137,
+      "payload_bytes": 3609334,
+      "packets": 18,
+      "bits_per_second": 115498688.0
+    },
+    {
+      "index": 138,
+      "payload_bytes": 4705413,
+      "packets": 18,
+      "bits_per_second": 150573216.0
+    },
+    {
+      "index": 139,
+      "payload_bytes": 3473470,
+      "packets": 18,
+      "bits_per_second": 111151040.0
+    },
+    {
+      "index": 140,
+      "payload_bytes": 5467712,
+      "packets": 19,
+      "bits_per_second": 174966784.0
+    },
+    {
+      "index": 141,
+      "payload_bytes": 3494780,
+      "packets": 18,
+      "bits_per_second": 111832960.0
+    },
+    {
+      "index": 142,
+      "payload_bytes": 4580682,
+      "packets": 18,
+      "bits_per_second": 146581824.0
+    },
+    {
+      "index": 143,
+      "payload_bytes": 3557723,
+      "packets": 18,
+      "bits_per_second": 113847136.0
+    },
+    {
+      "index": 144,
+      "payload_bytes": 4922647,
+      "packets": 19,
+      "bits_per_second": 157524704.0
+    },
+    {
+      "index": 145,
+      "payload_bytes": 3490144,
+      "packets": 18,
+      "bits_per_second": 111684608.0
+    },
+    {
+      "index": 146,
+      "payload_bytes": 4613664,
+      "packets": 18,
+      "bits_per_second": 147637248.0
+    },
+    {
+      "index": 147,
+      "payload_bytes": 3316008,
+      "packets": 18,
+      "bits_per_second": 106112256.0
+    },
+    {
+      "index": 148,
+      "payload_bytes": 5242680,
+      "packets": 19,
+      "bits_per_second": 167765760.0
+    },
+    {
+      "index": 149,
+      "payload_bytes": 3648755,
+      "packets": 18,
+      "bits_per_second": 116760160.0
+    },
+    {
+      "index": 150,
+      "payload_bytes": 5060360,
+      "packets": 18,
+      "bits_per_second": 161931520.0
+    },
+    {
+      "index": 151,
+      "payload_bytes": 3459413,
+      "packets": 18,
+      "bits_per_second": 110701216.0
+    },
+    {
+      "index": 152,
+      "payload_bytes": 5312566,
+      "packets": 19,
+      "bits_per_second": 170002112.0
+    },
+    {
+      "index": 153,
+      "payload_bytes": 4522403,
+      "packets": 18,
+      "bits_per_second": 144716896.0
+    },
+    {
+      "index": 154,
+      "payload_bytes": 3578229,
+      "packets": 18,
+      "bits_per_second": 114503328.0
+    },
+    {
+      "index": 155,
+      "payload_bytes": 4718416,
+      "packets": 18,
+      "bits_per_second": 150989312.0
+    },
+    {
+      "index": 156,
+      "payload_bytes": 3960701,
+      "packets": 19,
+      "bits_per_second": 126742432.0
+    },
+    {
+      "index": 157,
+      "payload_bytes": 4655755,
+      "packets": 18,
+      "bits_per_second": 148984160.0
+    },
+    {
+      "index": 158,
+      "payload_bytes": 3619529,
+      "packets": 18,
+      "bits_per_second": 115824928.0
+    },
+    {
+      "index": 159,
+      "payload_bytes": 4683958,
+      "packets": 18,
+      "bits_per_second": 149886656.0
+    },
+    {
+      "index": 160,
+      "payload_bytes": 4053804,
+      "packets": 19,
+      "bits_per_second": 129721728.0
+    },
+    {
+      "index": 161,
+      "payload_bytes": 4613867,
+      "packets": 18,
+      "bits_per_second": 147643744.0
+    },
+    {
+      "index": 162,
+      "payload_bytes": 3508458,
+      "packets": 18,
+      "bits_per_second": 112270656.0
+    },
+    {
+      "index": 163,
+      "payload_bytes": 4767654,
+      "packets": 18,
+      "bits_per_second": 152564928.0
+    },
+    {
+      "index": 164,
+      "payload_bytes": 4339404,
+      "packets": 19,
+      "bits_per_second": 138860928.0
+    },
+    {
+      "index": 165,
+      "payload_bytes": 4797173,
+      "packets": 18,
+      "bits_per_second": 153509536.0
+    },
+    {
+      "index": 166,
+      "payload_bytes": 3490216,
+      "packets": 18,
+      "bits_per_second": 111686912.0
+    },
+    {
+      "index": 167,
+      "payload_bytes": 4909134,
+      "packets": 18,
+      "bits_per_second": 157092288.0
+    },
+    {
+      "index": 168,
+      "payload_bytes": 3998805,
+      "packets": 19,
+      "bits_per_second": 127961760.0
+    },
+    {
+      "index": 169,
+      "payload_bytes": 4852993,
+      "packets": 18,
+      "bits_per_second": 155295776.0
+    },
+    {
+      "index": 170,
+      "payload_bytes": 3443224,
+      "packets": 18,
+      "bits_per_second": 110183168.0
+    },
+    {
+      "index": 171,
+      "payload_bytes": 4833248,
+      "packets": 18,
+      "bits_per_second": 154663936.0
+    },
+    {
+      "index": 172,
+      "payload_bytes": 3999173,
+      "packets": 19,
+      "bits_per_second": 127973536.0
+    },
+    {
+      "index": 173,
+      "payload_bytes": 4734270,
+      "packets": 18,
+      "bits_per_second": 151496640.0
+    },
+    {
+      "index": 174,
+      "payload_bytes": 3564335,
+      "packets": 18,
+      "bits_per_second": 114058720.0
+    },
+    {
+      "index": 175,
+      "payload_bytes": 4744556,
+      "packets": 17,
+      "bits_per_second": 151825792.0
+    },
+    {
+      "index": 176,
+      "payload_bytes": 5685426,
+      "packets": 20,
+      "bits_per_second": 181933632.0
+    },
+    {
+      "index": 177,
+      "payload_bytes": 3600689,
+      "packets": 17,
+      "bits_per_second": 115222048.0
+    },
+    {
+      "index": 178,
+      "payload_bytes": 4760259,
+      "packets": 19,
+      "bits_per_second": 152328288.0
+    },
+    {
+      "index": 179,
+      "payload_bytes": 3574188,
+      "packets": 17,
+      "bits_per_second": 114374016.0
+    },
+    {
+      "index": 180,
+      "payload_bytes": 5262115,
+      "packets": 20,
+      "bits_per_second": 168387680.0
+    },
+    {
+      "index": 181,
+      "payload_bytes": 3563958,
+      "packets": 17,
+      "bits_per_second": 114046656.0
+    },
+    {
+      "index": 182,
+      "payload_bytes": 4703898,
+      "packets": 19,
+      "bits_per_second": 150524736.0
+    },
+    {
+      "index": 183,
+      "payload_bytes": 3531521,
+      "packets": 17,
+      "bits_per_second": 113008672.0
+    },
+    {
+      "index": 184,
+      "payload_bytes": 5323556,
+      "packets": 19,
+      "bits_per_second": 170353792.0
+    },
+    {
+      "index": 185,
+      "payload_bytes": 3691244,
+      "packets": 18,
+      "bits_per_second": 118119808.0
+    },
+    {
+      "index": 186,
+      "payload_bytes": 4651290,
+      "packets": 18,
+      "bits_per_second": 148841280.0
+    },
+    {
+      "index": 187,
+      "payload_bytes": 3665879,
+      "packets": 18,
+      "bits_per_second": 117308128.0
+    },
+    {
+      "index": 188,
+      "payload_bytes": 5701925,
+      "packets": 19,
+      "bits_per_second": 182461600.0
+    },
+    {
+      "index": 189,
+      "payload_bytes": 3538791,
+      "packets": 18,
+      "bits_per_second": 113241312.0
+    },
+    {
+      "index": 190,
+      "payload_bytes": 5002277,
+      "packets": 18,
+      "bits_per_second": 160072864.0
+    },
+    {
+      "index": 191,
+      "payload_bytes": 3585510,
+      "packets": 18,
+      "bits_per_second": 114736320.0
+    },
+    {
+      "index": 192,
+      "payload_bytes": 5314988,
+      "packets": 19,
+      "bits_per_second": 170079616.0
+    },
+    {
+      "index": 193,
+      "payload_bytes": 3609667,
+      "packets": 18,
+      "bits_per_second": 115509344.0
+    },
+    {
+      "index": 194,
+      "payload_bytes": 4758927,
+      "packets": 18,
+      "bits_per_second": 152285664.0
+    },
+    {
+      "index": 195,
+      "payload_bytes": 3546892,
+      "packets": 18,
+      "bits_per_second": 113500544.0
+    },
+    {
+      "index": 196,
+      "payload_bytes": 5379536,
+      "packets": 19,
+      "bits_per_second": 172145152.0
+    },
+    {
+      "index": 197,
+      "payload_bytes": 3607497,
+      "packets": 18,
+      "bits_per_second": 115439904.0
+    },
+    {
+      "index": 198,
+      "payload_bytes": 4786763,
+      "packets": 18,
+      "bits_per_second": 153176416.0
+    },
+    {
+      "index": 199,
+      "payload_bytes": 3609292,
+      "packets": 18,
+      "bits_per_second": 115497344.0
+    },
+    {
+      "index": 200,
+      "payload_bytes": 5642163,
+      "packets": 19,
+      "bits_per_second": 180549216.0
+    },
+    {
+      "index": 201,
+      "payload_bytes": 4840293,
+      "packets": 18,
+      "bits_per_second": 154889376.0
+    },
+    {
+      "index": 202,
+      "payload_bytes": 3642779,
+      "packets": 18,
+      "bits_per_second": 116568928.0
+    },
+    {
+      "index": 203,
+      "payload_bytes": 4732568,
+      "packets": 18,
+      "bits_per_second": 151442176.0
+    },
+    {
+      "index": 204,
+      "payload_bytes": 4123220,
+      "packets": 19,
+      "bits_per_second": 131943040.0
+    },
+    {
+      "index": 205,
+      "payload_bytes": 4787537,
+      "packets": 18,
+      "bits_per_second": 153201184.0
+    },
+    {
+      "index": 206,
+      "payload_bytes": 3709260,
+      "packets": 18,
+      "bits_per_second": 118696320.0
+    },
+    {
+      "index": 207,
+      "payload_bytes": 4681008,
+      "packets": 18,
+      "bits_per_second": 149792256.0
+    },
+    {
+      "index": 208,
+      "payload_bytes": 4201674,
+      "packets": 19,
+      "bits_per_second": 134453568.0
+    },
+    {
+      "index": 209,
+      "payload_bytes": 4709309,
+      "packets": 18,
+      "bits_per_second": 150697888.0
+    },
+    {
+      "index": 210,
+      "payload_bytes": 3567112,
+      "packets": 18,
+      "bits_per_second": 114147584.0
+    },
+    {
+      "index": 211,
+      "payload_bytes": 4889182,
+      "packets": 18,
+      "bits_per_second": 156453824.0
+    },
+    {
+      "index": 212,
+      "payload_bytes": 4442766,
+      "packets": 19,
+      "bits_per_second": 142168512.0
+    },
+    {
+      "index": 213,
+      "payload_bytes": 4900912,
+      "packets": 18,
+      "bits_per_second": 156829184.0
+    },
+    {
+      "index": 214,
+      "payload_bytes": 3605007,
+      "packets": 18,
+      "bits_per_second": 115360224.0
+    },
+    {
+      "index": 215,
+      "payload_bytes": 4827028,
+      "packets": 18,
+      "bits_per_second": 154464896.0
+    },
+    {
+      "index": 216,
+      "payload_bytes": 4084519,
+      "packets": 19,
+      "bits_per_second": 130704608.0
+    },
+    {
+      "index": 217,
+      "payload_bytes": 4882051,
+      "packets": 18,
+      "bits_per_second": 156225632.0
+    },
+    {
+      "index": 218,
+      "payload_bytes": 3737674,
+      "packets": 18,
+      "bits_per_second": 119605568.0
+    },
+    {
+      "index": 219,
+      "payload_bytes": 4656967,
+      "packets": 18,
+      "bits_per_second": 149022944.0
+    },
+    {
+      "index": 220,
+      "payload_bytes": 4112282,
+      "packets": 19,
+      "bits_per_second": 131593024.0
+    },
+    {
+      "index": 221,
+      "payload_bytes": 4791235,
+      "packets": 18,
+      "bits_per_second": 153319520.0
+    },
+    {
+      "index": 222,
+      "payload_bytes": 3661174,
+      "packets": 18,
+      "bits_per_second": 117157568.0
+    },
+    {
+      "index": 223,
+      "payload_bytes": 4803968,
+      "packets": 17,
+      "bits_per_second": 153726976.0
+    },
+    {
+      "index": 224,
+      "payload_bytes": 5644820,
+      "packets": 20,
+      "bits_per_second": 180634240.0
+    },
+    {
+      "index": 225,
+      "payload_bytes": 3553838,
+      "packets": 17,
+      "bits_per_second": 113722816.0
+    },
+    {
+      "index": 226,
+      "payload_bytes": 4869511,
+      "packets": 19,
+      "bits_per_second": 155824352.0
+    },
+    {
+      "index": 227,
+      "payload_bytes": 3558800,
+      "packets": 17,
+      "bits_per_second": 113881600.0
+    },
+    {
+      "index": 228,
+      "payload_bytes": 5299602,
+      "packets": 20,
+      "bits_per_second": 169587264.0
+    },
+    {
+      "index": 229,
+      "payload_bytes": 3586696,
+      "packets": 17,
+      "bits_per_second": 114774272.0
+    },
+    {
+      "index": 230,
+      "payload_bytes": 4958920,
+      "packets": 19,
+      "bits_per_second": 158685440.0
+    },
+    {
+      "index": 231,
+      "payload_bytes": 3608559,
+      "packets": 17,
+      "bits_per_second": 115473888.0
+    },
+    {
+      "index": 232,
+      "payload_bytes": 5192228,
+      "packets": 19,
+      "bits_per_second": 166151296.0
+    },
+    {
+      "index": 233,
+      "payload_bytes": 3589522,
+      "packets": 18,
+      "bits_per_second": 114864704.0
+    },
+    {
+      "index": 234,
+      "payload_bytes": 4885398,
+      "packets": 18,
+      "bits_per_second": 156332736.0
+    },
+    {
+      "index": 235,
+      "payload_bytes": 3591708,
+      "packets": 18,
+      "bits_per_second": 114934656.0
+    },
+    {
+      "index": 236,
+      "payload_bytes": 5624300,
+      "packets": 19,
+      "bits_per_second": 179977600.0
+    },
+    {
+      "index": 237,
+      "payload_bytes": 3608973,
+      "packets": 18,
+      "bits_per_second": 115487136.0
+    },
+    {
+      "index": 238,
+      "payload_bytes": 4831014,
+      "packets": 18,
+      "bits_per_second": 154592448.0
+    },
+    {
+      "index": 239,
+      "payload_bytes": 3615175,
+      "packets": 18,
+      "bits_per_second": 115685600.0
+    },
+    {
+      "index": 240,
+      "payload_bytes": 5456096,
+      "packets": 19,
+      "bits_per_second": 174595072.0
+    },
+    {
+      "index": 241,
+      "payload_bytes": 3640173,
+      "packets": 18,
+      "bits_per_second": 116485536.0
+    },
+    {
+      "index": 242,
+      "payload_bytes": 4895838,
+      "packets": 18,
+      "bits_per_second": 156666816.0
+    },
+    {
+      "index": 243,
+      "payload_bytes": 3564789,
+      "packets": 18,
+      "bits_per_second": 114073248.0
+    },
+    {
+      "index": 244,
+      "payload_bytes": 5442204,
+      "packets": 19,
+      "bits_per_second": 174150528.0
+    },
+    {
+      "index": 245,
+      "payload_bytes": 3589317,
+      "packets": 18,
+      "bits_per_second": 114858144.0
+    },
+    {
+      "index": 246,
+      "payload_bytes": 4836347,
+      "packets": 18,
+      "bits_per_second": 154763104.0
+    },
+    {
+      "index": 247,
+      "payload_bytes": 3588734,
+      "packets": 18,
+      "bits_per_second": 114839488.0
+    },
+    {
+      "index": 248,
+      "payload_bytes": 5785060,
+      "packets": 19,
+      "bits_per_second": 185121920.0
+    },
+    {
+      "index": 249,
+      "payload_bytes": 4943428,
+      "packets": 18,
+      "bits_per_second": 158189696.0
+    },
+    {
+      "index": 250,
+      "payload_bytes": 3630527,
+      "packets": 18,
+      "bits_per_second": 116176864.0
+    },
+    {
+      "index": 251,
+      "payload_bytes": 4785105,
+      "packets": 18,
+      "bits_per_second": 153123360.0
+    },
+    {
+      "index": 252,
+      "payload_bytes": 4140901,
+      "packets": 19,
+      "bits_per_second": 132508832.0
+    },
+    {
+      "index": 253,
+      "payload_bytes": 4860049,
+      "packets": 18,
+      "bits_per_second": 155521568.0
+    },
+    {
+      "index": 254,
+      "payload_bytes": 3622639,
+      "packets": 18,
+      "bits_per_second": 115924448.0
+    },
+    {
+      "index": 255,
+      "payload_bytes": 4901633,
+      "packets": 18,
+      "bits_per_second": 156852256.0
+    },
+    {
+      "index": 256,
+      "payload_bytes": 4218412,
+      "packets": 19,
+      "bits_per_second": 134989184.0
+    },
+    {
+      "index": 257,
+      "payload_bytes": 4756947,
+      "packets": 18,
+      "bits_per_second": 152222304.0
+    },
+    {
+      "index": 258,
+      "payload_bytes": 3630776,
+      "packets": 18,
+      "bits_per_second": 116184832.0
+    },
+    {
+      "index": 259,
+      "payload_bytes": 4893949,
+      "packets": 18,
+      "bits_per_second": 156606368.0
+    },
+    {
+      "index": 260,
+      "payload_bytes": 4321849,
+      "packets": 19,
+      "bits_per_second": 138299168.0
+    },
+    {
+      "index": 261,
+      "payload_bytes": 4871494,
+      "packets": 18,
+      "bits_per_second": 155887808.0
+    },
+    {
+      "index": 262,
+      "payload_bytes": 3675446,
+      "packets": 18,
+      "bits_per_second": 117614272.0
+    },
+    {
+      "index": 263,
+      "payload_bytes": 4861371,
+      "packets": 18,
+      "bits_per_second": 155563872.0
+    },
+    {
+      "index": 264,
+      "payload_bytes": 4034376,
+      "packets": 19,
+      "bits_per_second": 129100032.0
+    },
+    {
+      "index": 265,
+      "payload_bytes": 4901085,
+      "packets": 18,
+      "bits_per_second": 156834720.0
+    },
+    {
+      "index": 266,
+      "payload_bytes": 3639027,
+      "packets": 18,
+      "bits_per_second": 116448864.0
+    },
+    {
+      "index": 267,
+      "payload_bytes": 4851076,
+      "packets": 18,
+      "bits_per_second": 155234432.0
+    },
+    {
+      "index": 268,
+      "payload_bytes": 4079942,
+      "packets": 19,
+      "bits_per_second": 130558144.0
+    },
+    {
+      "index": 269,
+      "payload_bytes": 4887403,
+      "packets": 18,
+      "bits_per_second": 156396896.0
+    },
+    {
+      "index": 270,
+      "payload_bytes": 3598410,
+      "packets": 18,
+      "bits_per_second": 115149120.0
+    },
+    {
+      "index": 271,
+      "payload_bytes": 4965568,
+      "packets": 17,
+      "bits_per_second": 158898176.0
+    },
+    {
+      "index": 272,
+      "payload_bytes": 5684668,
+      "packets": 20,
+      "bits_per_second": 181909376.0
+    },
+    {
+      "index": 273,
+      "payload_bytes": 3664757,
+      "packets": 17,
+      "bits_per_second": 117272224.0
+    },
+    {
+      "index": 274,
+      "payload_bytes": 4847342,
+      "packets": 19,
+      "bits_per_second": 155114944.0
+    },
+    {
+      "index": 275,
+      "payload_bytes": 3702166,
+      "packets": 17,
+      "bits_per_second": 118469312.0
+    },
+    {
+      "index": 276,
+      "payload_bytes": 5244880,
+      "packets": 20,
+      "bits_per_second": 167836160.0
+    },
+    {
+      "index": 277,
+      "payload_bytes": 3648163,
+      "packets": 17,
+      "bits_per_second": 116741216.0
+    },
+    {
+      "index": 278,
+      "payload_bytes": 4928862,
+      "packets": 19,
+      "bits_per_second": 157723584.0
+    },
+    {
+      "index": 279,
+      "payload_bytes": 3666818,
+      "packets": 17,
+      "bits_per_second": 117338176.0
+    },
+    {
+      "index": 280,
+      "payload_bytes": 5314423,
+      "packets": 19,
+      "bits_per_second": 170061536.0
+    },
+    {
+      "index": 281,
+      "payload_bytes": 3644565,
+      "packets": 18,
+      "bits_per_second": 116626080.0
+    },
+    {
+      "index": 282,
+      "payload_bytes": 4770575,
+      "packets": 18,
+      "bits_per_second": 152658400.0
+    },
+    {
+      "index": 283,
+      "payload_bytes": 3739097,
+      "packets": 18,
+      "bits_per_second": 119651104.0
+    },
+    {
+      "index": 284,
+      "payload_bytes": 5500803,
+      "packets": 19,
+      "bits_per_second": 176025696.0
+    },
+    {
+      "index": 285,
+      "payload_bytes": 3731644,
+      "packets": 18,
+      "bits_per_second": 119412608.0
+    },
+    {
+      "index": 286,
+      "payload_bytes": 4812918,
+      "packets": 18,
+      "bits_per_second": 154013376.0
+    },
+    {
+      "index": 287,
+      "payload_bytes": 3726890,
+      "packets": 18,
+      "bits_per_second": 119260480.0
+    },
+    {
+      "index": 288,
+      "payload_bytes": 5255625,
+      "packets": 19,
+      "bits_per_second": 168180000.0
+    },
+    {
+      "index": 289,
+      "payload_bytes": 3855630,
+      "packets": 18,
+      "bits_per_second": 123380160.0
+    },
+    {
+      "index": 290,
+      "payload_bytes": 4737908,
+      "packets": 18,
+      "bits_per_second": 151613056.0
+    },
+    {
+      "index": 291,
+      "payload_bytes": 3796351,
+      "packets": 18,
+      "bits_per_second": 121483232.0
+    },
+    {
+      "index": 292,
+      "payload_bytes": 5136201,
+      "packets": 19,
+      "bits_per_second": 164358432.0
+    },
+    {
+      "index": 293,
+      "payload_bytes": 3545793,
+      "packets": 18,
+      "bits_per_second": 113465376.0
+    },
+    {
+      "index": 294,
+      "payload_bytes": 4807364,
+      "packets": 18,
+      "bits_per_second": 153835648.0
+    },
+    {
+      "index": 295,
+      "payload_bytes": 3614952,
+      "packets": 18,
+      "bits_per_second": 115678464.0
+    },
+    {
+      "index": 296,
+      "payload_bytes": 5562353,
+      "packets": 19,
+      "bits_per_second": 177995296.0
+    },
+    {
+      "index": 297,
+      "payload_bytes": 4782733,
+      "packets": 18,
+      "bits_per_second": 153047456.0
+    },
+    {
+      "index": 298,
+      "payload_bytes": 3590674,
+      "packets": 18,
+      "bits_per_second": 114901568.0
+    },
+    {
+      "index": 299,
+      "payload_bytes": 1799175,
+      "packets": 9,
+      "bits_per_second": 57573600.0
+    }
+  ],
+  "statistics": {
+    "interval_ms": 250,
+    "interval_count": 300,
+    "empty_interval_count": 0,
+    "total_encoded_bytes": 1324715845,
+    "unplaced_bytes": 0,
+    "mean_bits_per_second": 141303023.46666667,
+    "min_bits_per_second": 57573600.0,
+    "median_bits_per_second": 146394384.0,
+    "max_bits_per_second": 230388160.0,
+    "p95_bits_per_second": 186532832.0,
+    "p99_bits_per_second": 213376672.0,
+    "population_std_dev_bits_per_second": 26287959.34602002,
+    "peak_to_mean_ratio": 1.630454567409511
+  }
+}

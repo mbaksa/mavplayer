@@ -33,11 +33,11 @@ impl DisplayIdle {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::BackgroundExecutor;
+    use crate::app_name::APP_DISPLAY_NAME;
     use futures::channel::oneshot;
     use std::{collections::HashMap, time::Duration};
     use zbus::zvariant::{OwnedObjectPath, Value};
 
-    const APP: &str = "MavPlayer";
     const REASON: &str = "Playing video";
     const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
     const GNOME: &str = "org.gnome.SessionManager";
@@ -76,8 +76,9 @@ mod platform {
         if std::env::var_os("FLATPAK_ID").is_none() {
             // Some desktops still export the older /ScreenSaver object path.
             for path in ["/org/freedesktop/ScreenSaver", "/ScreenSaver"] {
-                if let Ok(reply) =
-                    connection.call_method(Some(SCREENSAVER), path, Some(SCREENSAVER), "Inhibit", &(APP, REASON)).await
+                if let Ok(reply) = connection
+                    .call_method(Some(SCREENSAVER), path, Some(SCREENSAVER), "Inhibit", &(APP_DISPLAY_NAME, REASON))
+                    .await
                 {
                     let cookie: u32 = reply.body().deserialize()?;
                     let _ = released.await;
@@ -89,8 +90,9 @@ mod platform {
                 }
             }
             let path = "/org/gnome/SessionManager";
-            if let Ok(reply) =
-                connection.call_method(Some(GNOME), path, Some(GNOME), "Inhibit", &(APP, 0u32, REASON, IDLE)).await
+            if let Ok(reply) = connection
+                .call_method(Some(GNOME), path, Some(GNOME), "Inhibit", &(APP_DISPLAY_NAME, 0u32, REASON, IDLE))
+                .await
             {
                 let cookie: u32 = reply.body().deserialize()?;
                 let _ = released.await;
@@ -125,6 +127,7 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::BackgroundExecutor;
+    use crate::app_name::APP_DISPLAY_NAME;
     use core_foundation::{
         base::TCFType,
         string::{CFString, CFStringRef},
@@ -142,7 +145,7 @@ mod platform {
         pub(super) fn acquire(_: &BackgroundExecutor) -> anyhow::Result<Self> {
             const ASSERTION_LEVEL_ON: u32 = 255;
             let kind = CFString::new("PreventUserIdleDisplaySleep");
-            let name = CFString::new("MavPlayer is playing video");
+            let name = CFString::new(&format!("{APP_DISPLAY_NAME} is playing video"));
             let mut assertion = 0;
             let result = unsafe {
                 IOPMAssertionCreateWithName(

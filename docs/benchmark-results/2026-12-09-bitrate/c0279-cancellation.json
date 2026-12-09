@@ -1,0 +1,345 @@
+{
+  "schema_version": 1,
+  "benchmark": "bitrate_cancellation",
+  "stream_index": 0,
+  "bin_width_ms": 1000,
+  "retry_cache_verified": true,
+  "samples": [
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.058282,
+      "return_after_cancel_ms": 196.053176
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.070224,
+      "return_after_cancel_ms": 0.045629
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.05741,
+      "return_after_cancel_ms": 214.829618
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.065251999999997,
+      "return_after_cancel_ms": 12.962392
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.0565030000000002,
+      "return_after_cancel_ms": 182.342861
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.068890999999997,
+      "return_after_cancel_ms": 4.2378
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.056,
+      "return_after_cancel_ms": 186.87633300000002
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.067443,
+      "return_after_cancel_ms": 0.14303
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.05597,
+      "return_after_cancel_ms": 183.43274100000002
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.168914,
+      "return_after_cancel_ms": 0.040397
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.057549,
+      "return_after_cancel_ms": 182.851669
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.06998,
+      "return_after_cancel_ms": 6.361133
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.060764,
+      "return_after_cancel_ms": 192.750495
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.070128999999998,
+      "return_after_cancel_ms": 9.117352
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.110073,
+      "return_after_cancel_ms": 182.31440099999998
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.299924,
+      "return_after_cancel_ms": 0.066282
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.152884,
+      "return_after_cancel_ms": 183.926227
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.067444000000002,
+      "return_after_cancel_ms": 0.052043000000000006
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.0607920000000002,
+      "return_after_cancel_ms": 183.119627
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.170461,
+      "return_after_cancel_ms": 9.500461999999999
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.084354,
+      "return_after_cancel_ms": 182.711499
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.030725,
+      "return_after_cancel_ms": 10.237237
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.057816,
+      "return_after_cancel_ms": 182.52425499999998
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.073023999999997,
+      "return_after_cancel_ms": 0.069204
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.062287,
+      "return_after_cancel_ms": 186.95730999999998
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.089372,
+      "return_after_cancel_ms": 0.229566
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.106887,
+      "return_after_cancel_ms": 183.40647900000002
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.067113000000003,
+      "return_after_cancel_ms": 11.673055
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.057657,
+      "return_after_cancel_ms": 182.85321199999998
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.069753,
+      "return_after_cancel_ms": 10.382779
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.055406,
+      "return_after_cancel_ms": 182.842915
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.222414,
+      "return_after_cancel_ms": 0.054202
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.2167219999999999,
+      "return_after_cancel_ms": 185.53603199999998
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.215885999999998,
+      "return_after_cancel_ms": 0.057448000000000006
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.160953,
+      "return_after_cancel_ms": 182.90289800000002
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.206745,
+      "return_after_cancel_ms": 15.98247
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.057766,
+      "return_after_cancel_ms": 188.554434
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.302577,
+      "return_after_cancel_ms": 14.942102
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.215918,
+      "return_after_cancel_ms": 182.668749
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.26667,
+      "return_after_cancel_ms": 0.037048000000000005
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.0666280000000001,
+      "return_after_cancel_ms": 183.417301
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.195933,
+      "return_after_cancel_ms": 0.09334400000000001
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.044475,
+      "return_after_cancel_ms": 183.010523
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.238822,
+      "return_after_cancel_ms": 17.526743
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.155224,
+      "return_after_cancel_ms": 193.53098899999998
+    },
+    {
+      "source": "comparison",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.26053,
+      "return_after_cancel_ms": 18.766045
+    },
+    {
+      "source": "primary",
+      "anchor": "before_open",
+      "requested_delay_ms": 1,
+      "actual_delay_ms": 1.138773,
+      "return_after_cancel_ms": 185.977385
+    },
+    {
+      "source": "primary",
+      "anchor": "before_packet_loop",
+      "requested_delay_ms": 20,
+      "actual_delay_ms": 20.313699,
+      "return_after_cancel_ms": 0.058634
+    }
+  ]
+}

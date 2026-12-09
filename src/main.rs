@@ -2,6 +2,8 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_icon;
+mod app_name;
 #[cfg(test)]
 mod benchmarks;
 mod commands;
@@ -17,6 +19,7 @@ mod playlist;
 mod settings;
 mod ui;
 
+use crate::app_name::APP_DISPLAY_NAME;
 use gpui::{App, Application};
 use playlist::session::{CollectionRequest, Library};
 
@@ -26,8 +29,10 @@ use playlist::session::{CollectionRequest, Library};
 static ALLOC: mem::Alloc = mem::Alloc;
 use std::path::PathBuf;
 
-const HELP: &str = "\
-MavPlayer - play video, music, streams, DVDs and audio CDs
+fn help_text() -> String {
+    format!(
+        "\
+{APP_DISPLAY_NAME} - play video, music, streams, DVDs and audio CDs
 
 USAGE:
     mavplayer [OPTIONS] [FILE | FOLDER | URL | dvd://[TITLE][/DEVICE] | cdda://[TRACK][/DEVICE]] ...
@@ -37,7 +42,7 @@ USAGE:
 
 OPTIONS:
     -f, --fullscreen          Start in fullscreen
-    -n, --new-window          Open a new window even if MavPlayer is already open
+    -n, --new-window          Open a new window even if {APP_DISPLAY_NAME} is already open
         --collection=UUID     Open a specific collection in a separate window
         --read-only-collection=UUID
                               Open a read-only snapshot of a collection
@@ -53,6 +58,10 @@ OPTIONS:
                               Analyze one audio or video stream and print JSON
         --scan-bitrate STREAM FILE [BIN_MS]
                               Print bitrate bins as JSON (default 1000 ms)
+        --scan-bitrate-streams STREAMS FILE [BIN_MS]
+                              Analyze comma-separated stream indices in one pass
+        --scan-bitrate-total STREAMS FILE [BIN_MS]
+                              Print combined payload bitrate for comma-separated stream indices
         --scan-keyframes STREAM FILE
                               Print cached key-flagged video packet times and gap statistics as JSON
         --background          Start in the system tray without a window, so
@@ -62,7 +71,9 @@ OPTIONS:
     -v, --verbose             Print FFmpeg diagnostics to stderr
     -h, --help                Show this help
     -V, --version             Show the version
-";
+"
+    )
+}
 
 struct Args {
     sources: Vec<engine::MediaSource>,
@@ -101,7 +112,7 @@ fn parse_args() -> Args {
             match a.as_str() {
                 "--" => only_files = true,
                 "-h" | "--help" => {
-                    print!("{HELP}");
+                    print!("{}", help_text());
                     std::process::exit(0);
                 }
                 "-V" | "--version" => {
@@ -143,11 +154,18 @@ fn parse_args() -> Args {
                             .join("\n")
                     }))
                 }
-                "--scan-packets" | "--scan-bitrate" | "--scan-keyframes" => {
+                "--scan-packets"
+                | "--scan-bitrate"
+                | "--scan-bitrate-streams"
+                | "--scan-bitrate-total"
+                | "--scan-keyframes" => {
                     let result = (|| {
-                        let bitrate = a == "--scan-bitrate";
+                        let total = a == "--scan-bitrate-total";
+                        let multiple = total || a == "--scan-bitrate-streams";
+                        let bitrate = multiple || a == "--scan-bitrate";
                         let suffix = if bitrate { " [BIN_MS]" } else { "" };
-                        let usage = format!("Expected {a} STREAM FILE{suffix}");
+                        let streams_arg = if multiple { "STREAMS" } else { "STREAM" };
+                        let usage = format!("Expected {a} {streams_arg} FILE{suffix}");
                         let stream = argv.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?;
                         let file = argv.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?;
                         let width_ms = if bitrate {
@@ -160,11 +178,40 @@ fn parse_args() -> Args {
                             None
                         };
                         anyhow::ensure!(argv.next().is_none() && paths.is_empty(), "{usage}");
-                        let stream_index =
-                            stream.parse().map_err(|_| anyhow::anyhow!("Invalid stream index {stream}"))?;
+                        let parse_stream =
+                            |value: &str| value.parse().map_err(|_| anyhow::anyhow!("Invalid stream index {value}"));
                         engine::init(args.verbose);
                         let context = commands::CommandContext { config: &settings::config_dir() };
                         let path = std::path::Path::new(&file);
+                        if let Some(width_ms) = width_ms.filter(|_| multiple) {
+                            let stream_indices =
+                                stream.split(',').map(parse_stream).collect::<anyhow::Result<Vec<_>>>()?;
+                            if total {
+                                let report = commands::dispatch(
+                                    &context,
+                                    commands::ScanBitrateTotal {
+                                        path,
+                                        stream_indices: &stream_indices,
+                                        width_ms,
+                                        cache_directory: None,
+                                        checkpoint: &|| true,
+                                    },
+                                )?;
+                                return Ok(serde_json::to_string_pretty(&report)?);
+                            }
+                            let cache_directory = settings::Settings::load().thumbnail_cache_dir();
+                            let reports = commands::dispatch(
+                                &context,
+                                commands::ScanBitrateStreams {
+                                    path,
+                                    stream_indices: &stream_indices,
+                                    width_ms,
+                                    cache_directory: &cache_directory,
+                                },
+                            )?;
+                            return Ok(serde_json::to_string_pretty(&reports)?);
+                        }
+                        let stream_index = parse_stream(&stream)?;
                         if let Some(width_ms) = width_ms {
                             let cache_directory = settings::Settings::load().thumbnail_cache_dir();
                             let report = commands::dispatch(

@@ -11,6 +11,7 @@ use super::menu::OpenMenu;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::Theme;
 use super::tray::{TrayEvent, TrayState};
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::disc::{self, DvdTitle};
 use crate::engine::thumbnails::FrameSampling;
 use crate::engine::{
@@ -1325,7 +1326,7 @@ impl PlayerView {
         };
         v.refresh_collection_thumbnail_quality();
         v.recover_generation_checkpoint_on_startup();
-        window.set_window_title("MavPlayer");
+        window.set_window_title(APP_DISPLAY_NAME);
         if !sources.is_empty() {
             let range = v.playlist.add(sources);
             if restored_position.is_some() {
@@ -1469,7 +1470,7 @@ impl PlayerView {
             .and_then(|item| item.custom_title.clone())
             .or_else(|| media.title.clone().filter(|t| !t.trim().is_empty()))
             .unwrap_or_else(|| media.source_name.clone());
-        window.set_window_title(&format!("{title} - MavPlayer"));
+        window.set_window_title(&super::media_window_title(title));
         if let Some(i) = self.playlist.current
             && let Some(it) = self.playlist.items.get_mut(i)
         {
@@ -1611,7 +1612,7 @@ impl PlayerView {
             self.load_counter += 1;
             self.settings.add_recent(&src);
             if let Some(it) = idx.and_then(|i| self.playlist.items.get(i)) {
-                window.set_window_title(&format!("{} - MavPlayer", it.display_title()));
+                window.set_window_title(&super::media_window_title(it.display_title()));
             }
         }
         // Keep the last picture for a seamless cut, unless nothing will replace it.
@@ -4914,7 +4915,7 @@ impl PlayerView {
 
     fn refresh_playlist_item_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = self.playlist.current.and_then(|index| self.playlist.items.get(index)) {
-            window.set_window_title(&format!("{} - MavPlayer", item.display_title()));
+            window.set_window_title(&super::media_window_title(item.display_title()));
         }
         self.collection_panel.invalidate_media_previews();
         cx.notify();
@@ -6538,7 +6539,7 @@ impl PlayerView {
             }
             src => self.settings.add_recent(src),
         }
-        window.set_window_title(&format!("{} - MavPlayer", item.display_title()));
+        window.set_window_title(&super::media_window_title(item.display_title()));
         // The title list (for the DVD Titles menu); a disc played with its
         // menus has its own, and reading it meanwhile would make the drive seek.
         if let MediaSource::Dvd { path, title, .. } = &item.source
@@ -8121,7 +8122,7 @@ impl PlayerView {
             return;
         };
         if !engine::dvd_menus_available() {
-            self.osd("This build of MavPlayer can't show DVD menus", cx);
+            self.osd(format!("This build of {APP_DISPLAY_NAME} can't show DVD menus"), cx);
             return;
         }
         if self.reject_pending_history_edit(cx) {
@@ -8259,7 +8260,7 @@ impl PlayerView {
                 self.player.load(src.clone(), LoadOptions { start_at, start_paused, ..Default::default() });
                 self.settings.add_recent(&src);
                 self.load_counter += 1;
-                window.set_window_title(&format!("{} - MavPlayer", self.playlist.items[i].display_title()));
+                window.set_window_title(&super::media_window_title(self.playlist.items[i].display_title()));
             }
             None => {
                 self.invalidate_untracked_playlist_edit();
@@ -8984,7 +8985,7 @@ impl PlayerView {
         let old = self.frame.take();
         self.retire_frame(old);
         self.subs.clear();
-        window.set_window_title("MavPlayer");
+        window.set_window_title(APP_DISPLAY_NAME);
         cx.notify();
     }
 
@@ -9302,9 +9303,18 @@ impl PlayerView {
             },
             BitratePreviousStream => |this, _w, cx| this.bitrate_change_stream(-1, cx),
             BitrateNextStream => |this, _w, cx| this.bitrate_change_stream(1, cx),
+            BitrateToggleCombined => |this, _w, cx| this.bitrate_toggle_combined(cx),
+            BitrateToggleIncluded => |this, _w, cx| this.bitrate_toggle_included(cx),
+            BitrateCycleChart => |this, _w, cx| this.bitrate_cycle_chart(cx),
+            BitrateCycleScale => |this, _w, cx| this.bitrate_cycle_scale(cx),
             BitrateCursorLeft => |this, _w, cx| this.bitrate_move_cursor(-1.0, cx),
             BitrateCursorRight => |this, _w, cx| this.bitrate_move_cursor(1.0, cx),
             BitrateSeek => |this, _w, cx| this.bitrate_seek(cx),
+            BitrateSetRangeIn => |this, _w, cx| this.bitrate_mark_range(false, cx),
+            BitrateSetRangeOut => |this, _w, cx| this.bitrate_mark_range(true, cx),
+            BitrateClearRange => |this, _w, cx| this.bitrate_clear_range(cx),
+            BitrateExportCsv => |this, _w, cx| this.bitrate_export(engine::packet_analysis::export::ExportFormat::Csv, cx),
+            BitrateExportJson => |this, _w, cx| this.bitrate_export(engine::packet_analysis::export::ExportFormat::Json, cx),
             BitrateZoomIn => |this, _w, cx| this.bitrate_zoom(0.5, cx),
             BitrateZoomOut => |this, _w, cx| this.bitrate_zoom(2.0, cx),
             BitrateRefresh => |this, _w, cx| {

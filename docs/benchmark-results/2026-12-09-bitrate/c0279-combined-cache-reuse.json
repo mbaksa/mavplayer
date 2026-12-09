@@ -1,0 +1,458 @@
+{
+  "schema_version": 1,
+  "source": "C0279",
+  "source_sha256": "8acff67850af77cd86083183ea978b940158276589b5e963ffdab5810209cd8a",
+  "source_bytes": 1409580240,
+  "platform": "Linux",
+  "source_storage": "local NTFS volume (fuseblk)",
+  "git_base_commit": "1de8285a481babac8bb545a0a904d27e977cf3d2",
+  "dirty": true,
+  "warmups_per_selection": 1,
+  "scan": "--scan-bitrate-total, whole-file scan",
+  "reuse": "--scan-bitrate-streams, hits from prefilled per-stream cache, plus merge in Python",
+  "scope": "Subprocess startup, JSON I/O and parsing, plus merging on reuse. Played media and UI excluded.",
+  "compared": "Per-bin packet counts and payload bytes, origin, interval width, occupied range and packet totals",
+  "ffprobe_reference_checked": "c0279-total-250ms.json for both streams at 250 ms",
+  "results": [
+    {
+      "interval_ms": 1000,
+      "streams": [
+        0,
+        1
+      ],
+      "bin_count": 75,
+      "samples": [
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.114,
+          "scan_ms": 529.882
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 540.608,
+          "reuse_ms": 72.97
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 72.024,
+          "scan_ms": 520.208
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 527.283,
+          "reuse_ms": 73.728
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 72.478,
+          "scan_ms": 524.201
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 523.207,
+          "reuse_ms": 72.974
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 73.725,
+          "scan_ms": 523.624
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 519.452,
+          "reuse_ms": 72.833
+        }
+      ]
+    },
+    {
+      "interval_ms": 1000,
+      "streams": [
+        0
+      ],
+      "bin_count": 75,
+      "samples": [
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 73.638,
+          "scan_ms": 532.372
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 526.135,
+          "reuse_ms": 74.161
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 72.217,
+          "scan_ms": 527.941
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 530.143,
+          "reuse_ms": 72.695
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 73.585,
+          "scan_ms": 523.121
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 541.662,
+          "reuse_ms": 72.958
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 73.569,
+          "scan_ms": 520.848
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 525.567,
+          "reuse_ms": 74.234
+        }
+      ]
+    },
+    {
+      "interval_ms": 1000,
+      "streams": [
+        1
+      ],
+      "bin_count": 75,
+      "samples": [
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.956,
+          "scan_ms": 533.83
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 541.04,
+          "reuse_ms": 75.64
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.23,
+          "scan_ms": 529.135
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 526.472,
+          "reuse_ms": 72.469
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 72.762,
+          "scan_ms": 524.409
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 535.607,
+          "reuse_ms": 80.972
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.207,
+          "scan_ms": 528.536
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 536.673,
+          "reuse_ms": 74.229
+        }
+      ]
+    },
+    {
+      "interval_ms": 250,
+      "streams": [
+        0,
+        1
+      ],
+      "bin_count": 300,
+      "samples": [
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.698,
+          "scan_ms": 540.203
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 530.858,
+          "reuse_ms": 76.549
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 75.965,
+          "scan_ms": 554.016
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 533.235,
+          "reuse_ms": 74.547
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.745,
+          "scan_ms": 531.92
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 529.521,
+          "reuse_ms": 75.663
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.98,
+          "scan_ms": 535.364
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 540.861,
+          "reuse_ms": 80.097
+        }
+      ]
+    },
+    {
+      "interval_ms": 250,
+      "streams": [
+        0
+      ],
+      "bin_count": 300,
+      "samples": [
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 79.391,
+          "scan_ms": 550.072
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 557.06,
+          "reuse_ms": 75.346
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 75.13,
+          "scan_ms": 539.571
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 536.954,
+          "reuse_ms": 75.236
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 75.021,
+          "scan_ms": 532.335
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 532.393,
+          "reuse_ms": 74.646
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.939,
+          "scan_ms": 533.265
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 534.729,
+          "reuse_ms": 79.984
+        }
+      ]
+    },
+    {
+      "interval_ms": 250,
+      "streams": [
+        1
+      ],
+      "bin_count": 300,
+      "samples": [
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 73.779,
+          "scan_ms": 532.744
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 531.305,
+          "reuse_ms": 73.868
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 74.053,
+          "scan_ms": 528.547
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 532.594,
+          "reuse_ms": 75.424
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 73.079,
+          "scan_ms": 527.352
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 529.855,
+          "reuse_ms": 74.475
+        },
+        {
+          "order": [
+            "reuse",
+            "scan"
+          ],
+          "reuse_ms": 77.491,
+          "scan_ms": 521.613
+        },
+        {
+          "order": [
+            "scan",
+            "reuse"
+          ],
+          "scan_ms": 529.334,
+          "reuse_ms": 73.486
+        }
+      ]
+    }
+  ]
+}

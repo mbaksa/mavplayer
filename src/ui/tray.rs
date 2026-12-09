@@ -7,7 +7,8 @@
 //! Xfce, LXQt, Budgie, Sway bars and GNOME's AppIndicator extension show.
 //! Windows (notification area) and macOS (menu bar) use `tray-icon`.
 
-use std::sync::Arc;
+use crate::app_name::APP_DISPLAY_NAME;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
@@ -101,23 +102,16 @@ impl Tray {
     }
 }
 
-const TOOLTIP: &str = "MavPlayer";
-const SHOW_LABEL: &str = "Open MavPlayer";
+const TOOLTIP: &str = APP_DISPLAY_NAME;
+static SHOW_LABEL: LazyLock<String> = LazyLock::new(|| format!("Open {APP_DISPLAY_NAME}"));
 const HIDE_LABEL: &str = "Hide to Tray";
 const PREV_LABEL: &str = "Previous";
 const NEXT_LABEL: &str = "Next";
-const QUIT_LABEL: &str = "Quit MavPlayer";
+static QUIT_LABEL: LazyLock<String> = LazyLock::new(|| format!("Quit {APP_DISPLAY_NAME}"));
 
 /// The app icon as RGBA pixels at about `size` pixels.
 fn icon_rgba(size: u32) -> anyhow::Result<(Vec<u8>, u32, u32)> {
-    let png: &[u8] = match size {
-        0..=16 => include_bytes!("../../packaging/icons/mavplayer-16.png"),
-        17..=22 => include_bytes!("../../packaging/icons/mavplayer-22.png"),
-        23..=24 => include_bytes!("../../packaging/icons/mavplayer-24.png"),
-        25..=32 => include_bytes!("../../packaging/icons/mavplayer-32.png"),
-        33..=48 => include_bytes!("../../packaging/icons/mavplayer-48.png"),
-        _ => include_bytes!("../../packaging/icons/mavplayer-64.png"),
-    };
+    let png = crate::app_icon::png_at_least(size);
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)?.into_rgba8();
     let (w, h) = img.dimensions();
     Ok((img.into_raw(), w, h))
@@ -191,10 +185,10 @@ mod imp {
             if st.controls && !st.hidden {
                 v.push(item(super::HIDE_LABEL, "window-minimize", true, TrayEvent::Hide));
             } else {
-                v.push(item(super::SHOW_LABEL, crate::integration::APP_ID, true, TrayEvent::Show));
+                v.push(item(&super::SHOW_LABEL, crate::integration::APP_ID, true, TrayEvent::Show));
             }
             v.push(ksni::MenuItem::Separator);
-            v.push(item(super::QUIT_LABEL, "application-exit", true, TrayEvent::Quit));
+            v.push(item(&super::QUIT_LABEL, "application-exit", true, TrayEvent::Quit));
             v
         }
 
@@ -319,10 +313,10 @@ mod imp {
         if st.controls && !st.hidden {
             menu.append(&item("hide", super::HIDE_LABEL, true))?;
         } else {
-            menu.append(&item("show", super::SHOW_LABEL, true))?;
+            menu.append(&item("show", &super::SHOW_LABEL, true))?;
         }
         menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&item("quit", super::QUIT_LABEL, true))?;
+        menu.append(&item("quit", &super::QUIT_LABEL, true))?;
         Ok(menu)
     }
 

@@ -1,6 +1,6 @@
 ## About & License
 
-**[NOT YET NAMED]** is an independent fork of [MavPlayer](https://github.com), originally created by [Drogobo].
+**Not Another Video Player** is an independent fork of [MavPlayer](https://github.com/Drogobo/mavplayer), originally created by [Drogobo].
 
 This project is **not affiliated with, endorsed by, or maintained by** the original MavPlayer author, nor does it have the same goals. It has been renamed and adapted to serve a different purpose and target audience.
 

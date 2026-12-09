@@ -4,6 +4,7 @@ use super::keymap::{self, Command};
 use super::menu::MenuItem as M;
 use super::player::{ModalDragOrigin, PlayerView, TrashBatch, TrashBatchTarget, TrashSelection};
 use super::widgets::{SCROLLBAR_W, format_size, format_time, icon, parse_time, scrollbar, tooltip};
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::{
     self, Anime4KMode, Anime4KQuality, AudioFx, ChannelMode, Deinterlace, EQ_BANDS, HwDecode, ScaleQuality, TrackKind,
     Upscaler, VideoAdjust, disc,
@@ -1231,9 +1232,40 @@ impl PlayerView {
         global: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
         let label = options.iter().find(|(_, v)| *v == current).map(|(l, _)| l.clone()).unwrap_or_else(|| "—".into());
         let f = std::rc::Rc::new(f);
+        self.menu_choice(
+            id,
+            label,
+            None,
+            move |_| {
+                options
+                    .iter()
+                    .map(|(label, value)| {
+                        let (choice, apply) = (value.clone(), f.clone());
+                        M::action(label.clone(), move |this, _, cx| {
+                            apply(this, choice.clone(), cx);
+                            if global {
+                                this.apply_settings(cx);
+                            }
+                        })
+                        .selected(*value == current)
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    pub(super) fn menu_choice(
+        &self,
+        id: &str,
+        label: String,
+        leading_icon: Option<Icon>,
+        items: impl Fn(&Self) -> Vec<M> + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
         let anchor = std::rc::Rc::new(std::cell::Cell::new(gpui::point(px(0.), px(0.))));
         let click_anchor = anchor.clone();
         div()
@@ -1251,6 +1283,7 @@ impl PlayerView {
             .border_color(t.border)
             .cursor_pointer()
             .hover(|s| s.bg(t.hover))
+            .when_some(leading_icon, |d, leading| d.child(icon(leading, px(14.), t.text)))
             .child(div().flex_1().truncate().text_size(px(13.)).child(label))
             .child(icon(Icon::DropDown, px(12.), t.text_dim))
             .child(
@@ -1261,19 +1294,7 @@ impl PlayerView {
                     .size_full(),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let items: Vec<M> = options
-                    .iter()
-                    .map(|(l, v)| {
-                        let (v2, f2) = (v.clone(), f.clone());
-                        M::action(l.clone(), move |this, _, cx| {
-                            f2(this, v2.clone(), cx);
-                            if global {
-                                this.apply_settings(cx);
-                            }
-                        })
-                        .selected(*v == current)
-                    })
-                    .collect();
+                let items = items(this);
                 this.open_menu(items, click_anchor.get(), None, cx);
                 cx.stop_propagation();
             }))
@@ -3637,8 +3658,8 @@ impl PlayerView {
                     .items_center()
                     .gap_2()
                     .text_center()
-                    .child(img(ImageSource::Resource(Resource::Embedded("app-icon.svg".into()))).size(px(80.)))
-                    .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::SEMIBOLD).child("MavPlayer"))
+                    .child(img(ImageSource::Resource(Resource::Embedded("app-icon-256.png".into()))).size(px(80.)))
+                    .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::SEMIBOLD).child(APP_DISPLAY_NAME))
                     .child(
                         div()
                             .text_color(t.text_dim)
@@ -3695,7 +3716,7 @@ impl PlayerView {
                             .child("Licensed under the GNU General Public License v3 or later"),
                     )
                     .into_any_element();
-                self.modal("About MavPlayer", 520., body, None, cx)
+                self.modal(&super::about_title(), 520., body, None, cx)
             }
             Dialog::SubtitleFontLicense => {
                 let mut body = div().p_4().flex().flex_col().gap_1();
@@ -3726,7 +3747,7 @@ impl PlayerView {
                     .flex_col()
                     .gap_2()
                     .text_size(px(13.))
-                    .child("Add MavPlayer to your application menu and to “Open With” for video, audio and disc files?")
+                    .child(format!("Add {APP_DISPLAY_NAME} to your application menu and to “Open With” for video, audio and disc files?"))
                     .child(div().text_color(t.text_dim).child(
                         "This creates a launcher in ~/.local/share/applications that points at this AppImage. You can remove it later from the Media menu or with --remove-integration.",
                     ))
@@ -4675,13 +4696,14 @@ impl PlayerView {
                 #[cfg(target_os = "linux")]
                 if crate::integration::is_appimage() {
                     let integrated = crate::integration::is_integrated();
+                    let integration_label = if integrated {
+                        format!("{APP_DISPLAY_NAME} is in your application menu")
+                    } else {
+                        format!("Add {APP_DISPLAY_NAME} to your application menu")
+                    };
                     c = c.child(self.section("Desktop integration")).child(
                         self.row(
-                            if integrated {
-                                "MavPlayer is in your application menu"
-                            } else {
-                                "Add MavPlayer to your application menu"
-                            },
+                            &integration_label,
                             Some("Creates or removes a launcher for this AppImage"),
                             self.text_button(
                                 "integrate",
@@ -5080,7 +5102,7 @@ impl PlayerView {
                         ),
                     ))
                     .child(self.row(
-                        "When MavPlayer is already open",
+                        &format!("When {APP_DISPLAY_NAME} is already open"),
                         Some("Opening files from a file manager or the command line"),
                         self.choice(
                             "whenrunning",
@@ -5098,7 +5120,7 @@ impl PlayerView {
                     .child(self.toggle_row(
                         "tray",
                         "Keep running in the system tray",
-                        Some("Closing the window leaves MavPlayer in the tray, so files open almost instantly. Quit from the tray icon's menu"),
+                        Some(&format!("Closing the window leaves {APP_DISPLAY_NAME} in the tray, so files open almost instantly. Quit from the tray icon's menu")),
                         s.keep_in_tray,
                         |t, cx| {
                             t.settings.keep_in_tray = !t.settings.keep_in_tray;

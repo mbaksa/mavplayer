@@ -7,6 +7,7 @@ use super::storage::{
     write_atomic,
 };
 use super::{CollectionId, CollectionPaths, PlaylistId, PlaylistItemId, PlaylistManifest};
+use crate::app_name::APP_DISPLAY_NAME;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -652,7 +653,9 @@ impl QueuedRestoreReceipt {
                 store.recover()?;
                 let mut loaded = store.load()?;
                 if loaded.externally_edited {
-                    return Err(io::Error::other("The destination playlist changed outside MavPlayer"));
+                    return Err(io::Error::other(format!(
+                        "The destination playlist changed outside {APP_DISPLAY_NAME}"
+                    )));
                 }
                 if loaded.manifest == *before {
                     loaded.manifest = after.clone();
@@ -830,7 +833,7 @@ pub(crate) fn process_queued_restore(
             }
             let loaded = PlaylistStore::new(paths, collection.id, *playlist).load()?;
             if loaded.externally_edited {
-                return Err(io::Error::other("The destination playlist changed outside MavPlayer"));
+                return Err(io::Error::other(format!("The destination playlist changed outside {APP_DISPLAY_NAME}")));
             }
             let after = request.record.restore_selected_into(&loaded.manifest, selected)?;
             QueuedRestoreWrite::Items { before: loaded.manifest, after }

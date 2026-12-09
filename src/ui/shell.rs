@@ -31,6 +31,7 @@
 
 use super::player::{Boot, PlayerView};
 use super::tray::{Tray, TrayEvent, TrayState};
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::MediaSource;
 use crate::settings::Settings;
 use futures::StreamExt;
@@ -173,7 +174,7 @@ fn open_window(boot: Boot, fullscreen: bool, cx: &mut App) -> bool {
     let options = WindowOptions {
         window_bounds: Some(if fullscreen { WindowBounds::Fullscreen(bounds) } else { WindowBounds::Windowed(bounds) }),
         titlebar: Some(TitlebarOptions {
-            title: Some("MavPlayer".into()),
+            title: Some(APP_DISPLAY_NAME.into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
@@ -426,7 +427,7 @@ pub fn set_tray(settings: &Settings, announce: bool, cx: &mut App) {
     }
     if !shell.primary {
         if announce {
-            notify("Another MavPlayer window is the one that stays in the tray", cx);
+            notify(format!("Another {APP_DISPLAY_NAME} window is the one that stays in the tray"), cx);
         }
         return;
     }
@@ -501,7 +502,7 @@ pub fn set_tray_state(state: TrayState, cx: &mut App) {
     shell.tray_state = state;
 }
 
-fn notify(msg: &'static str, cx: &mut App) {
+fn notify(msg: impl Into<String>, cx: &mut App) {
     if let Some(w) = window(cx) {
         let _ = w.update(cx, |v, _, cx| v.osd(msg, cx));
     }

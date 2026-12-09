@@ -480,7 +480,17 @@ impl AssetSource for Assets {
             return Ok(None);
         }
         if path == "app-icon.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon.svg"))));
+            return Ok(Some(Cow::Borrowed(crate::app_icon::SVG)));
+        }
+        if let Some(size) = path
+            .strip_prefix("app-icon-")
+            .and_then(|path| path.strip_suffix(".png"))
+            .and_then(|size| size.parse::<u32>().ok())
+        {
+            return Ok(crate::app_icon::PNGS
+                .iter()
+                .find(|(pixels, _)| *pixels == size)
+                .map(|&(_, bytes)| Cow::Borrowed(bytes)));
         }
         Ok(None)
     }
@@ -506,6 +516,12 @@ impl AssetSource for Assets {
                 paths.push(asset.into());
             }
         }
+        paths.extend(
+            std::iter::once("app-icon.svg".to_owned())
+                .chain(crate::app_icon::PNGS.iter().map(|(size, _)| format!("app-icon-{size}.png")))
+                .filter(|asset| asset.starts_with(path))
+                .map(SharedString::from),
+        );
         Ok(paths)
     }
 }

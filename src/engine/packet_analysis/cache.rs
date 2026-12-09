@@ -1,11 +1,13 @@
 //! Disposable packet analysis reports shared across callers.
 
 use super::{
-    BitrateReport, BitrateStatistics, KeyframeReport, MediaKind, ff, scan_bitrate, scan_keyframes, validate_bin_width,
+    BinOrigin, BitrateReport, BitrateStatistics, KeyframeReport, MediaKind, TotalBitrateAccumulator,
+    TotalBitrateReport, ff, scan_bitrate, scan_bitrate_streams, scan_keyframes, validate_bin_width,
 };
 use crate::engine::thumbnails::cache::{CACHE_LOCK, create_private_dir};
 use anyhow::Context;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,7 +46,7 @@ impl Recipe {
         if self.width_ms.is_some() { MAGIC } else { KEYFRAME_MAGIC }
     }
 }
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     size: u64,
     modified: SystemTime,
@@ -55,6 +57,11 @@ impl Stamp {
         let metadata = path.metadata()?;
         anyhow::ensure!(metadata.is_file(), "not a regular media file");
         Ok(Self { size: metadata.len(), modified: metadata.modified()? })
+    }
+
+    fn validate(&self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(&Self::read(path)? == self, "source changed during packet analysis");
+        Ok(())
     }
 }
 
@@ -149,6 +156,59 @@ pub(crate) fn load_cached(
     read_cached_report(recipe, directory, |report| matches_bitrate(report, stream, width_ms))
 }
 
+pub(crate) fn load_total(
+    path: &Path,
+    stream_indices: &[usize],
+    width_ms: u32,
+    directory: &Path,
+    checkpoint: impl Fn() -> bool,
+) -> anyhow::Result<Option<TotalBitrateReport>> {
+    validate_bin_width(width_ms)?;
+    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+    let Ok(path) = path.canonicalize() else { return Ok(None) };
+    let Ok(stamp) = Stamp::read(&path) else { return Ok(None) };
+    let mut total = None;
+    let mut seen = HashSet::new();
+    let mut used_files = Vec::new();
+    for &stream in stream_indices {
+        anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+        if !seen.insert(stream) {
+            return Ok(None);
+        }
+        let recipe = Recipe::new(path.clone(), stream, Some(width_ms));
+        let Ok(file) = recipe.file(directory) else { return Ok(None) };
+        let Some(report) = load_matching(&file, &recipe, &stamp, |report| matches_bitrate(report, stream, width_ms))
+        else {
+            return Ok(None);
+        };
+        // A per-stream report may fall back to the start of that stream.
+        // Combined analysis uses a single origin for every stream.
+        let origin = BinOrigin::for_container_start(report.packets.container_start_us);
+        let total = total.get_or_insert_with(|| TotalBitrateAccumulator::new(width_ms, origin));
+        if report.origin != origin || total.bins.origin != origin {
+            return Ok(None);
+        }
+        let counts = report.packets.counts;
+        total.counts.add(counts.payload_bytes, counts.packets)?;
+        total.unplaced.add(counts.bytes_without_timestamp, counts.packets_without_timestamp)?;
+        for bin in report.bins {
+            anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+            total.bins.add(bin.index, bin.payload_bytes, bin.packets)?;
+        }
+        used_files.push(file);
+    }
+    let Some(total) = total else { return Ok(None) };
+    let report = total.finish(stream_indices)?;
+    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+    if stamp.validate(&path).is_err() {
+        return Ok(None);
+    }
+    for file in used_files {
+        touch(&file);
+    }
+    Ok(Some(report))
+}
+
 fn read_cached_report<R: DeserializeOwned>(
     recipe: Recipe,
     directory: &Path,
@@ -238,6 +298,16 @@ fn save(
     result
 }
 
+fn store_report(file: &Path, entry: &Entry<impl Serialize>) -> CacheStatus {
+    match save(file, entry, || entry.stamp.validate(&entry.recipe.path)) {
+        Ok(()) => CacheStatus::Stored,
+        Err(err) => {
+            log::debug!("could not store packet analysis cache: {err:#}");
+            CacheStatus::Uncached
+        }
+    }
+}
+
 pub(in crate::engine) struct BitrateCacheWrite {
     recipe: Recipe,
     stamp: Stamp,
@@ -284,6 +354,62 @@ pub(crate) fn load_or_scan(
     Ok(CachedReport::new(report, status))
 }
 
+pub(crate) fn load_or_scan_streams(
+    path: &Path,
+    stream_indices: &[usize],
+    width_ms: u32,
+    directory: &Path,
+    checkpoint: impl Fn() -> bool,
+) -> anyhow::Result<Vec<CachedReport>> {
+    validate_bin_width(width_ms)?;
+    anyhow::ensure!(!stream_indices.is_empty(), "at least one bitrate stream is required");
+    let mut seen = HashSet::new();
+    for &stream in stream_indices {
+        anyhow::ensure!(seen.insert(stream), "stream {stream} was requested more than once");
+    }
+    anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+    let path = path.canonicalize().context("resolve packet analysis source path")?;
+    let Ok(stamp) = Stamp::read(&path) else {
+        return Ok(scan_bitrate_streams(&path, stream_indices, width_ms, checkpoint)?
+            .into_iter()
+            .map(|report| CachedReport::new(report, CacheStatus::Uncached))
+            .collect());
+    };
+
+    let mut missing = Vec::new();
+    let mut entries = Vec::with_capacity(stream_indices.len());
+    for &stream in stream_indices {
+        anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+        let recipe = Recipe::new(path.clone(), stream, Some(width_ms));
+        let file = recipe.file(directory)?;
+        let cached = load_matching(&file, &recipe, &stamp, |report| matches_bitrate(report, stream, width_ms));
+        if cached.is_none() {
+            missing.push(stream);
+        }
+        entries.push((recipe, file, cached));
+    }
+    let mut scanned =
+        if missing.is_empty() { Vec::new() } else { scan_bitrate_streams(&path, &missing, width_ms, &checkpoint)? }
+            .into_iter();
+
+    stamp.validate(&path)?;
+    let mut reports = Vec::with_capacity(entries.len());
+    for (recipe, file, cached) in entries {
+        anyhow::ensure!(checkpoint(), "packet analysis cancelled");
+        if let Some(report) = cached {
+            touch(&file);
+            reports.push(CachedReport::new(report, CacheStatus::Hit));
+        } else {
+            let report = scanned.next().context("missing report for a scanned bitrate stream")?;
+            let entry = Entry { recipe, stamp: stamp.clone(), report };
+            let status = store_report(&file, &entry);
+            reports.push(CachedReport::new(entry.report, status));
+        }
+    }
+    stamp.validate(&path)?;
+    Ok(reports)
+}
+
 pub(crate) fn load_or_scan_keyframes(
     path: &Path,
     stream: usize,
@@ -317,13 +443,9 @@ fn load_or_scan_report<R: Serialize + DeserializeOwned>(
         return Ok((scan(&path)?, CacheStatus::Uncached));
     };
     let file = recipe.file(directory)?;
-    let validate_source = |stamp: &Stamp| -> anyhow::Result<()> {
-        anyhow::ensure!(&Stamp::read(&path)? == stamp, "source changed during packet analysis");
-        Ok(())
-    };
     if !force && let Some(report) = load_matching(&file, &recipe, &stamp, validate) {
         anyhow::ensure!(checkpoint(), "packet analysis cancelled");
-        validate_source(&stamp)?;
+        stamp.validate(&path)?;
         touch(&file);
         return Ok((report, CacheStatus::Hit));
     }
@@ -331,15 +453,9 @@ fn load_or_scan_report<R: Serialize + DeserializeOwned>(
     let report = scan(&path)?;
     let entry = Entry { recipe, stamp, report };
     anyhow::ensure!(checkpoint(), "packet analysis cancelled");
-    validate_source(&entry.stamp)?;
-    let cache_status = match save(&file, &entry, || validate_source(&entry.stamp)) {
-        Ok(()) => CacheStatus::Stored,
-        Err(err) => {
-            log::debug!("could not store packet analysis cache: {err:#}");
-            CacheStatus::Uncached
-        }
-    };
-    validate_source(&entry.stamp)?;
+    entry.stamp.validate(&path)?;
+    let cache_status = store_report(&file, &entry);
+    entry.stamp.validate(&path)?;
     Ok((entry.report, cache_status))
 }
 
@@ -410,6 +526,64 @@ mod tests {
     }
 
     #[test]
+    fn combined_bitrate_reuses_only_complete_reports_on_the_container_axis() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("mavplayer-combined-bitrate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| -> anyhow::Result<()> {
+            let source = root.join("source.wav");
+            let width_ms = 1000;
+            write_wav(&source, 16_000)?;
+            let source = source.canonicalize()?;
+            let read = |streams: &[usize]| load_total(&source, streams, width_ms, &root, || true);
+            assert!(read(&[0])?.is_none());
+            load_or_scan(&source, 0, width_ms, &root, false, || true)?;
+            let cached = read(&[0])?.context("expected a cached aggregate")?;
+            let scanned = super::super::scan_bitrate_total(&source, &[0], width_ms, || true)?;
+            assert_eq!(serde_json::to_value(cached)?, serde_json::to_value(&scanned)?);
+            assert!(read(&[0, 1])?.is_none());
+            assert!(read(&[0, 0])?.is_none());
+            assert!(load_total(&source, &[0], width_ms, &root, || false).is_err());
+
+            // Model a second stream on the same axis, offset by three bins.
+            let mut report = load_cached(&source, 0, width_ms, &root)?.context("missing source report")?;
+            report.packets.stream_index = 1;
+            for bin in &mut report.bins {
+                bin.index += 3;
+            }
+            report.occupied_bin_range = report.occupied_bin_range.map(|range| range.map(|index| index + 3));
+            let recipe = Recipe::new(source.clone(), 1, Some(width_ms));
+            let file = recipe.file(&root)?;
+            let mut entry = Entry { recipe, stamp: Stamp::read(&source)?, report };
+            save(&file, &entry, || Ok(()))?;
+            let combined = read(&[1, 0])?.context("expected both cached streams")?;
+            assert_eq!(combined.stream_indices, vec![1, 0]);
+            assert_eq!(combined.occupied_bin_range, Some([0, 4]));
+            assert_eq!(combined.packet_count, 2 * scanned.packet_count);
+            assert_eq!(combined.payload_bytes, 2 * scanned.payload_bytes);
+            assert_eq!(combined.statistics.context("missing statistics")?.empty_interval_count, 1);
+            let bins: Vec<_> = combined.bins.iter().map(|bin| (bin.index, bin.payload_bytes, bin.packets)).collect();
+            let expected: Vec<_> = [0, 3]
+                .into_iter()
+                .flat_map(|offset| {
+                    scanned.bins.iter().map(move |bin| (bin.index + offset, bin.payload_bytes, bin.packets))
+                })
+                .collect();
+            assert_eq!(bins, expected);
+
+            entry.report.origin = BinOrigin::StreamStart { ticks: 0 };
+            save(&file, &entry, || Ok(()))?;
+            assert!(read(&[0, 1])?.is_none());
+            write_wav(&source, 8_000)?;
+            assert!(read(&[0])?.is_none());
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[test]
     fn bitrate_cache_reuses_invalidates_repairs_and_clears_reports() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("mavplayer-bitrate-cache-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
@@ -420,13 +594,19 @@ mod tests {
             let audio_error = load_or_scan_keyframes(&source, 0, &cache, || true).err().unwrap().to_string();
             assert!(audio_error.contains("requires a non-cover video stream"));
             assert!(load_cached(&source, 0, 1000, &cache)?.is_none());
+            assert!(load_or_scan_streams(&source, &[0, 1], 1000, &cache, || true).is_err());
+            assert!(load_or_scan_streams(&source, &[0], 1000, &cache, || false).is_err());
             assert!(!cache.exists());
             let scan = |width_ms| load_or_scan(&source, 0, width_ms, &cache, false, || true);
-            let initial = scan(1000)?;
+            let [initial]: [CachedReport; 1] = load_or_scan_streams(&source, &[0], 1000, &cache, || true)?
+                .try_into()
+                .ok()
+                .context("expected one report")?;
             assert!(initial.cache_status == CacheStatus::Stored);
             assert_eq!(initial.report.packets.counts.payload_bytes, 16_000);
             let hit = scan(1000)?;
             assert!(hit.cache_status == CacheStatus::Hit);
+            assert!(load_or_scan_streams(&source, &[0, 0], 1000, &cache, || true).is_err());
             let forced = load_or_scan(&source, 0, 1000, &cache, true, || true)?;
             assert!(forced.cache_status == CacheStatus::Stored);
             assert!(scan(1000)?.cache_status == CacheStatus::Hit);

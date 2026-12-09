@@ -303,7 +303,7 @@ fn generate(
     }
     let codec = super::decoder::open_codec(stream, 1, None, None)?;
     let tb = unsafe { (*stream).time_base };
-    let mut bitrate = BitrateAccumulator::new(&ic, stream_index);
+    let mut bitrate = BitrateAccumulator::new(&ic, stream_index, DEFAULT_BIN_MS);
     let mut analysis = AudioAnalysis {
         envelope: Envelope::new(info.duration),
         graph: None,

@@ -3,6 +3,7 @@
 //! the system media transport controls on Windows, Now Playing on macOS.
 
 use super::player::PlayerView;
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::{MediaSource, Status};
 use gpui::{Context, Window};
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
@@ -42,7 +43,8 @@ impl MediaKeys {
         }
         let dbus_name =
             if primary { "mavplayer".to_string() } else { format!("mavplayer.instance{}", std::process::id()) };
-        let config = PlatformConfig { display_name: "MavPlayer", dbus_name: &dbus_name, hwnd: native_handle(window) };
+        let config =
+            PlatformConfig { display_name: APP_DISPLAY_NAME, dbus_name: &dbus_name, hwnd: native_handle(window) };
         let mut controls = match MediaControls::new(config) {
             Ok(c) => c,
             Err(e) => {

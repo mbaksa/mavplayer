@@ -7,6 +7,7 @@ use super::storage::{
     write_atomic,
 };
 use super::{CollectionId, CollectionPaths, PlaylistItemId, PlaylistManifest};
+use crate::app_name::APP_DISPLAY_NAME;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
 use uuid::Uuid;
@@ -1154,7 +1155,7 @@ impl MoveRequest {
         }
         let original = PlaylistStore::new(paths, self.source, self.snapshot.id).load()?;
         if original.externally_edited {
-            return Err(conflict("Original playlist was edited outside MavPlayer"));
+            return Err(conflict(&format!("Original playlist was edited outside {APP_DISPLAY_NAME}")));
         }
         sync_existing_receipt(&json)?;
         sync_existing_receipt(&paths.playlist_m3u8(self.source, self.snapshot.id))?;
@@ -1221,7 +1222,7 @@ impl MoveRequest {
             }
             let original = PlaylistStore::new(paths, self.destination, self.snapshot.id).load()?;
             if original.externally_edited {
-                return Err(conflict("Received playlist was edited outside MavPlayer"));
+                return Err(conflict(&format!("Received playlist was edited outside {APP_DISPLAY_NAME}")));
             }
             sync_existing_receipt(&json)?;
             sync_existing_receipt(&paths.playlist_m3u8(self.destination, self.snapshot.id))?;
@@ -1276,7 +1277,7 @@ impl MoveRequest {
         let plan = self.resolution_record(paths, "move-detach-plan")?;
         let original = PlaylistStore::new(paths, self.destination, self.snapshot.id).load()?;
         if original.externally_edited {
-            return Err(conflict("Received playlist was edited outside MavPlayer"));
+            return Err(conflict(&format!("Received playlist was edited outside {APP_DISPLAY_NAME}")));
         }
         let (before, detached): (PlaylistManifest, PlaylistManifest) = match fs::read(&plan) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -1524,7 +1525,7 @@ impl MoveRequest {
             }
             let loaded = PlaylistStore::new(paths, collection, self.snapshot.id).load()?;
             if loaded.externally_edited {
-                return Err(conflict("One of the playlists was edited outside MavPlayer"));
+                return Err(conflict(&format!("One of the playlists was edited outside {APP_DISPLAY_NAME}")));
             }
         }
         Ok(())

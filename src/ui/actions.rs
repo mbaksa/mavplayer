@@ -1,6 +1,8 @@
 //! Actions and the native (macOS) application menu.
 
 #[cfg(target_os = "macos")]
+use crate::app_name::APP_DISPLAY_NAME;
+#[cfg(target_os = "macos")]
 use gpui::App;
 use gpui::actions;
 #[cfg(target_os = "macos")]
@@ -55,9 +57,18 @@ actions!(
         TogglePlaylistScrubBitrate,
         BitratePreviousStream,
         BitrateNextStream,
+        BitrateToggleCombined,
+        BitrateToggleIncluded,
+        BitrateCycleChart,
+        BitrateCycleScale,
         BitrateCursorLeft,
         BitrateCursorRight,
         BitrateSeek,
+        BitrateSetRangeIn,
+        BitrateSetRangeOut,
+        BitrateClearRange,
+        BitrateExportCsv,
+        BitrateExportJson,
         BitrateZoomIn,
         BitrateZoomOut,
         BitrateRefresh,
@@ -145,15 +156,15 @@ pub const DVD_CTX: &str = "DvdMenu";
 pub fn set_native_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
-            name: "MavPlayer".into(),
+            name: APP_DISPLAY_NAME.into(),
             items: vec![
-                MenuItem::action("About MavPlayer", ShowAbout),
+                MenuItem::action(super::about_title(), ShowAbout),
                 MenuItem::separator(),
                 MenuItem::action("Preferences…", ShowPreferences),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Quit MavPlayer", Quit),
+                MenuItem::action(format!("Quit {APP_DISPLAY_NAME}"), Quit),
             ],
         },
         Menu {
@@ -249,7 +260,7 @@ pub fn set_native_menus(cx: &mut App) {
             name: "Help".into(),
             items: vec![
                 MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
-                MenuItem::action("About MavPlayer", ShowAbout),
+                MenuItem::action(super::about_title(), ShowAbout),
             ],
         },
     ]);

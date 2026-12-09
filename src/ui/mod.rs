@@ -1,5 +1,8 @@
 //! The GPUI user interface.
 
+use crate::app_name::APP_DISPLAY_NAME;
+use std::fmt::Display;
+
 pub mod actions;
 mod activity;
 mod background_priority;
@@ -34,3 +37,11 @@ mod trash_previews;
 pub mod tray;
 mod waveform;
 pub mod widgets;
+
+fn about_title() -> String {
+    format!("About {APP_DISPLAY_NAME}")
+}
+
+fn media_window_title(title: impl Display) -> String {
+    format!("{title} - {APP_DISPLAY_NAME}")
+}

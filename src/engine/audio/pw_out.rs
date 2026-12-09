@@ -7,6 +7,7 @@
 //! volume mixers.
 
 use super::{OutFormat, OutputLink, callback_state, wanted_channels};
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::av::ff;
 use crate::engine::types::ChannelMode;
 use pipewire as pw;
@@ -48,7 +49,7 @@ fn init() {
 
 fn app_props() -> pw::properties::PropertiesBox {
     pw::properties::properties! {
-        *pw::keys::APP_NAME => "MavPlayer",
+        *pw::keys::APP_NAME => APP_DISPLAY_NAME,
         *pw::keys::APP_ID => APP_ID,
         *pw::keys::APP_ICON_NAME => APP_ID,
     }

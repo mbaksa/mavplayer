@@ -3,11 +3,12 @@
 //! Lock order is workspace, maintenance job, pack directory, stable individual pack, then pack writer.
 //! All acquisition is nonblocking; no polling or lock upgrades.
 
+use crate::app_name::APP_DISPLAY_NAME;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
-fn acquire(path: &Path, exclusive: bool, busy: &'static str) -> io::Result<File> {
+fn acquire(path: &Path, exclusive: bool, busy: impl std::fmt::Display) -> io::Result<File> {
     let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path) {
         Ok(file) => file,
         // Existing shared lock files can also be opened from a read-only
@@ -18,7 +19,7 @@ fn acquire(path: &Path, exclusive: bool, busy: &'static str) -> io::Result<File>
     let result = if exclusive { file.try_lock() } else { file.try_lock_shared() };
     match result {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(io::ErrorKind::WouldBlock, busy)),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(io::ErrorKind::WouldBlock, busy.to_string())),
         Err(TryLockError::Error(err)) => Err(err),
     }
 }
@@ -38,7 +39,7 @@ pub(crate) fn exclusive_workspace(config: &Path) -> io::Result<File> {
     acquire(
         &config.join("cache-maintenance.lock"),
         true,
-        "Close other MavPlayer windows and tray instances before cache maintenance",
+        format_args!("Close other {APP_DISPLAY_NAME} windows and tray instances before cache maintenance"),
     )
 }
 

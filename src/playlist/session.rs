@@ -12,6 +12,7 @@ use super::collections::{
     CollectionId, CollectionIndex, CollectionManifest, CollectionPaths, PlaylistEntry, PlaylistId, PlaylistItemId,
     PlaylistManifest, ThumbnailSelection,
 };
+use crate::app_name::APP_DISPLAY_NAME;
 use crate::engine::MediaSource;
 use crate::settings::config_dir;
 use std::collections::BTreeMap;
@@ -4488,7 +4489,7 @@ impl Library {
         let store = PlaylistStore::new(&storage.paths, destination, playlist);
         let mut loaded = store.load()?;
         if loaded.externally_edited {
-            return Err(io::Error::other("The destination playlist changed outside MavPlayer"));
+            return Err(io::Error::other(format!("The destination playlist changed outside {APP_DISPLAY_NAME}")));
         }
         let destination_index = target_storage
             .collection

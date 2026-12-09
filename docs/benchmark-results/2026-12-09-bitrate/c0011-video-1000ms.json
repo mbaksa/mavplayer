@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "stream": 0,
+  "width_ms": 1000,
+  "source_bytes": 1212203242,
+  "ffprobe": "ffprobe version 9.0.3 Copyright (c) 2007-2026 the FFmpeg developers",
+  "packet_counts": {
+    "packets": 4380,
+    "payload_bytes": 1171006053,
+    "key_flagged_packets": 365,
+    "corrupt_flagged_packets": 0,
+    "packets_without_pts": 0,
+    "packets_without_dts": 0,
+    "packets_using_dts": 0,
+    "packets_without_timestamp": 0,
+    "bytes_without_timestamp": 0,
+    "packets_without_duration": 0,
+    "backward_pts_steps": 1460,
+    "backward_dts_steps": 0,
+    "earliest_timestamp_ticks": 0,
+    "latest_timestamp_ticks": 4379000,
+    "latest_known_end_ticks": 4380000,
+    "shortest_duration_ticks": 1000,
+    "longest_duration_ticks": 1000,
+    "largest_forward_dts_gap_ticks": null
+  },
+  "statistics": {
+    "interval_ms": 1000,
+    "interval_count": 176,
+    "empty_interval_count": 0,
+    "total_encoded_bytes": 1171006053,
+    "unplaced_bytes": 0,
+    "mean_bits_per_second": 53227547.86363637,
+    "min_bits_per_second": 7883560.0,
+    "median_bits_per_second": 52659720.0,
+    "max_bits_per_second": 64966632.0,
+    "p95_bits_per_second": 62616072.0,
+    "p99_bits_per_second": 64572208.0,
+    "population_std_dev_bits_per_second": 4963295.073459381,
+    "peak_to_mean_ratio": 1.2205452741583735
+  },
+  "results": {
+    "primary": {
+      "runs": [
+        {
+          "miss": {
+            "wall_ms": 253.07,
+            "peak_rss_kib": 94560
+          },
+          "hit": {
+            "wall_ms": 74.195,
+            "peak_rss_kib": 66796
+          },
+          "cache_bytes": 15090
+        },
+        {
+          "miss": {
+            "wall_ms": 253.371,
+            "peak_rss_kib": 94124
+          },
+          "hit": {
+            "wall_ms": 73.109,
+            "peak_rss_kib": 66580
+          },
+          "cache_bytes": 15090
+        },
+        {
+          "miss": {
+            "wall_ms": 273.628,
+            "peak_rss_kib": 94612
+          },
+          "hit": {
+            "wall_ms": 76.95,
+            "peak_rss_kib": 67096
+          },
+          "cache_bytes": 15090
+        },
+        {
+          "miss": {
+            "wall_ms": 256.406,
+            "peak_rss_kib": 94392
+          },
+          "hit": {
+            "wall_ms": 75.548,
+            "peak_rss_kib": 66800
+          },
+          "cache_bytes": 15090
+        },
+        {
+          "miss": {
+            "wall_ms": 250.897,
+            "peak_rss_kib": 94492
+          },
+          "hit": {
+            "wall_ms": 74.251,
+            "peak_rss_kib": 66868
+          },
+          "cache_bytes": 15090
+        },
+        {
+          "miss": {
+            "wall_ms": 253.516,
+            "peak_rss_kib": 94460
+          },
+          "hit": {
+            "wall_ms": 74.105,
+            "peak_rss_kib": 67020
+          },
+          "cache_bytes": 15090
+        }
+      ],
+      "median_wall_ms": {
+        "miss": 253.4435,
+        "hit": 74.223
+      }
+    },
+    "comparison": {
+      "runs": [
+        {
+          "miss": {
+            "wall_ms": 251.986,
+            "peak_rss_kib": 94464
+          },
+          "hit": {
+            "wall_ms": 78.109,
+            "peak_rss_kib": 66320
+          },
+          "cache_bytes": 15041
+        },
+        {
+          "miss": {
+            "wall_ms": 251.739,
+            "peak_rss_kib": 94728
+          },
+          "hit": {
+            "wall_ms": 73.154,
+            "peak_rss_kib": 66904
+          },
+          "cache_bytes": 15041
+        },
+        {
+          "miss": {
+            "wall_ms": 263.61,
+            "peak_rss_kib": 94092
+          },
+          "hit": {
+            "wall_ms": 92.993,
+            "peak_rss_kib": 66820
+          },
+          "cache_bytes": 15041
+        },
+        {
+          "miss": {
+            "wall_ms": 252.274,
+            "peak_rss_kib": 94540
+          },
+          "hit": {
+            "wall_ms": 74.0,
+            "peak_rss_kib": 66732
+          },
+          "cache_bytes": 15041
+        },
+        {
+          "miss": {
+            "wall_ms": 256.774,
+            "peak_rss_kib": 94836
+          },
+          "hit": {
+            "wall_ms": 74.021,
+            "peak_rss_kib": 66708
+          },
+          "cache_bytes": 15041
+        },
+        {
+          "miss": {
+            "wall_ms": 252.688,
+            "peak_rss_kib": 94564
+          },
+          "hit": {
+            "wall_ms": 73.986,
+            "peak_rss_kib": 66992
+          },
+          "cache_bytes": 15041
+        }
+      ],
+      "median_wall_ms": {
+        "miss": 252.481,
+        "hit": 74.01050000000001
+      }
+    }
+  }
+}
