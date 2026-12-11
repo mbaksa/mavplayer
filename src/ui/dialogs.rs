@@ -29,6 +29,8 @@ pub enum Dialog {
     BitrateAnalysis,
     BarcodeStatistics(crate::settings::TimelineVisualization),
     OpenUrl,
+    WebRemote,
+    WebRemoteSettings,
     NamePlaylist(bool),
     RenameInactivePlaylist(playlist::collections::PlaylistId),
     NewCollection,
@@ -139,6 +141,7 @@ impl PlayerView {
                 input.update(cx, |i, cx| i.set_text(clip.unwrap_or_default(), cx));
                 window.focus(&input.focus_handle(cx));
             }
+            Dialog::WebRemoteSettings => self.prepare_web_remote_settings(window, cx),
             Dialog::EditPlaylistItemTitle(id) => {
                 let input = self.input("playlist_item_title", "Leave empty to use the media title", window, cx);
                 let title = self
@@ -291,6 +294,11 @@ impl PlayerView {
     pub fn on_input_submit(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.inputs.get(key).map(|i| i.read(cx).text()).unwrap_or_default();
         match key {
+            "web_remote_port" | "web_remote_url" | "web_remote_key"
+                if self.dialog == Some(Dialog::WebRemoteSettings) =>
+            {
+                self.save_web_remote_settings(window, cx);
+            }
             "url" => {
                 let t = text.trim().to_string();
                 if !t.is_empty() {
@@ -1413,7 +1421,7 @@ impl PlayerView {
         }
     }
 
-    fn input_box(&self, key: &'static str) -> AnyElement {
+    pub(super) fn input_box(&self, key: &'static str) -> AnyElement {
         self.input_box_width(key, 220.)
     }
 
@@ -3286,6 +3294,10 @@ impl PlayerView {
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
             Dialog::MediaInfo => self.media_info_dialog(cx),
             Dialog::BitrateAnalysis => self.modal("Bitrate Analysis", 640., self.bitrate_panel_body(cx), None, cx),
+            Dialog::WebRemote => self.modal("Web Remote", 380., self.web_remote_dialog(cx), None, cx),
+            Dialog::WebRemoteSettings => {
+                self.modal("Web Remote Settings", 460., self.web_remote_settings(cx), None, cx)
+            }
             Dialog::BarcodeStatistics(mode) => {
                 let footer = self.barcode_statistics_generation_target(mode).map(|_| {
                     self.text_button(

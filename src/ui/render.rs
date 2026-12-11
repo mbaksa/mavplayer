@@ -938,10 +938,7 @@ impl PlayerView {
                     return;
                 }
                 match this.settings.scroll_action {
-                    ScrollAction::Volume => {
-                        let v = this.player.volume() + dy.signum() as f64 * this.settings.volume_step / 100.0;
-                        this.set_volume(v, cx);
-                    }
+                    ScrollAction::Volume => this.step_volume(dy.signum() as f64, cx),
                     ScrollAction::Seek => this.seek_relative(dy.signum() as f64 * this.settings.seek_step, false, cx),
                     ScrollAction::Nothing => {}
                 }

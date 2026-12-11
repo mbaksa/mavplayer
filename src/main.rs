@@ -18,6 +18,7 @@ mod mem;
 mod playlist;
 mod settings;
 mod ui;
+mod web_remote;
 
 use crate::app_name::APP_DISPLAY_NAME;
 use gpui::{App, Application};

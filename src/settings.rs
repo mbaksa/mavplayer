@@ -812,6 +812,10 @@ pub struct Settings {
     pub sub_charset: String,
     // Network & discs
     pub network_cache_secs: f64,
+    pub web_remote_port: u16,
+    pub web_remote_url: String,
+    pub web_remote_autostart: bool,
+    pub web_remote_key: String,
     pub dvd_region: u32,
     pub dvd_device: Option<String>,
     // Advanced
@@ -831,6 +835,7 @@ pub struct Settings {
 /// Bumped when a changed default should also reach settings files that
 /// still hold the old default (see `Settings::from_value`).
 const CONFIG_VERSION: u32 = 1;
+const DEFAULT_WEB_REMOTE_PORT: u16 = 8765;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -954,6 +959,10 @@ impl Default for Settings {
             sub_font_weight: DEFAULT_SUB_FONT_WEIGHT,
             sub_charset: String::new(),
             network_cache_secs: 10.0,
+            web_remote_port: DEFAULT_WEB_REMOTE_PORT,
+            web_remote_url: String::new(),
+            web_remote_autostart: false,
+            web_remote_key: String::new(),
             dvd_region: 0,
             dvd_device: None,
             decoder_threads: 0,
@@ -1314,6 +1323,9 @@ impl Settings {
         let had_upscaler = v.get("upscaler").is_some();
         let version = v.get("config_version").and_then(|x| x.as_u64()).unwrap_or(0);
         let mut s: Settings = serde_json::from_value(v)?;
+        if s.web_remote_port == 0 {
+            s.web_remote_port = DEFAULT_WEB_REMOTE_PORT;
+        }
         if !had_upscaler && s.scale_quality == ScaleQuality::Nearest {
             s.upscaler = Upscaler::Nearest;
         }

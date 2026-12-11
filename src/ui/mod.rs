@@ -36,6 +36,7 @@ mod timeline_settings;
 mod trash_previews;
 pub mod tray;
 mod waveform;
+mod web_remote;
 pub mod widgets;
 
 fn about_title() -> String {

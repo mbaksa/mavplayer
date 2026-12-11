@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>NAVP Remote</title>
+  <link rel="icon" href="./navp.png">
+  <link rel="stylesheet" href="./remote.css">
+  <script src="./remote.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1><img src="./navp.png" alt="" width="28" height="28">NAVP Remote</h1>
+      <p id="connection" role="status">Connecting…</p>
+    </header>
+    <form id="pairing" hidden>
+      <label for="pairing-key">Pairing key</label>
+      <div>
+        <input id="pairing-key" type="password" placeholder="Key from NAVP" required minlength="4" maxlength="128"
+               pattern="[A-Za-z0-9_\-]+" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="submit">Connect</button>
+      </div>
+    </form>
+    <section class="player" aria-label="Playback">
+      <div class="now-playing">
+        <img id="thumbnail" alt="" hidden>
+        <h2 id="title"><span id="title-text">Nothing queued</span></h2>
+      </div>
+      <input id="seek" type="range" min="0" max="10000" value="0" aria-label="Seek" disabled>
+      <div class="times"><span id="position">0:00</span><span id="duration">–:––</span></div>
+      <div class="transport">
+        <button data-command="previous" disabled>Previous</button>
+        <button id="toggle" data-command="toggle" disabled>Play</button>
+        <button data-command="next" disabled>Next</button>
+      </div>
+      <div class="secondary">
+        <button data-command="back" aria-label="Back 10 seconds" disabled>−10 s</button>
+        <button data-command="forward" aria-label="Forward 10 seconds" disabled>+10 s</button>
+        <div class="volume" role="group" aria-label="Volume">
+          <button data-command="volume-down" aria-label="Volume down" disabled>−</button>
+          <span id="volume">–%</span>
+          <button data-command="volume-up" aria-label="Volume up" disabled>+</button>
+        </div>
+        <button id="fullscreen" data-command="fullscreen" aria-label="Enter player fullscreen" aria-pressed="false" disabled>⛶</button>
+      </div>
+    </section>
+    <section class="playlist" aria-labelledby="playlist-heading">
+      <div class="playlist-heading">
+        <h2 id="playlist-heading">Playlist</h2>
+        <span id="count"></span>
+      </div>
+      <p id="empty" hidden>The playlist is empty.</p>
+      <ol id="items"></ol>
+      <nav id="pages" aria-label="Playlist pages" hidden>
+        <button id="page-back" type="button">Previous page</button>
+        <span id="page-label"></span>
+        <button id="page-next" type="button">Next page</button>
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

@@ -745,6 +745,10 @@ impl Player {
         self.shared.frame_slot.lock().take()
     }
 
+    pub fn session_id(&self) -> u64 {
+        self.shared.current_session.load(Ordering::Acquire)
+    }
+
     pub fn position(&self) -> f64 {
         self.session.as_ref().map(|s| s.ctx.position()).unwrap_or(0.0)
     }

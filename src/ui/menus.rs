@@ -202,6 +202,8 @@ impl PlayerView {
             act("Open URL…", OpenUrl).icon(Icon::Url),
             M::submenu("Recent Media", recent).icon(Icon::Recent),
             M::Separator,
+            act("Web Remote…", ShowWebRemote),
+            M::Separator,
         ];
         if self.can_hide_to_tray(cx) {
             v.push(act("Hide to Tray", HideToTray));

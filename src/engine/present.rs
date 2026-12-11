@@ -1080,7 +1080,7 @@ fn prepare(ctx: &SessionCtx, conv: &mut Converter, vf: &VideoFrame, stats: &mut 
     // Bitmap subtitles are positioned on the picture as decoded.
     let (cw, ch) = vf.source.map_or((w, h), |(sw, sh, _)| (sw, sh));
     ctx.sub_canvas.store(((cw as u64) << 32) | ch as u64, Ordering::Relaxed);
-    Some(PresentedFrame { width: dw, height: dh, pad: PRESENT_PAD, bgra })
+    Some(PresentedFrame { session_id: ctx.id, width: dw, height: dh, pad: PRESENT_PAD, bgra })
 }
 
 /// ffplay's `compute_target_delay`: stretch or shrink the wait so the video

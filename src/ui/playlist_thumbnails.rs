@@ -65,6 +65,41 @@ impl RepresentativeRow {
         let target = key.representative_time(settings, item.duration?, item.thumbnail_selection);
         Some(Self { key, target, item: item.persistent_id })
     }
+
+    pub(super) fn cached_jpeg(
+        &self,
+        playlist: Option<PlaylistId>,
+        previews: &parking_lot::Mutex<Option<(PathBuf, PlaylistId, thumbnail_cache::Pack)>>,
+    ) -> Option<Vec<u8>> {
+        let selection = self.key.selection(self.target);
+        let read = |pack: &mut thumbnail_cache::Pack| {
+            let stored = pack.compatible_selection(self.item, &selection)?;
+            let (time, jpeg) = pack.read(self.item, &stored).ok()??;
+            Some((stored.spec(), time, jpeg))
+        };
+        let stop = AtomicBool::new(false);
+        let packed = playlist.and_then(|playlist| {
+            if let Some(mut slot) = previews.try_lock()
+                && let Some((directory, owner, pack)) = slot.as_mut()
+                && *directory == self.key.directory
+                && *owner == playlist
+            {
+                return read(pack);
+            }
+            let mut pack = thumbnail_cache::Pack::open_for_browse(&self.key.directory, playlist, &stop).ok()?;
+            read(&mut pack)
+        });
+        packed
+            .and_then(|(spec, time, jpeg)| {
+                decode_representative(jpeg.clone(), spec, time).ok()?;
+                Some(jpeg)
+            })
+            .or_else(|| {
+                compatible_representative_jpeg(&self.key.path, self.key.spec(), &self.key.directory, self.target, &stop)
+                    .ok()
+                    .map(|(_, jpeg, _)| jpeg)
+            })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1979,6 +2014,11 @@ mod tests {
             };
             let (time, jpeg) = pack.read(row.item, &selection)?.expect("selected frame");
             assert_eq!(time, 35.);
+            let previews = parking_lot::Mutex::new(Some((root.clone(), playlist, pack)));
+            assert_eq!(row.cached_jpeg(Some(playlist), &previews).as_deref(), Some(jpeg.as_slice()));
+            drop(previews);
+            let previews = parking_lot::Mutex::new(None);
+            assert_eq!(row.cached_jpeg(Some(playlist), &previews).as_deref(), Some(jpeg.as_slice()));
             let decoded = decode_representative(jpeg, row.key.spec(), time)?;
             assert!(decoded.image.get_pixel(0, 0).0[0] > 240);
             assert!(decoded.image.get_pixel(0, 0).0[2] < 15);

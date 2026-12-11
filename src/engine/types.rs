@@ -777,6 +777,8 @@ impl Default for EngineConfig {
 /// A decoded, colour-converted picture ready for the screen. Pixels are BGRA,
 /// tightly packed, with square pixels (aspect already applied).
 pub struct PresentedFrame {
+    /// The playback session that produced this frame.
+    pub session_id: u64,
     /// Size of the picture itself.
     pub width: u32,
     pub height: u32,

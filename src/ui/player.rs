@@ -657,6 +657,7 @@ pub struct PlayerView {
 
     // Picture
     pub frame: Option<Arc<RenderImage>>,
+    pub(super) frame_session: u64,
     pub frame_size: (u32, u32),
     /// Textures to free a few frames from now (`retire_textures`). Only the
     /// ID is kept: holding the image would keep its pixels (8 MB for a 1080p
@@ -706,6 +707,7 @@ pub struct PlayerView {
     pub osd: Option<(String, Instant)>,
     pub menu: Option<OpenMenu>,
     pub media_keys: Option<super::media_keys::MediaKeys>,
+    pub(super) web_remote: super::web_remote::WebRemote,
     pub dialog: Option<Dialog>,
     pub(super) bitrate_panel: Option<super::bitrate_panel::BitratePanel>,
     pub(super) visualization_target: Option<VisualizationTarget>,
@@ -1211,6 +1213,7 @@ impl PlayerView {
             collection_panel: super::collection_panel::CollectionPanel::new(collection_focus, browse_focus),
             wake_pending,
             frame: None,
+            frame_session: 0,
             frame_size: (0, 0),
             retired: VecDeque::new(),
             sub_images: HashMap::new(),
@@ -1239,6 +1242,7 @@ impl PlayerView {
             osd: None,
             menu: None,
             media_keys,
+            web_remote: super::web_remote::WebRemote::new(primary),
             dialog: None,
             bitrate_panel: None,
             visualization_target: None,
@@ -1374,6 +1378,7 @@ impl PlayerView {
         {
             v.dialog = Some(Dialog::Integrate);
         }
+        v.autostart_web_remote(window, cx);
         v
     }
 
@@ -1401,6 +1406,7 @@ impl PlayerView {
             self.ui_stats.0 += 1;
             self.frame_pad = f.pad;
             if let Some(buf) = image::RgbaImage::from_raw(f.width + 2 * f.pad, f.height + 2 * f.pad, f.bgra) {
+                self.frame_session = f.session_id;
                 let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
                 // A frame that was never drawn has no texture: just drop it.
                 // (Retiring those would pile up while the window isn't drawn.)
@@ -8774,6 +8780,11 @@ impl PlayerView {
         self.select_track(kind, next, cx);
     }
 
+    pub(super) fn step_volume(&mut self, direction: f64, cx: &mut Context<Self>) {
+        let delta = direction * self.settings.volume_step / 100.0;
+        self.set_volume(volume_after_step(self.player.volume(), delta), cx);
+    }
+
     pub fn set_volume(&mut self, v: f64, cx: &mut Context<Self>) {
         // Media-key clients (MPRIS) can send anything, NaN included.
         if !v.is_finite() {
@@ -9169,7 +9180,6 @@ impl PlayerView {
         }
         let step = self.settings.seek_step;
         let big = self.settings.seek_step_large;
-        let vstep = self.settings.volume_step / 100.0;
         on!(el,
             TogglePause => |this, w, cx| {
                 if this.player.is_active() {
@@ -9200,8 +9210,8 @@ impl PlayerView {
             PreviousChapter => |this, _w, cx| this.chapter_jump(false, cx),
             FrameStep => |this, _w, _cx| this.player.frame_step(true),
             FrameBackStep => |this, _w, _cx| this.player.frame_step(false),
-            VolumeUp => |this, _w, cx| { let v = this.player.volume() + vstep; this.set_volume(v, cx) },
-            VolumeDown => |this, _w, cx| { let v = this.player.volume() - vstep; this.set_volume(v, cx) },
+            VolumeUp => |this, _w, cx| this.step_volume(1.0, cx),
+            VolumeDown => |this, _w, cx| this.step_volume(-1.0, cx),
             ToggleMute => |this, _w, cx| {
                 let m = !this.player.muted();
                 this.player.set_muted(m);
@@ -9345,6 +9355,7 @@ impl PlayerView {
             OpenFile => |this, w, cx| this.prompt_open(false, false, w, cx),
             OpenFolder => |this, w, cx| this.prompt_open(true, false, w, cx),
             OpenUrl => |this, w, cx| this.show_dialog(Dialog::OpenUrl, w, cx),
+            ShowWebRemote => |this, w, cx| this.show_dialog(Dialog::WebRemote, w, cx),
             OpenDisc => |this, w, cx| this.show_dialog(Dialog::OpenDisc, w, cx),
             OpenSubtitle => |this, w, cx| {
                 if this.player.is_active() { this.prompt_open(false, true, w, cx) } else { this.osd("Open a video first", cx) }
@@ -9517,6 +9528,20 @@ fn engine_sub_ext(ext: &str) -> bool {
     matches!(ext, "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "smi" | "sup" | "ttml" | "lrc")
 }
 
+fn volume_after_step(current: f64, delta: f64) -> f64 {
+    const UNITY: f64 = 1.0;
+    // Account for rounding from repeated percentage steps near unity.
+    const TOLERANCE: f64 = 1e-12;
+    let next = current + delta;
+    if (current < UNITY && next >= UNITY - TOLERANCE)
+        || (current > UNITY && next <= UNITY + TOLERANCE)
+    {
+        UNITY
+    } else {
+        next
+    }
+}
+
 /// Parses a typed volume percentage: "80", "80%", " 72.5 % ".
 pub fn parse_volume(text: &str) -> Option<f64> {
     let n: f64 = text.trim().trim_end_matches('%').trim().parse().ok()?;
@@ -9525,7 +9550,19 @@ pub fn parse_volume(text: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{history_confirmation, history_waiting_notice, parse_volume, percentage_jump};
+    use super::{history_confirmation, history_waiting_notice, parse_volume, percentage_jump, volume_after_step};
+
+    #[test]
+    fn volume_steps_stop_at_unity_and_continue_on_the_next_step() {
+        assert_eq!(volume_after_step(0.98, 0.05), 1.0);
+        assert_eq!(volume_after_step(1.02, -0.05), 1.0);
+        assert_eq!(volume_after_step(1.0, 0.05), 1.05);
+        assert_eq!(volume_after_step(1.0, -0.05), 0.95);
+        assert_eq!(volume_after_step(0.95 - f64::EPSILON, 0.05), 1.0);
+        assert_eq!(volume_after_step(1.05 + f64::EPSILON, -0.05), 1.0);
+        assert_eq!(volume_after_step(0.95, 0.02), 0.95 + 0.02);
+        assert_eq!(volume_after_step(1.05, -0.02), 1.05 - 0.02);
+    }
 
     #[test]
     fn import_rules_source_barcode_queue_deduplicates_and_cancels_old_directory() {

@@ -6,7 +6,31 @@ This project is **not affiliated with, endorsed by, or maintained by** the origi
 
 ### Key Changes in This Fork
 
-* [Navedi 1–2 glavne promjene ili nove značajke koje si dodao]
+* **Web remote.** Choose **Media → Web Remote… → Start remote** (**File** on
+  macOS). Scan the QR code with a phone on the same local network to play or
+  pause, seek, change volume, toggle player fullscreen, and choose a video
+  from the active playlist. The pairing dialog closes when the browser connects.
+  The remote shows the current video's thumbnail with its title overlaid.
+  Reopen **Web Remote…** and choose **Stop remote** to disconnect, or close
+  the player window. Stopping the remote keeps it off until you start it
+  again or relaunch NAVP with automatic startup enabled.
+* In **Web Remote… → Settings…**, the primary NAVP instance can choose a
+  fixed port (8765 by default), an optional pairing URL, and **On launch**
+  to start the remote automatically. **Manually** is the default. Leave the URL
+  empty for the local IP address. For HTTPS, point your reverse proxy at
+  the chosen NAVP port over HTTP (for example `http://127.0.0.1:8765`
+  when the proxy runs on the same machine), then enter the public-facing
+  URL, such as `https://remote.example.com/`. The URL can include a
+  path prefix.
+* Set a **Pairing key** of at least four characters or click **Generate
+  key** to keep the same pairing link across restarts. Enter the key on
+  the remote page or use **Copy pairing link** in NAVP to get the full
+  URL with its `#key` fragment. The browser remembers an accepted key
+  for that address and prompts again if NAVP rejects it.
+  Leaving the key empty generates a fresh one each time. Changes to the
+  port, URL, and key apply when you next start the remote. Additional
+  instances start manually and use a free port, local IP address, and fresh
+  key. The pairing link grants control of the player window.
 
 ### License
 
