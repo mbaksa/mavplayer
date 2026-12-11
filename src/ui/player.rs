@@ -9533,9 +9533,7 @@ fn volume_after_step(current: f64, delta: f64) -> f64 {
     // Account for rounding from repeated percentage steps near unity.
     const TOLERANCE: f64 = 1e-12;
     let next = current + delta;
-    if (current < UNITY && next >= UNITY - TOLERANCE)
-        || (current > UNITY && next <= UNITY + TOLERANCE)
-    {
+    if (current < UNITY && next >= UNITY - TOLERANCE) || (current > UNITY && next <= UNITY + TOLERANCE) {
         UNITY
     } else {
         next
